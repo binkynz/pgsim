@@ -37,12 +37,22 @@ fn send_fe(
         )),
         _ => None,
     };
-    let ownership = match &plan {
-        FrontendPlan::Injectable(inj) => inj.pass_through_ownership(),
-        _ => StepOwnership::Ungranted,
-    };
-    pipe.commit_frontend(view, plan, ownership, WaitProbe::Disarmed)
-        .unwrap();
+    match plan {
+        FrontendPlan::Terminated => {
+            pipe.commit_terminate().unwrap();
+        }
+        FrontendPlan::ExtendedSync => {
+            pipe.commit_extended_sync().unwrap();
+        }
+        FrontendPlan::PassThrough => {
+            pipe.commit_passthrough(view).unwrap();
+        }
+        FrontendPlan::Injectable(inj) => {
+            let ownership = inj.pass_through_ownership();
+            pipe.commit_injectable(view, inj, ownership, WaitProbe::Disarmed)
+                .unwrap();
+        }
+    }
     summary
 }
 
@@ -557,11 +567,22 @@ fn bolero_pipeline_arbitrary_interleaved_frames_preserve_invariants() {
                         },
                     };
                     let plan = pipe.plan_frontend(&view);
-                    let ownership = match &plan {
-                        FrontendPlan::Injectable(inj) => inj.pass_through_ownership(),
-                        _ => StepOwnership::Ungranted,
-                    };
-                    let _ = pipe.commit_frontend(&view, plan, ownership, WaitProbe::Disarmed);
+                    match plan {
+                        FrontendPlan::Terminated => {
+                            let _ = pipe.commit_terminate();
+                        }
+                        FrontendPlan::ExtendedSync => {
+                            let _ = pipe.commit_extended_sync();
+                        }
+                        FrontendPlan::PassThrough => {
+                            let _ = pipe.commit_passthrough(&view);
+                        }
+                        FrontendPlan::Injectable(inj) => {
+                            let ownership = inj.pass_through_ownership();
+                            let _ =
+                                pipe.commit_injectable(&view, inj, ownership, WaitProbe::Disarmed);
+                        }
+                    }
                 } else {
                     let raw = match (b >> 1) % 9 {
                         0 => raw_frame(backend::BE_PARSE_COMPLETE, b""),
@@ -600,8 +621,7 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
             param_count: 0,
             raw_param_types: &[],
         };
-        let plan = pipe.plan_frontend(&parse);
-        let _ = pipe.commit_frontend(&parse, plan, StepOwnership::Ungranted, WaitProbe::Disarmed);
+        let _ = pipe.commit_passthrough(&parse);
         let _ = pipe.on_backend(&raw_frame(backend::BE_PARSE_COMPLETE, b""));
 
         let bind = frontend::FrontendView::Bind {
@@ -609,8 +629,7 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
             statement: wstr(stmt),
             raw_payload: &[],
         };
-        let plan = pipe.plan_frontend(&bind);
-        let _ = pipe.commit_frontend(&bind, plan, StepOwnership::Ungranted, WaitProbe::Disarmed);
+        let _ = pipe.commit_passthrough(&bind);
         let _ = pipe.on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""));
     }
 
@@ -619,8 +638,10 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
         portal: wstr("p1"),
         max_rows: 0,
     };
-    let plan1 = pipe.plan_frontend(&exec1);
-    let _ = pipe.commit_frontend(
+    let FrontendPlan::Injectable(plan1) = pipe.plan_frontend(&exec1) else {
+        panic!("expected injectable Execute plan");
+    };
+    let _ = pipe.commit_injectable(
         &exec1,
         plan1,
         StepOwnership::BrokerGranted,
@@ -630,16 +651,11 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
         portal: wstr("p2"),
         max_rows: 0,
     };
-    let plan2 = pipe.plan_frontend(&exec2);
-    let _ = pipe.commit_frontend(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
-    let sync = frontend::FrontendView::Sync;
-    let plan_sync = pipe.plan_frontend(&sync);
-    let _ = pipe.commit_frontend(
-        &sync,
-        plan_sync,
-        StepOwnership::Ungranted,
-        WaitProbe::Disarmed,
-    );
+    let FrontendPlan::Injectable(plan2) = pipe.plan_frontend(&exec2) else {
+        panic!("expected injectable Execute plan");
+    };
+    let _ = pipe.commit_injectable(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_extended_sync();
 
     // Statement 1 succeeds, statement 2 fails.
     let _ = pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"SELECT 1\0"));
@@ -673,8 +689,7 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
         param_count: 0,
         raw_param_types: &[],
     };
-    let plan = pipe.plan_frontend(&parse1);
-    let _ = pipe.commit_frontend(&parse1, plan, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_passthrough(&parse1);
     let _ = pipe.on_backend(&raw_frame(backend::BE_PARSE_COMPLETE, b""));
 
     let bind1 = frontend::FrontendView::Bind {
@@ -682,8 +697,7 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
         statement: wstr("s1"),
         raw_payload: &[],
     };
-    let plan = pipe.plan_frontend(&bind1);
-    let _ = pipe.commit_frontend(&bind1, plan, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_passthrough(&bind1);
     let _ = pipe.on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""));
 
     // Execute p1 (known fp1), then Execute unknown portal (no cached fp), then Sync.
@@ -691,8 +705,10 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
         portal: wstr("p1"),
         max_rows: 0,
     };
-    let plan1 = pipe.plan_frontend(&exec1);
-    let _ = pipe.commit_frontend(
+    let FrontendPlan::Injectable(plan1) = pipe.plan_frontend(&exec1) else {
+        panic!("expected injectable Execute plan");
+    };
+    let _ = pipe.commit_injectable(
         &exec1,
         plan1,
         StepOwnership::BrokerGranted,
@@ -702,16 +718,11 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
         portal: wstr("missing"),
         max_rows: 0,
     };
-    let plan2 = pipe.plan_frontend(&exec2);
-    let _ = pipe.commit_frontend(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
-    let sync = frontend::FrontendView::Sync;
-    let plan_sync = pipe.plan_frontend(&sync);
-    let _ = pipe.commit_frontend(
-        &sync,
-        plan_sync,
-        StepOwnership::Ungranted,
-        WaitProbe::Disarmed,
-    );
+    let FrontendPlan::Injectable(plan2) = pipe.plan_frontend(&exec2) else {
+        panic!("expected injectable Execute plan");
+    };
+    let _ = pipe.commit_injectable(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_extended_sync();
 
     let _ = pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"SELECT 1\0"));
     let _ = pipe.on_backend(&raw_frame(backend::BE_ERROR_RESPONSE, b"C34000\0\0"));

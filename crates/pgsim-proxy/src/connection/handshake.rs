@@ -7,8 +7,7 @@ use pgsim_core::ids;
 use pgwire_core::{backend, error as wire_error, frame, frontend, handshake, session};
 use tokio::{io::copy_bidirectional, net::TcpStream};
 
-use super as connection;
-use crate::{config, error, transport};
+use crate::{config, connection, error, transport};
 
 /// Split client/backend socket halves and established protocol session returned after auth.
 pub(super) struct AuthenticatedConnection {

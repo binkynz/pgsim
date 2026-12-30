@@ -182,6 +182,15 @@ test("live conformance: all five scenarios fail buggy and pass fixed", async (t)
             expectedReasons[scenario].some((sub) => reasonLower.includes(sub)),
             `${scenario}/buggy unexpected failure reason: ${String(result.reason)}`,
           );
+          if ("fault" in result && result.fault !== undefined) {
+            assert.match(result.fault.kind, /^[a-z]+(_[a-z]+)*$/);
+          }
+          if ("triggeredFault" in result && result.triggeredFault !== undefined) {
+            assert.match(result.triggeredFault.kind, /^[a-z]+(_[a-z]+)*$/);
+            if (result.triggeredFault.sql_fingerprint !== undefined) {
+              assert.match(result.triggeredFault.sql_fingerprint, /^[0-9a-f]{16}$/);
+            }
+          }
         } else {
           assert.equal(result.ok, true, `${scenario}/fixed should pass: ${JSON.stringify(result.raw)}`);
           assert.equal(result.status, "all_passed", `${scenario}/fixed status`);

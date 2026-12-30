@@ -8,7 +8,7 @@ Define a multi-worker PostgreSQL workload once with `Scenario`, then run targete
 
 - **High-level `scenario::Scenario`:** Reuses one worker definition across `run()`, `run_with_rules()`, `sweep()` (with `.auto_shrink()` and `.save_trace()`), `explore()` (auto-enables `LockObservationMode::WaitAndRelationLocks`), `fuzz()`, `shrink()`, and `replay_file()`.
 - **Low-level runners:** `sweep::SweepRunner` (`SweepFilter`, `SamplingStrategy`, `SqlFingerprint` targeting), `shrink::run`, `explore::BoundedExhaustiveRunner` (`DivergencePolicy`, `diverged_branches`), and `fuzz::CoverageGuidedRunner`.
-- **Prelude & re-exports:** `pgsim::prelude::*` exports everyday types (`Scenario`, `FaultRule`, `RuleFaultInjector`, `CheckpointLabel`, `SimBuilder`, `WorkerHandle`, `InvariantStatus`). `pgwire-core` is re-exported as `pgsim::wire`, `pgsim-core` as `pgsim::core`, and curated `pgsim-proxy` config/report/outcome types are re-exported at the crate root.
+- **Prelude & re-exports:** `pgsim::prelude::*` exports everyday types (`Scenario`, `CheckResult`, `SimError`, `ScenarioSweepOutcome`, `ScenarioExploreOutcome`, `ScenarioFuzzOutcome`, `ScenarioShrinkOutcome`, `FaultRule`, `RuleFaultInjector`, `SamplingStrategy`, `CheckpointLabel`, `SqlFingerprint`, `Trace`, `ShrinkReport`, `SimBuilder`, `WorkerHandle`, `InvariantStatus`). `pgwire-core` is re-exported as `pgsim::wire`, `pgsim-core` as `pgsim::core`, and curated `pgsim-proxy` config/report/outcome types are re-exported at the crate root.
 
 ## Driver & Pooling Notes
 
@@ -45,9 +45,9 @@ async fn demo(database_url: &str) -> BoxResult<()> {
                 .query_scalar("SELECT coalesce(sum(balance), 0)::bigint FROM accounts")
                 .await?;
             if total == 0 {
-                Ok::<_, pgsim::error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!("unexpected total balance: {total}")))
+                ctx.fail(format!("unexpected total balance: {total}"))
             }
         })
         .await?;

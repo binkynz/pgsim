@@ -11,8 +11,7 @@ use pgsim_core::{
 };
 use pgwire_core::backend;
 
-use super as broker;
-use crate::error;
+use crate::{broker, error};
 
 /// Monotonic log pairing recorded `any()` choices with the next available [`choice::ChoiceIndex`].
 struct ChoiceLog {

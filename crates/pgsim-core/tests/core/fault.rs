@@ -240,7 +240,7 @@ fn statement_timeout_and_read_only_transaction_contract() {
 
 #[test]
 fn fault_site_serde_is_backward_compatible_and_omits_none_fingerprint() {
-    let legacy_json = r#"{"worker":1,"index":0,"kind":"ExecutableQuery"}"#;
+    let legacy_json = r#"{"worker":1,"index":0,"kind":"executable_query"}"#;
     let decoded: fault::FaultSite = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(decoded.worker, ids::WorkerId(1));
     assert_eq!(decoded.index, ids::SiteIndex(0));
@@ -253,7 +253,7 @@ fn fault_site_serde_is_backward_compatible_and_omits_none_fingerprint() {
     let fp = trace::SqlFingerprint::from_sql("SELECT 1");
     let attributed = decoded.with_fingerprint(Some(fp));
     let json_with_fp = serde_json::to_string(&attributed).unwrap();
-    assert!(json_with_fp.contains("sql_fingerprint"));
+    assert!(json_with_fp.contains(&format!("\"{fp}\"")));
     assert!(!json_with_fp.contains("\"isolation\""));
     let roundtrip: fault::FaultSite = serde_json::from_str(&json_with_fp).unwrap();
     assert_eq!(roundtrip.sql_fingerprint, Some(fp));
@@ -261,12 +261,25 @@ fn fault_site_serde_is_backward_compatible_and_omits_none_fingerprint() {
 
     let with_iso = roundtrip.with_isolation(Some(fault::IsolationLevel::RepeatableRead));
     let json_with_iso = serde_json::to_string(&with_iso).unwrap();
-    assert!(json_with_iso.contains("\"isolation\""));
+    assert!(json_with_iso.contains("\"repeatable_read\""));
     let roundtrip_iso: fault::FaultSite = serde_json::from_str(&json_with_iso).unwrap();
     assert_eq!(
         roundtrip_iso.isolation,
         Some(fault::IsolationLevel::RepeatableRead)
     );
+}
+
+#[test]
+fn fault_rule_try_with_occurrence_validates_nonzero() {
+    let rule = fault::FaultRule::new(fault::FaultKind::DeadlockDetected);
+
+    assert_eq!(
+        rule.clone().try_with_occurrence(0),
+        Err(error::CoreError::InvalidOccurrence { value: 0 })
+    );
+
+    let second = rule.try_with_occurrence(2).unwrap();
+    assert_eq!(second.target_occurrence(), 2);
 }
 
 #[test]

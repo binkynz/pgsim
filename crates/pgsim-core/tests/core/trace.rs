@@ -311,7 +311,7 @@ fn trace_diff_reports_first_event_and_suffix_divergence_with_json_roundtrip() {
 #[test]
 fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
     let unknown_identical = json!({
-        "Identical": {
+        "identical": {
             "event_count": 0,
             "unexpected": true
         }
@@ -320,7 +320,7 @@ fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
     assert!(serde_json::from_str::<trace::TraceDiff>(&unknown_identical).is_err());
 
     let base_different = json!({
-        "Different": {
+        "different": {
             "seed_diff": null,
             "mode_diff": null,
             "workers_diff": null,
@@ -333,34 +333,34 @@ fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
 
     for patch in [
         Box::new(|v: &mut serde_json::Value| {
-            v["Different"]["seed_diff"] = json!([1, 2]);
-            v["Different"]["unexpected"] = json!(true);
+            v["different"]["seed_diff"] = json!([1, 2]);
+            v["different"]["unexpected"] = json!(true);
         }) as Box<dyn FnOnce(&mut serde_json::Value)>,
         Box::new(|_| {}),
         Box::new(|v| {
-            v["Different"]["left_event_count"] = json!(1);
-            v["Different"]["right_event_count"] = json!(2);
+            v["different"]["left_event_count"] = json!(1);
+            v["different"]["right_event_count"] = json!(2);
         }),
         Box::new(|v| {
-            v["Different"]["seed_diff"] = json!([7, 7]);
+            v["different"]["seed_diff"] = json!([7, 7]);
         }),
         Box::new(|v| {
-            v["Different"]["left_event_count"] = json!(1);
-            v["Different"]["right_event_count"] = json!(2);
-            v["Different"]["first_event_divergence"] = json!({
-                "LeftExtra": {
+            v["different"]["left_event_count"] = json!(1);
+            v["different"]["right_event_count"] = json!(2);
+            v["different"]["first_event_divergence"] = json!({
+                "left_extra": {
                     "index": 1,
-                    "event": {"Step": {"step": 0, "worker": 1}}
+                    "event": {"step": {"step": 0, "worker": 1}}
                 }
             });
         }),
         Box::new(|v| {
-            v["Different"]["left_event_count"] = json!(1);
-            v["Different"]["right_event_count"] = json!(3);
-            v["Different"]["first_event_divergence"] = json!({
-                "RightExtra": {
+            v["different"]["left_event_count"] = json!(1);
+            v["different"]["right_event_count"] = json!(3);
+            v["different"]["first_event_divergence"] = json!({
+                "right_extra": {
                     "index": 0,
-                    "event": {"Step": {"step": 0, "worker": 1}}
+                    "event": {"step": {"step": 0, "worker": 1}}
                 }
             });
         }),
@@ -373,10 +373,10 @@ fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
     }
 
     let equal_modified = json!({
-        "Modified": {
+        "modified": {
             "index": 0,
-            "left": {"Step": {"step": 0, "worker": 1}},
-            "right": {"Step": {"step": 0, "worker": 1}}
+            "left": {"step": {"step": 0, "worker": 1}},
+            "right": {"step": {"step": 0, "worker": 1}}
         }
     })
     .to_string();
@@ -460,10 +460,10 @@ fn trace_roundtrips_step_metadata_and_checkpoints_and_omits_empty_meta() {
     .unwrap();
 
     let json = tr.to_json().unwrap();
-    assert!(json.contains("\"Checkpoint\""));
+    assert!(json.contains("\"checkpoint\""));
     assert!(json.contains("\"before_commit\""));
     assert!(json.contains("\"40001\""));
-    assert!(json.contains("\"InTransaction\""));
+    assert!(json.contains("\"in_transaction\""));
 
     let decoded = trace::Trace::from_json(&json).unwrap();
     assert_eq!(decoded, tr);
@@ -495,11 +495,11 @@ fn trace_rejects_unknown_step_metadata_fields_and_normalizes_empty_meta() {
     let empty_meta_json = json!({
         "format_version": trace::TRACE_FORMAT_VERSION,
         "seed": 1,
-        "mode": "Pct",
+        "mode": "pct",
         "workers": [w1],
         "faults": [],
         "events": [
-            { "Step": { "step": 0, "worker": w1, "meta": {} } }
+            { "step": { "step": 0, "worker": w1, "meta": {} } }
         ]
     });
     let decoded = trace::Trace::from_json(&empty_meta_json.to_string()).unwrap();
@@ -515,15 +515,224 @@ fn trace_rejects_unknown_step_metadata_fields_and_normalizes_empty_meta() {
     let extra_meta_json = json!({
         "format_version": trace::TRACE_FORMAT_VERSION,
         "seed": 1,
-        "mode": "Pct",
+        "mode": "pct",
         "workers": [w1],
         "faults": [],
         "events": [
-            { "Step": { "step": 0, "worker": w1, "meta": { "sql": "SELECT secret" } } }
+            { "step": { "step": 0, "worker": w1, "meta": { "sql": "SELECT secret" } } }
         ]
     });
     assert!(matches!(
         trace::Trace::from_json(&extra_meta_json.to_string()),
         Err(error::CoreError::TraceCodec(_))
     ));
+}
+
+#[test]
+fn sql_fingerprint_serde_uses_16_char_lowercase_hex_and_rejects_invalid_inputs() {
+    for (fp, expected_json) in [
+        (trace::SqlFingerprint(0), "\"0000000000000000\""),
+        (trace::SqlFingerprint(0x42), "\"0000000000000042\""),
+        (trace::SqlFingerprint(u64::MAX), "\"ffffffffffffffff\""),
+        (
+            trace::SqlFingerprint((1u64 << 53) + 1),
+            "\"0020000000000001\"",
+        ),
+    ] {
+        let json = serde_json::to_string(&fp).unwrap();
+        assert_eq!(json, expected_json);
+        let decoded: trace::SqlFingerprint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, fp);
+    }
+
+    assert_eq!(
+        serde_json::from_str::<trace::SqlFingerprint>("\"0x42\"").unwrap(),
+        trace::SqlFingerprint(0x42)
+    );
+    assert_eq!(
+        serde_json::from_str::<trace::SqlFingerprint>("\"DEADbeef\"").unwrap(),
+        trace::SqlFingerprint(0xdead_beef)
+    );
+
+    for bad in [
+        "0",
+        "66",
+        "18446744073709551615",
+        "\"\"",
+        "\"zzzz\"",
+        "null",
+        "true",
+        "{}",
+    ] {
+        assert!(
+            serde_json::from_str::<trace::SqlFingerprint>(bad).is_err(),
+            "expected error deserializing {bad} as SqlFingerprint"
+        );
+    }
+}
+
+#[test]
+fn wire_enums_serialize_as_snake_case_and_round_trip() {
+    use pgsim_core::observer;
+    use pgwire_core::backend;
+
+    assert_eq!(
+        serde_json::to_string(&fault::FaultKind::AmbiguousCommit).unwrap(),
+        "\"ambiguous_commit\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::FaultKind::SerializationFailure).unwrap(),
+        "\"serialization_failure\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::FaultKind::ReadOnlyTransaction).unwrap(),
+        "\"read_only_transaction\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::SiteKind::ExecutableQuery).unwrap(),
+        "\"executable_query\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::SiteKind::CommitBoundary).unwrap(),
+        "\"commit_boundary\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::SiteKind::AutocommitDml).unwrap(),
+        "\"autocommit_dml\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::IsolationLevel::ReadUncommitted).unwrap(),
+        "\"read_uncommitted\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::IsolationLevel::ReadCommitted).unwrap(),
+        "\"read_committed\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::IsolationLevel::RepeatableRead).unwrap(),
+        "\"repeatable_read\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::IsolationLevel::Serializable).unwrap(),
+        "\"serializable\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::TxControlSite::Regular).unwrap(),
+        "\"regular\""
+    );
+    assert_eq!(
+        serde_json::to_string(&fault::TxControlSite::TxControl).unwrap(),
+        "\"tx_control\""
+    );
+    assert_eq!(
+        serde_json::to_string(&policy::ExplorationMode::ExhaustiveFaults).unwrap(),
+        "\"exhaustive_faults\""
+    );
+    assert_eq!(
+        serde_json::to_string(&policy::ExplorationMode::BoundedExhaustive).unwrap(),
+        "\"bounded_exhaustive\""
+    );
+    assert_eq!(
+        serde_json::to_string(&policy::ExplorationMode::Pct).unwrap(),
+        "\"pct\""
+    );
+    assert_eq!(
+        serde_json::to_string(&policy::ExplorationMode::CoverageGuided).unwrap(),
+        "\"coverage_guided\""
+    );
+    assert_eq!(
+        serde_json::to_string(&policy::ExplorationMode::Scripted).unwrap(),
+        "\"scripted\""
+    );
+
+    assert_eq!(
+        serde_json::to_string(&observer::RowCountBucket::Zero).unwrap(),
+        "\"zero\""
+    );
+    assert_eq!(
+        serde_json::to_string(&observer::RowCountBucket::One).unwrap(),
+        "\"one\""
+    );
+    assert_eq!(
+        serde_json::to_string(&observer::RowCountBucket::Many).unwrap(),
+        "\"many\""
+    );
+    assert_eq!(
+        serde_json::to_string(&observer::CommandBucket::Begin).unwrap(),
+        "\"begin\""
+    );
+    assert_eq!(
+        serde_json::to_string(&observer::CommandBucket::Update(
+            observer::RowCountBucket::Many
+        ))
+        .unwrap(),
+        r#"{"update":"many"}"#
+    );
+
+    let tx_transition = observer::TxStatusTransition {
+        from: backend::TransactionStatus::Idle,
+        to: backend::TransactionStatus::InTransaction,
+    };
+    let tx_json = serde_json::to_string(&tx_transition).unwrap();
+    assert_eq!(tx_json, r#"{"from":"idle","to":"in_transaction"}"#);
+    assert_eq!(
+        serde_json::from_str::<observer::TxStatusTransition>(&tx_json).unwrap(),
+        tx_transition
+    );
+
+    let failed = observer::TxStatusTransition {
+        from: backend::TransactionStatus::InTransaction,
+        to: backend::TransactionStatus::Failed,
+    };
+    let failed_json = serde_json::to_string(&failed).unwrap();
+    assert_eq!(failed_json, r#"{"from":"in_transaction","to":"failed"}"#);
+    assert_eq!(
+        serde_json::from_str::<observer::TxStatusTransition>(&failed_json).unwrap(),
+        failed
+    );
+
+    let w1 = ids::WorkerId(1);
+    let event = trace::TraceEvent::FaultInjected {
+        step: ids::StepIndex(0),
+        worker: w1,
+        site_index: ids::SiteIndex(2),
+        kind: fault::FaultKind::DeadlockDetected,
+    };
+    let event_json = serde_json::to_string(&event).unwrap();
+    assert!(event_json.starts_with("{\"fault_injected\":"));
+    assert!(event_json.contains("\"deadlock_detected\""));
+    assert_eq!(
+        serde_json::from_str::<trace::TraceEvent>(&event_json).unwrap(),
+        event
+    );
+
+    let div = trace::EventDivergence::RightExtra {
+        index: trace::EventIndex(0),
+        event: trace::TraceEvent::WakeupObserved {
+            step: ids::StepIndex(0),
+            worker: w1,
+        },
+    };
+    let div_json = serde_json::to_string(&div).unwrap();
+    assert!(div_json.starts_with("{\"right_extra\":"));
+    assert!(div_json.contains("\"wakeup_observed\""));
+    assert_eq!(
+        serde_json::from_str::<trace::EventDivergence>(&div_json).unwrap(),
+        div
+    );
+
+    let identical = trace::TraceDiff::Identical { event_count: 3 };
+    let identical_json = serde_json::to_string(&identical).unwrap();
+    assert_eq!(identical_json, r#"{"identical":{"event_count":3}}"#);
+    assert_eq!(
+        serde_json::from_str::<trace::TraceDiff>(&identical_json).unwrap(),
+        identical
+    );
+
+    for bad_tx in [
+        r#"{"from":"Idle","to":"InTransaction"}"#,
+        r#"{"from":"idle","to":"Failed"}"#,
+    ] {
+        assert!(serde_json::from_str::<observer::TxStatusTransition>(bad_tx).is_err());
+    }
 }

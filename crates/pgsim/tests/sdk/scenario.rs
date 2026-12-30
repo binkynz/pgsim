@@ -193,12 +193,26 @@ async fn scenario_sweep_auto_shrink_save_trace_and_replay_file() {
             .await
             .unwrap();
 
+        assert!(res.is_failed());
         assert!(matches!(
             res.sweep,
             sweep::SweepOutcome::FailureFound { .. }
         ));
-        assert!(res.shrunk.is_some());
+        let shrunk = res
+            .shrunk
+            .as_ref()
+            .expect("auto_shrink should produce outcome");
+        assert!(
+            shrunk.trace().is_none(),
+            "already-minimal 1-worker/1-fault trace has no reproducing shrink candidate"
+        );
+        assert_eq!(shrunk.final_size(), shrunk.initial_size());
         assert!(trace_path.exists());
+
+        let disk_json = std::fs::read_to_string(&trace_path).unwrap();
+        let disk_trace = trace::Trace::from_json(&disk_json).unwrap();
+        assert_eq!(Some(&disk_trace), res.sweep.failing_trace());
+        assert_eq!(res.failing_trace(), Some(&disk_trace));
 
         let replayed = scenario.replay_file(&trace_path).await.unwrap();
         let _ = std::fs::remove_file(&trace_path);
@@ -337,9 +351,9 @@ async fn scenario_explore_catches_lost_update_without_gate_table() {
                     .query_scalar("SELECT balance::bigint FROM sc_lu_nogate WHERE id = 1")
                     .await?;
                 if balance == 20 {
-                    Ok::<_, pgsim::error::SimError>(InvariantStatus::ok())
+                    ctx.pass()
                 } else {
-                    Ok(ctx.violated(format!("lost update: expected 20, got {balance}")))
+                    ctx.fail(format!("lost update: expected 20, got {balance}"))
                 }
             })
             .await
@@ -399,6 +413,187 @@ async fn scenario_run_honors_worker_errors_fail_and_default_ignore() {
             sweep::SweepOutcome::BaselineFailed { ref reason, .. }
                 if reason.contains("w1 failed: boom")
         ));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn scenario_auto_shrink_aborts_on_check_error_instead_of_reproducing() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let scenario = Scenario::try_new(db.database_url())
+            .unwrap()
+            .seed(Seed(53))
+            .reset_sql(
+                "DROP TABLE IF EXISTS sc_shrink_err; \
+                 CREATE TABLE sc_shrink_err (id int PRIMARY KEY);",
+            )
+            .worker(WorkerId(1), |worker| async move {
+                let client = worker.connect().await?;
+                let _ = client
+                    .execute("INSERT INTO sc_shrink_err VALUES (1)", &[])
+                    .await;
+                worker.done().await?;
+                Ok::<_, SimError>(())
+            });
+
+        let err = scenario
+            .sweep()
+            .faults([FaultKind::DeadlockDetected])
+            .auto_shrink()
+            .allow_worker_errors()
+            .check(move |ctx| {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        // Clean baseline passes so the sweep moves to a faulted run.
+                        return ctx.pass();
+                    }
+
+                    if n == 1 {
+                        // First faulted run fails to trigger auto_shrink() on a non-empty fault.
+                        return ctx.fail("initial violation");
+                    }
+
+                    // Check during auto_shrink() returns a fatal SimError.
+                    Err::<InvariantStatus, _>(SimError::Check("sql check blew up".into()))
+                }
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, SimError::Check(_)),
+            "expected SimError::Check to abort auto_shrink, got {err:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "shrinking must stop immediately after the first check error"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn scenario_auto_shrink_overwrites_save_trace_with_minimized_trace() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let trace_path = std::env::temp_dir().join(format!(
+            "pgsim-scenario-shrink-min-{}.trace",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&trace_path);
+
+        let scenario = Scenario::try_new(db.database_url())
+            .unwrap()
+            .seed(Seed(61))
+            .reset_sql(
+                "DROP TABLE IF EXISTS sc_shrink_min; \
+                 CREATE TABLE sc_shrink_min (id int PRIMARY KEY);",
+            )
+            .worker(WorkerId(1), |worker| async move {
+                let client = worker.connect().await?;
+                let _ = client
+                    .execute("INSERT INTO sc_shrink_min VALUES (1)", &[])
+                    .await;
+                worker.done().await?;
+                Ok::<_, SimError>(())
+            })
+            .worker(WorkerId(2), |worker| async move {
+                let client = worker.connect().await?;
+                let _ = client.execute("SELECT 1", &[]).await;
+                worker.done().await?;
+                Ok::<_, SimError>(())
+            });
+
+        let res = scenario
+            .sweep()
+            .faults([FaultKind::DeadlockDetected])
+            .auto_shrink()
+            .save_trace(&trace_path)
+            .check(|ctx| async move {
+                // Only WorkerId(1) hitting the injected fault triggers failure; WorkerId(2) is noise.
+                if ctx
+                    .outcome()
+                    .broker
+                    .faults_fired
+                    .iter()
+                    .any(|f| f.worker == WorkerId(1))
+                {
+                    ctx.fail("worker 1 faulted")
+                } else {
+                    ctx.pass()
+                }
+            })
+            .await
+            .unwrap();
+
+        let shrunk = res
+            .shrunk
+            .as_ref()
+            .expect("auto_shrink should produce outcome");
+        let min_trace = shrunk.trace().expect("minimized trace should be recorded");
+        assert!(
+            shrunk.final_size() < shrunk.initial_size(),
+            "expected shrinking to drop noise worker: initial={} final={}",
+            shrunk.initial_size(),
+            shrunk.final_size()
+        );
+        assert_eq!(min_trace.workers(), &[WorkerId(1)]);
+
+        let disk_json = std::fs::read_to_string(&trace_path).unwrap();
+        let disk_trace = trace::Trace::from_json(&disk_json).unwrap();
+        let _ = std::fs::remove_file(&trace_path);
+        assert_eq!(&disk_trace, min_trace);
+        assert_eq!(res.failing_trace(), Some(min_trace));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn check_context_reuses_upstream_connection_and_supports_params() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let scenario = Scenario::try_new(db.database_url())
+            .unwrap()
+            .seed(Seed(59))
+            .add_worker(|worker| async move {
+                let client = worker.connect().await?;
+                client.simple_query("SELECT 1").await?;
+                Ok::<_, SimError>(())
+            });
+
+        let res = scenario
+            .sweep()
+            .faults([])
+            .check(|ctx| async move {
+                let pid1: i32 = ctx.query_scalar("SELECT pg_backend_pid()").await?;
+                let pid2: i32 = ctx
+                    .query_scalar_with("SELECT pg_backend_pid() WHERE $1::int = 42", &[&42_i32])
+                    .await?;
+
+                if pid1 == pid2 {
+                    ctx.pass()
+                } else {
+                    ctx.fail(format!("expected reused backend pid: {pid1} != {pid2}"))
+                }
+            })
+            .await
+            .unwrap();
+
+        assert!(res.is_passed());
     })
     .await
     .unwrap();

@@ -20,6 +20,12 @@ pub enum CoreError {
         /// Requested consecutive-step yield budget.
         value: usize,
     },
+    /// A configured fault-rule occurrence count was zero.
+    #[error("invalid fault occurrence {value} (expected >= 1)")]
+    InvalidOccurrence {
+        /// Requested 1-based match occurrence.
+        value: usize,
+    },
     /// A yield budget string could not be parsed as a non-negative integer.
     #[error("invalid yield budget `{raw}`: {reason}")]
     InvalidYieldBudgetParse {

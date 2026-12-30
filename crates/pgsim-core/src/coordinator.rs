@@ -1,215 +1,13 @@
 //! Sans-IO coordinator kernel enforcing teardown barriers, wakeup drains, and cycle detection.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 
 use crate::{error, ids, lock_graph, observer, policy, trace};
 
-/// Sorted, deduplicated, guaranteed non-empty list of worker IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct NonEmptyWorkers(Vec<ids::WorkerId>);
+mod waits;
+mod workers;
 
-impl NonEmptyWorkers {
-    /// Collects, sorts, deduplicates, and validates that at least one worker is present.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`error::CoreError::EmptyWorkerSet`] if the iterator yields no workers.
-    pub fn new(workers: impl IntoIterator<Item = ids::WorkerId>) -> Result<Self, error::CoreError> {
-        let sorted: BTreeSet<ids::WorkerId> = workers.into_iter().collect();
-
-        if sorted.is_empty() {
-            return Err(error::CoreError::EmptyWorkerSet);
-        }
-
-        Ok(Self(sorted.into_iter().collect()))
-    }
-
-    /// Returns the sorted unique worker IDs.
-    #[must_use]
-    pub fn as_slice(&self) -> &[ids::WorkerId] {
-        &self.0
-    }
-
-    /// Iterates over the sorted unique worker IDs.
-    #[must_use = "iterators are lazy and do nothing unless consumed"]
-    pub fn iter(&self) -> std::slice::Iter<'_, ids::WorkerId> {
-        self.0.iter()
-    }
-
-    /// Returns the smallest worker ID in this non-empty set.
-    #[must_use]
-    pub fn first(&self) -> ids::WorkerId {
-        self.0[0]
-    }
-
-    /// Returns `true` if `worker` is present in this sorted set.
-    #[must_use]
-    pub fn contains(&self, worker: ids::WorkerId) -> bool {
-        self.0.binary_search(&worker).is_ok()
-    }
-
-    /// Returns the number of workers (always `>= 1`).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Always returns `false` because [`NonEmptyWorkers`] cannot be constructed empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Consumes the wrapper and returns its backing sorted vector.
-    #[must_use]
-    pub fn into_vec(self) -> Vec<ids::WorkerId> {
-        self.0
-    }
-}
-
-impl AsRef<[ids::WorkerId]> for NonEmptyWorkers {
-    fn as_ref(&self) -> &[ids::WorkerId] {
-        self.as_slice()
-    }
-}
-
-impl IntoIterator for NonEmptyWorkers {
-    type Item = ids::WorkerId;
-    type IntoIter = std::vec::IntoIter<ids::WorkerId>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a NonEmptyWorkers {
-    type Item = &'a ids::WorkerId;
-    type IntoIter = std::slice::Iter<'a, ids::WorkerId>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl Serialize for NonEmptyWorkers {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonEmptyWorkers {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = Vec::<ids::WorkerId>::deserialize(deserializer)?;
-
-        Self::new(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Lifecycle state of a registered worker inside [`Coordinator`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum WorkerState {
-    /// Eligible to be selected for the next scheduled step.
-    Runnable,
-    /// Dispatched via [`Decision::Step`] and awaiting [`Coordinator::complete_step`].
-    InFlight,
-    /// Waiting on one or more lock holders recorded in [`lock_graph::LockGraph`].
-    Blocked,
-    /// Externally paused until explicitly marked runnable.
-    Parked,
-    /// Disconnecting; blocks all further step dispatches until teardown completes.
-    Terminating,
-    /// Terminal state after normal completion or confirmed backend teardown.
-    Done,
-}
-
-impl WorkerState {
-    /// Returns the canonical snake_case status label reported over RPC and broker snapshots.
-    #[must_use]
-    pub const fn as_status_str(self) -> &'static str {
-        match self {
-            Self::Runnable => "runnable",
-            Self::InFlight => "in_flight",
-            Self::Blocked => "blocked",
-            Self::Parked => "parked",
-            Self::Terminating => "terminating",
-            Self::Done => "done",
-        }
-    }
-}
-
-impl fmt::Display for WorkerState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_status_str())
-    }
-}
-
-/// Coordinator lifecycle transition action reported in [`error::CoreError::InvalidWorkerState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum WorkerAction {
-    /// Completing an active step (`complete_step`).
-    CompleteStep,
-    /// Marking a worker blocked on lock holders (`mark_blocked`).
-    MarkBlocked,
-    /// Externally parking a worker (`mark_parked`).
-    MarkParked,
-    /// Returning a worker to runnable (`mark_runnable`).
-    MarkRunnable,
-    /// Entering the teardown barrier (`mark_terminating`).
-    MarkTerminating,
-    /// Confirming backend teardown (`mark_terminated`).
-    MarkTerminated,
-    /// Marking a worker cleanly done (`mark_done`).
-    MarkDone,
-    /// Recording a polled waiter ready (`record_wakeup_ready`).
-    RecordWakeupReady,
-    /// Recording a polled waiter re-blocked (`record_wakeup_reblocked`).
-    RecordWakeupReblocked,
-    /// Answering a nondeterministic choice request (`choose`).
-    Choose,
-    /// Recording a non-secret developer checkpoint (`record_checkpoint`).
-    RecordCheckpoint,
-}
-
-impl WorkerAction {
-    /// Returns the canonical snake_case method name for this transition action.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CompleteStep => "complete_step",
-            Self::MarkBlocked => "mark_blocked",
-            Self::MarkParked => "mark_parked",
-            Self::MarkRunnable => "mark_runnable",
-            Self::MarkTerminating => "mark_terminating",
-            Self::MarkTerminated => "mark_terminated",
-            Self::MarkDone => "mark_done",
-            Self::RecordWakeupReady => "record_wakeup_ready",
-            Self::RecordWakeupReblocked => "record_wakeup_reblocked",
-            Self::Choose => "choose",
-            Self::RecordCheckpoint => "record_checkpoint",
-        }
-    }
-}
-
-impl fmt::Display for WorkerAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use workers::{NonEmptyWorkers, WorkerAction, WorkerState};
 
 /// Next action emitted by [`Coordinator::next_decision`] under strict safety priority.
 ///
@@ -252,81 +50,10 @@ pub enum Decision {
     AllDone,
 }
 
-/// Encapsulated lock-wait graph, wakeup drain queue, and auto-invalidating cycle latch.
-#[derive(Debug, Default, Clone)]
-struct WaitTracker {
-    locks: lock_graph::LockGraph,
-    drain: lock_graph::CascadeDrain,
-    last_reported_cycle: Option<lock_graph::WaitCycle>,
-}
-
-impl WaitTracker {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn record_wait(&mut self, observation: lock_graph::BlockerObservation) {
-        self.drain.record_reblocked(observation.waiter);
-        self.locks.record_wait(observation);
-        self.invalidate_cycle_if_changed();
-    }
-
-    fn clear_waiter(&mut self, waiter: ids::WorkerId) {
-        self.locks.clear_waiter(waiter);
-        self.drain.record_reblocked(waiter);
-        self.invalidate_cycle_if_changed();
-    }
-
-    fn record_wakeup_ready(&mut self, waiter: ids::WorkerId) {
-        self.drain.record_ready(waiter);
-        self.locks.clear_waiter(waiter);
-        self.invalidate_cycle_if_changed();
-    }
-
-    fn release_holder(&mut self, holder: ids::WorkerId) -> Vec<ids::WorkerId> {
-        let unblocked = self.locks.release_holder(holder);
-        self.invalidate_cycle_if_changed();
-
-        unblocked
-    }
-
-    fn enqueue_waiter(&mut self, waiter: ids::WorkerId) {
-        self.drain.enqueue(waiter);
-    }
-
-    fn next_to_poll(&self) -> Option<ids::WorkerId> {
-        self.drain.next_to_poll()
-    }
-
-    fn observe_cycle(&mut self) -> (Option<lock_graph::WaitCycle>, bool) {
-        let Some(cycle) = self.locks.find_cycle() else {
-            self.last_reported_cycle = None;
-            return (None, false);
-        };
-
-        let is_new = self.last_reported_cycle.as_ref() != Some(&cycle);
-        if is_new {
-            self.last_reported_cycle = Some(cycle.clone());
-        }
-
-        (Some(cycle), is_new)
-    }
-
-    const fn locks(&self) -> &lock_graph::LockGraph {
-        &self.locks
-    }
-
-    const fn drain(&self) -> &lock_graph::CascadeDrain {
-        &self.drain
-    }
-
-    fn invalidate_cycle_if_changed(&mut self) {
-        if let Some(reported) = &self.last_reported_cycle
-            && self.locks.find_cycle().as_ref() != Some(reported)
-        {
-            self.last_reported_cycle = None;
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownTarget {
+    Done,
+    Parked,
 }
 
 /// Completed-step sequence counter and most recently completed worker.
@@ -357,7 +84,7 @@ impl StepProgress {
 #[derive(Debug, Clone)]
 pub struct Coordinator<P, O = observer::Noop> {
     workers: BTreeMap<ids::WorkerId, WorkerState>,
-    waits: WaitTracker,
+    waits: waits::WaitTracker,
     progress: StepProgress,
     policy: P,
     observer: O,
@@ -386,7 +113,7 @@ where
             return Err(error::CoreError::DuplicateWorker(worker));
         }
 
-        self.workers.insert(worker, WorkerState::Runnable);
+        self.set_worker_state(worker, WorkerState::Runnable);
         self.policy.on_worker_registered(worker);
         self.assert_invariants();
 
@@ -417,21 +144,15 @@ where
         worker: ids::WorkerId,
         meta: Option<trace::StepMetadata>,
     ) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if !matches!(state, WorkerState::InFlight | WorkerState::Runnable) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::CompleteStep,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::CompleteStep, |state| {
+            matches!(state, WorkerState::InFlight | WorkerState::Runnable)
+        })?;
 
         let completed_step = self.progress.advance(worker)?;
-        self.workers.insert(worker, WorkerState::Runnable);
+        self.set_worker_state(worker, WorkerState::Runnable);
         self.policy.on_step_completed(completed_step, worker);
 
-        let normalized_meta = meta.filter(|m| !m.is_empty());
+        let normalized_meta = meta.and_then(trace::StepMetadata::non_empty);
         self.observer.on_event(&trace::TraceEvent::Step {
             step: completed_step,
             worker,
@@ -453,15 +174,9 @@ where
         worker: ids::WorkerId,
         label: trace::CheckpointLabel,
     ) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if matches!(state, WorkerState::Done) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::RecordCheckpoint,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::RecordCheckpoint, |state| {
+            !matches!(state, WorkerState::Done)
+        })?;
 
         self.observer.on_event(&trace::TraceEvent::Checkpoint {
             step: self.progress.step,
@@ -487,23 +202,17 @@ where
         observation: lock_graph::BlockerObservation,
     ) -> Result<(), error::CoreError> {
         let waiter = observation.waiter;
-        let state = self.expect_state(waiter)?;
-
-        if !matches!(
-            state,
-            WorkerState::Runnable | WorkerState::InFlight | WorkerState::Blocked
-        ) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker: waiter,
+        self.transition_guard(waiter, WorkerAction::MarkBlocked, |state| {
+            matches!(
                 state,
-                action: WorkerAction::MarkBlocked,
-            });
-        }
+                WorkerState::Runnable | WorkerState::InFlight | WorkerState::Blocked
+            )
+        })?;
 
         self.validate_blocker_observation(&observation, WorkerAction::MarkBlocked)?;
 
         self.waits.record_wait(observation);
-        self.workers.insert(waiter, WorkerState::Blocked);
+        self.set_worker_state(waiter, WorkerState::Blocked);
         self.assert_invariants();
 
         Ok(())
@@ -515,17 +224,11 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
+        self.transition_guard(worker, WorkerAction::MarkParked, |state| {
+            matches!(state, WorkerState::Runnable | WorkerState::InFlight)
+        })?;
 
-        if !matches!(state, WorkerState::Runnable | WorkerState::InFlight) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkParked,
-            });
-        }
-
-        self.workers.insert(worker, WorkerState::Parked);
+        self.set_worker_state(worker, WorkerState::Parked);
         self.assert_invariants();
 
         Ok(())
@@ -537,18 +240,12 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_runnable(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if matches!(state, WorkerState::Terminating | WorkerState::Done) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkRunnable,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::MarkRunnable, |state| {
+            !matches!(state, WorkerState::Terminating | WorkerState::Done)
+        })?;
 
         self.waits.clear_waiter(worker);
-        self.workers.insert(worker, WorkerState::Runnable);
+        self.set_worker_state(worker, WorkerState::Runnable);
         self.assert_invariants();
 
         Ok(())
@@ -560,18 +257,12 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_terminating(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if matches!(state, WorkerState::Done) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkTerminating,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::MarkTerminating, |state| {
+            !matches!(state, WorkerState::Done)
+        })?;
 
         self.waits.clear_waiter(worker);
-        self.workers.insert(worker, WorkerState::Terminating);
+        self.set_worker_state(worker, WorkerState::Terminating);
         self.assert_invariants();
 
         Ok(())
@@ -587,25 +278,7 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_terminated(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if !matches!(state, WorkerState::Terminating) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkTerminated,
-            });
-        }
-
-        self.finish_worker_and_release(worker);
-        self.observer
-            .on_event(&trace::TraceEvent::TeardownCompleted {
-                step: self.progress.step,
-                worker,
-            });
-        self.assert_invariants();
-
-        Ok(())
+        self.complete_teardown(worker, TeardownTarget::Done)
     }
 
     /// Confirms backend teardown for a terminating worker, releases its held locks to blocked
@@ -616,26 +289,7 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_teardown_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if !matches!(state, WorkerState::Terminating) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkTerminated,
-            });
-        }
-
-        self.workers.insert(worker, WorkerState::Parked);
-        self.release_holder_locks(worker);
-        self.observer
-            .on_event(&trace::TraceEvent::TeardownCompleted {
-                step: self.progress.step,
-                worker,
-            });
-        self.assert_invariants();
-
-        Ok(())
+        self.complete_teardown(worker, TeardownTarget::Parked)
     }
 
     /// Marks a `Runnable` or `InFlight` worker cleanly done, releasing its held locks to waiters.
@@ -644,15 +298,9 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn mark_done(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if !matches!(state, WorkerState::Runnable | WorkerState::InFlight) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::MarkDone,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::MarkDone, |state| {
+            matches!(state, WorkerState::Runnable | WorkerState::InFlight)
+        })?;
 
         self.finish_worker_and_release(worker);
         self.assert_invariants();
@@ -666,18 +314,12 @@ where
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
     pub fn record_wakeup_ready(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
-        let state = self.expect_state(worker)?;
-
-        if !matches!(state, WorkerState::Blocked) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker,
-                state,
-                action: WorkerAction::RecordWakeupReady,
-            });
-        }
+        self.transition_guard(worker, WorkerAction::RecordWakeupReady, |state| {
+            matches!(state, WorkerState::Blocked)
+        })?;
 
         self.waits.record_wakeup_ready(worker);
-        self.workers.insert(worker, WorkerState::Runnable);
+        self.set_worker_state(worker, WorkerState::Runnable);
         self.observer.on_event(&trace::TraceEvent::WakeupObserved {
             step: self.progress.step,
             worker,
@@ -699,15 +341,9 @@ where
         observation: lock_graph::BlockerObservation,
     ) -> Result<(), error::CoreError> {
         let waiter = observation.waiter;
-        let state = self.expect_state(waiter)?;
-
-        if !matches!(state, WorkerState::Blocked) {
-            return Err(error::CoreError::InvalidWorkerState {
-                worker: waiter,
-                state,
-                action: WorkerAction::RecordWakeupReblocked,
-            });
-        }
+        self.transition_guard(waiter, WorkerAction::RecordWakeupReblocked, |state| {
+            matches!(state, WorkerState::Blocked)
+        })?;
 
         self.validate_blocker_observation(&observation, WorkerAction::RecordWakeupReblocked)?;
 
@@ -790,7 +426,7 @@ where
                 return Err(error::CoreError::InvalidPolicyChoice { worker });
             }
 
-            self.workers.insert(worker, WorkerState::InFlight);
+            self.set_worker_state(worker, WorkerState::InFlight);
             self.assert_invariants();
 
             return Ok(Decision::Step {
@@ -815,8 +451,39 @@ where
         Ok(Decision::AllDone)
     }
 
+    fn complete_teardown(
+        &mut self,
+        worker: ids::WorkerId,
+        target: TeardownTarget,
+    ) -> Result<(), error::CoreError> {
+        let action = match target {
+            TeardownTarget::Done => WorkerAction::MarkTerminated,
+            TeardownTarget::Parked => WorkerAction::MarkTeardownParked,
+        };
+        self.transition_guard(worker, action, |state| {
+            matches!(state, WorkerState::Terminating)
+        })?;
+
+        match target {
+            TeardownTarget::Done => self.finish_worker_and_release(worker),
+            TeardownTarget::Parked => {
+                self.set_worker_state(worker, WorkerState::Parked);
+                self.release_holder_locks(worker);
+            }
+        }
+
+        self.observer
+            .on_event(&trace::TraceEvent::TeardownCompleted {
+                step: self.progress.step,
+                worker,
+            });
+        self.assert_invariants();
+
+        Ok(())
+    }
+
     fn finish_worker_and_release(&mut self, worker: ids::WorkerId) {
-        self.workers.insert(worker, WorkerState::Done);
+        self.set_worker_state(worker, WorkerState::Done);
         self.release_holder_locks(worker);
     }
 
@@ -837,7 +504,7 @@ impl<P, O> Coordinator<P, O> {
     pub fn with_observer(policy: P, observer: O) -> Self {
         Self {
             workers: BTreeMap::new(),
-            waits: WaitTracker::new(),
+            waits: waits::WaitTracker::new(),
             progress: StepProgress::new(),
             policy,
             observer,
@@ -914,6 +581,29 @@ impl<P, O> Coordinator<P, O> {
     #[must_use]
     pub const fn last_worker(&self) -> Option<ids::WorkerId> {
         self.progress.last_worker
+    }
+
+    fn set_worker_state(&mut self, worker: ids::WorkerId, state: WorkerState) {
+        self.workers.insert(worker, state);
+    }
+
+    fn transition_guard(
+        &self,
+        worker: ids::WorkerId,
+        action: WorkerAction,
+        allowed: impl FnOnce(WorkerState) -> bool,
+    ) -> Result<WorkerState, error::CoreError> {
+        let state = self.expect_state(worker)?;
+
+        if !allowed(state) {
+            return Err(error::CoreError::InvalidWorkerState {
+                worker,
+                state,
+                action,
+            });
+        }
+
+        Ok(state)
     }
 
     fn validate_blocker_observation(

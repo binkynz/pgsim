@@ -16,9 +16,8 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
-use super as connection;
 use super::{faults, handshake, pipeline};
-use crate::{broker, config, error};
+use crate::{broker, config, connection, error};
 
 /// Terminal disposition describing how the managed connection loop exited.
 enum ShutdownDisposition {
@@ -190,18 +189,17 @@ impl ManagedConnection {
 
         match plan {
             pipeline::FrontendPlan::Terminated => {
-                let _ = self.pipeline.commit_frontend(
-                    &view,
-                    pipeline::FrontendPlan::Terminated,
-                    pipeline::StepOwnership::Ungranted,
-                    pipeline::WaitProbe::Disarmed,
-                )?;
+                let _ = self.pipeline.commit_terminate()?;
                 self.sockets.backend.writer.write_frame(frame).await?;
                 Ok(LoopAction::Stop(ShutdownDisposition::Clean))
             }
-            pipeline::FrontendPlan::PassThrough | pipeline::FrontendPlan::ExtendedSync => {
-                self.commit_and_forward(&view, plan, frame, pipeline::StepOwnership::Ungranted)
-                    .await
+            pipeline::FrontendPlan::ExtendedSync => {
+                let outcome = self.pipeline.commit_extended_sync()?;
+                self.write_frontend_outcome(outcome, frame).await
+            }
+            pipeline::FrontendPlan::PassThrough => {
+                let outcome = self.pipeline.commit_passthrough(&view)?;
+                self.write_frontend_outcome(outcome, frame).await
             }
             pipeline::FrontendPlan::Injectable(injectable) => {
                 self.handle_injectable_frontend(view, injectable, frame)
@@ -210,37 +208,22 @@ impl ManagedConnection {
         }
     }
 
-    async fn commit_and_forward(
+    async fn write_frontend_outcome(
         &mut self,
-        view: &frontend::FrontendView<'_>,
-        plan: pipeline::FrontendPlan,
+        outcome: pipeline::FrontendCommitOutcome,
         frame: &frame::RawFrame,
-        ownership: pipeline::StepOwnership,
     ) -> Result<LoopAction, error::ProxyError> {
-        let wait_probe = match view {
-            frontend::FrontendView::Query { .. } | frontend::FrontendView::Execute { .. } => {
-                self.wait_probe()
-            }
-            _ => pipeline::WaitProbe::Disarmed,
-        };
+        self.sockets.backend.writer.write_frame(frame).await?;
 
-        match self
-            .pipeline
-            .commit_frontend(view, plan, ownership, wait_probe)?
-        {
-            pipeline::FrontendCommitOutcome::Continue => {
-                self.sockets.backend.writer.write_frame(frame).await?;
-                Ok(LoopAction::Continue)
-            }
+        Ok(match outcome {
+            pipeline::FrontendCommitOutcome::Continue => LoopAction::Continue,
             pipeline::FrontendCommitOutcome::BypassCopyBoth => {
-                self.sockets.backend.writer.write_frame(frame).await?;
-                Ok(LoopAction::Stop(ShutdownDisposition::BypassCopyBoth))
+                LoopAction::Stop(ShutdownDisposition::BypassCopyBoth)
             }
             pipeline::FrontendCommitOutcome::Terminated => {
-                self.sockets.backend.writer.write_frame(frame).await?;
-                Ok(LoopAction::Stop(ShutdownDisposition::Clean))
+                LoopAction::Stop(ShutdownDisposition::Clean)
             }
-        }
+        })
     }
 
     async fn handle_injectable_frontend(
@@ -303,13 +286,11 @@ impl ManagedConnection {
         match action {
             fault::FaultAction::PassThrough => {
                 let ownership = injectable.pass_through_ownership();
-                self.commit_and_forward(
-                    &view,
-                    pipeline::FrontendPlan::Injectable(injectable),
-                    frame,
-                    ownership,
-                )
-                .await
+                let wait_probe = self.wait_probe();
+                let outcome = self
+                    .pipeline
+                    .commit_injectable(&view, injectable, ownership, wait_probe)?;
+                self.write_frontend_outcome(outcome, frame).await
             }
             fault::FaultAction::InjectSqlState(sqlstate_fault) => {
                 let unit_kind = injectable.unit_kind();

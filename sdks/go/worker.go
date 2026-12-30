@@ -18,7 +18,6 @@ type Worker struct {
 	rpc      *ControlRPCClient
 	proxy    HostPort
 	proxyURL Endpoint
-	url      string
 }
 
 // NewWorker constructs an unregistered Worker bound to rpc and an optional proxy endpoint.
@@ -35,16 +34,11 @@ func NewWorker(id WorkerID, rpc *ControlRPCClient, proxy HostPort) *Worker {
 // When both proxy and proxyURL are non-zero, URL returns proxyURL rewritten for proxy and this worker's
 // application_name.
 func NewWorkerWithURL(id WorkerID, rpc *ControlRPCClient, proxy HostPort, proxyURL Endpoint) *Worker {
-	var rewritten string
-	if !proxy.IsZero() && !proxyURL.IsZero() {
-		rewritten = proxyURL.Rewrite(proxy, id.ApplicationName()).String()
-	}
 	return &Worker{
 		id:       id,
 		rpc:      rpc,
 		proxy:    proxy,
 		proxyURL: proxyURL,
-		url:      rewritten,
 	}
 }
 
@@ -57,9 +51,14 @@ func (w *Worker) ApplicationName() string { return w.id.ApplicationName() }
 // Proxy returns the configured proxy HostPort, or the zero value if unset.
 func (w *Worker) Proxy() HostPort { return w.proxy }
 
-// URL returns the pre-rewritten proxy connection URL string for this worker, or "" if
-// constructed without a proxy URL.
-func (w *Worker) URL() string { return w.url }
+// URL returns the proxy connection URL string rewritten for this worker's proxy endpoint and
+// application_name, or "" if constructed without a proxy endpoint or base proxy URL.
+func (w *Worker) URL() string {
+	if w.proxy.IsZero() || w.proxyURL.IsZero() {
+		return ""
+	}
+	return w.proxyURL.Rewrite(w.proxy, w.id.ApplicationName()).String()
+}
 
 // ConnectionURL rewrites base to route through the proxy with this worker's application_name.
 func (w *Worker) ConnectionURL(base Endpoint) (Endpoint, error) {

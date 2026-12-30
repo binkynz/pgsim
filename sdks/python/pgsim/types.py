@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from enum import Enum
+from typing import Final, Literal, TypeAlias
 from urllib.parse import quote
 
 APP_NAME_PREFIX: Final[str] = "pgsim:"
 DEFAULT_POSTGRES_PORT: Final[int] = 5432
 MAX_CHECKPOINT_LABEL_BYTES: Final[int] = 128
 MAX_WORKER_ID: Final[int] = 0xFFFF_FFFF
+MIN_LISTEN_PORT: Final[int] = 0
 MIN_TCP_PORT: Final[int] = 1
 MAX_TCP_PORT: Final[int] = 65535
+_MAX_U64: Final[int] = 0xFFFF_FFFF_FFFF_FFFF
 _MAX_ASCII_CONTROL_BYTE: Final[int] = 0x1F
 _DEL_CONTROL_BYTE: Final[int] = 0x7F
 _APP_NAME_SAFE_CHARS: Final[str] = ":-_.~"
 _ASCII_WHITESPACE: Final[str] = " \t\r\n\f\v"
+_SQL_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{16}")
+_ASCII_HEX_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]+")
+_CANONICAL_UINT_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
 
 __all__ = [
     "APP_NAME_PREFIX",
@@ -25,13 +32,28 @@ __all__ = [
     "CheckpointLabel",
     "ChoiceDomain",
     "DEFAULT_POSTGRES_PORT",
+    "DivergenceMode",
+    "DivergenceModeInput",
+    "ExploreDivergence",
+    "ExploreDivergenceInput",
+    "FaultKind",
+    "FaultPolicy",
+    "FaultPolicyInput",
     "HarnessEnv",
     "HostPort",
+    "IsolationLevel",
+    "ListenAddress",
     "MAX_CHECKPOINT_LABEL_BYTES",
     "MAX_TCP_PORT",
     "MAX_WORKER_ID",
+    "MIN_LISTEN_PORT",
     "MIN_TCP_PORT",
+    "NonEmptyCommand",
     "PostgresEndpoint",
+    "SamplingStrategy",
+    "SamplingStrategyInput",
+    "SiteKind",
+    "SqlFingerprint",
     "WorkerId",
 ]
 
@@ -42,19 +64,61 @@ def _validate_non_bool_int(raw: object, name: str) -> int:
     return raw
 
 
+def _validate_non_bool_int_range(
+    raw: object,
+    name: str,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
+    checked = _validate_non_bool_int(raw, name)
+    if checked < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {checked}")
+    if maximum is not None and checked > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {checked}")
+    return checked
+
+
 def _parse_strict_uint_str(raw: str, name: str) -> int:
-    if not raw or not raw.isascii() or not raw.isdigit():
+    if _CANONICAL_UINT_RE.fullmatch(raw) is None:
         raise ValueError(f"invalid {name} {raw!r}")
     return int(raw)
 
 
-def _parse_port_str(raw: str, context: str) -> int:
-    if not raw or not raw.isascii() or not raw.isdigit():
+def _parse_port_str(raw: str, context: str, *, min_port: int = MIN_TCP_PORT) -> int:
+    if _CANONICAL_UINT_RE.fullmatch(raw) is None:
         raise ValueError(f"invalid TCP port {raw!r} in {context!r}")
     port = int(raw)
-    if port < MIN_TCP_PORT or port > MAX_TCP_PORT:
+    if port < min_port or port > MAX_TCP_PORT:
         raise ValueError(f"TCP port out of range ({port}) in {context!r}")
     return port
+
+
+def _parse_socket_addr_parts(addr: str, *, min_port: int) -> tuple[str, int]:
+    if not isinstance(addr, str) or not addr:
+        raise ValueError("socket address must not be empty")
+
+    if addr.startswith("["):
+        closing = addr.find("]")
+        if closing == -1:
+            raise ValueError(f"invalid socket address {addr!r}: unclosed IPv6 bracket")
+        host = addr[1:closing]
+        after = addr[closing + 1 :]
+        if not after.startswith(":"):
+            raise ValueError(f"invalid socket address {addr!r}: missing port")
+        port = _parse_port_str(after[1:], addr, min_port=min_port)
+    else:
+        if ":" not in addr:
+            raise ValueError(f"invalid socket address {addr!r}: missing port")
+        host, port_str = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"invalid socket address {addr!r}: IPv6 host must be bracketed")
+        port = _parse_port_str(port_str, addr, min_port=min_port)
+
+    if not host:
+        raise ValueError(f"invalid socket address {addr!r}: missing host")
+
+    return host, port
 
 
 def _normalize_host(host: str, context: str) -> str:
@@ -125,6 +189,20 @@ class WorkerId:
         """Return ``raw`` if already a :class:`WorkerId`, otherwise parse it."""
         if isinstance(raw, WorkerId):
             return raw
+        return cls.parse(raw)
+
+    @classmethod
+    def parse_cli(cls, raw: WorkerId | int | str) -> WorkerId:
+        """Parse a CLI ``--worker`` value (``<u32>`` or ``w<u32>``)."""
+        if isinstance(raw, WorkerId):
+            return raw
+        if isinstance(raw, str):
+            digits = raw[1:] if raw.startswith("w") else raw
+            if _CANONICAL_UINT_RE.fullmatch(digits) is None:
+                raise ValueError(
+                    f"invalid worker id {raw!r}: expected non-negative integer or 'w<id>'"
+                )
+            return cls(int(digits))
         return cls.parse(raw)
 
     @property
@@ -222,29 +300,7 @@ class HostPort:
     @classmethod
     def parse(cls, addr: str) -> HostPort:
         """Parse an IPv4/hostname ``host:port`` or bracketed IPv6 ``[host]:port`` string."""
-        if not isinstance(addr, str) or not addr:
-            raise ValueError("socket address must not be empty")
-
-        if addr.startswith("["):
-            closing = addr.find("]")
-            if closing == -1:
-                raise ValueError(f"invalid socket address {addr!r}: unclosed IPv6 bracket")
-            host = addr[1:closing]
-            after = addr[closing + 1 :]
-            if not after.startswith(":"):
-                raise ValueError(f"invalid socket address {addr!r}: missing port")
-            port = _parse_port_str(after[1:], addr)
-        else:
-            if ":" not in addr:
-                raise ValueError(f"invalid socket address {addr!r}: missing port")
-            host, port_str = addr.rsplit(":", 1)
-            if ":" in host:
-                raise ValueError(f"invalid socket address {addr!r}: IPv6 host must be bracketed")
-            port = _parse_port_str(port_str, addr)
-
-        if not host:
-            raise ValueError(f"invalid socket address {addr!r}: missing host")
-
+        host, port = _parse_socket_addr_parts(addr, min_port=MIN_TCP_PORT)
         return cls(host=host, port=port)
 
     @classmethod
@@ -259,6 +315,227 @@ class HostPort:
         if ":" in self.host:
             return f"[{self.host}]:{self.port}"
         return f"{self.host}:{self.port}"
+
+
+@dataclass(frozen=True, slots=True)
+class ListenAddress:
+    """Validated TCP bind address with normalized host and port in ``0..=65535``."""
+
+    host: str
+    port: int
+
+    def __post_init__(self) -> None:
+        normalized = _normalize_host(self.host, f"{self.host}:{self.port}")
+        object.__setattr__(self, "host", normalized)
+        _validate_non_bool_int_range(
+            self.port, "port", minimum=MIN_LISTEN_PORT, maximum=MAX_TCP_PORT
+        )
+
+    @classmethod
+    def parse(cls, addr: str) -> ListenAddress:
+        """Parse an IPv4/hostname ``host:port`` or bracketed IPv6 ``[host]:port`` bind address."""
+        host, port = _parse_socket_addr_parts(addr, min_port=MIN_LISTEN_PORT)
+        return cls(host=host, port=port)
+
+    @classmethod
+    def coerce(cls, raw: ListenAddress | HostPort | str) -> ListenAddress:
+        """Return ``raw`` if already a :class:`ListenAddress`, otherwise parse it."""
+        if isinstance(raw, ListenAddress):
+            return raw
+        if isinstance(raw, HostPort):
+            return cls(host=raw.host, port=raw.port)
+        return cls.parse(raw)
+
+    def format_authority(self) -> str:
+        """Format as ``host:port``, bracketing IPv6 literals without re-validating."""
+        if ":" in self.host:
+            return f"[{self.host}]:{self.port}"
+        return f"{self.host}:{self.port}"
+
+
+class _ParsedStrEnum(str, Enum):
+    """Base class for validated snake_case protocol enums compatible with Python 3.10+."""
+
+    def __str__(self) -> str:
+        return self.value
+
+    @classmethod
+    def parse(cls, raw: str):
+        """Parse a canonical snake_case string into this enum."""
+        if not isinstance(raw, str):
+            raise ValueError(f"invalid {cls.__name__} {raw!r}: expected str")
+        try:
+            return cls(raw)
+        except ValueError as exc:
+            allowed = sorted(member.value for member in cls)
+            raise ValueError(
+                f"invalid {cls.__name__} {raw!r}: expected one of {allowed}"
+            ) from exc
+
+    @classmethod
+    def coerce(cls, raw: str):
+        """Return ``raw`` if already an instance of this enum, otherwise parse it."""
+        if isinstance(raw, cls):
+            return raw
+        return cls.parse(raw)
+
+
+class FaultPolicy(_ParsedStrEnum):
+    """Policy controlling how ``pgsim`` handles unmatched scheduled faults."""
+
+    STRICT = "strict"
+    PERMISSIVE = "permissive"
+
+
+class DivergenceMode(_ParsedStrEnum):
+    """Behavior when ``pgsim replay`` encounters a schedule or choice divergence."""
+
+    STRICT = "strict"
+    FALLBACK = "fallback"
+
+
+class ExploreDivergence(_ParsedStrEnum):
+    """Behavior when ``pgsim explore`` encounters a non-deterministic divergence."""
+
+    FAIL_FAST = "fail_fast"
+    SKIP_AND_CONTINUE = "skip_and_continue"
+
+
+class SamplingStrategy(_ParsedStrEnum):
+    """Fault-site sampling strategy for ``pgsim sweep``."""
+
+    UNIFORM = "uniform"
+    PREFIX = "prefix"
+
+
+class FaultKind(_ParsedStrEnum):
+    """Supported fault-injection classes emitted by the ``pgsim`` CLI and wire protocol."""
+
+    AMBIGUOUS_COMMIT = "ambiguous_commit"
+    SERIALIZATION_FAILURE = "serialization_failure"
+    DEADLOCK_DETECTED = "deadlock_detected"
+    LOCK_NOT_AVAILABLE = "lock_not_available"
+    STATEMENT_TIMEOUT = "statement_timeout"
+    READ_ONLY_TRANSACTION = "read_only_transaction"
+    DISCONNECT = "disconnect"
+
+
+class SiteKind(_ParsedStrEnum):
+    """Wire boundary site classifications observed by the proxy."""
+
+    EXECUTABLE_QUERY = "executable_query"
+    COMMIT_BOUNDARY = "commit_boundary"
+    AUTOCOMMIT_DML = "autocommit_dml"
+
+
+class IsolationLevel(_ParsedStrEnum):
+    """Effective PostgreSQL transaction isolation level recorded at a fault site."""
+
+    READ_UNCOMMITTED = "read_uncommitted"
+    READ_COMMITTED = "read_committed"
+    REPEATABLE_READ = "repeatable_read"
+    SERIALIZABLE = "serializable"
+
+
+FaultPolicyInput: TypeAlias = FaultPolicy | Literal["strict", "permissive"]
+DivergenceModeInput: TypeAlias = DivergenceMode | Literal["strict", "fallback"]
+ExploreDivergenceInput: TypeAlias = (
+    ExploreDivergence | Literal["fail_fast", "skip_and_continue"]
+)
+SamplingStrategyInput: TypeAlias = SamplingStrategy | Literal["uniform", "prefix"]
+
+
+@dataclass(frozen=True, slots=True)
+class SqlFingerprint:
+    """Validated canonical 16-character lowercase hexadecimal SQL fingerprint."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.value, str) or _SQL_FINGERPRINT_RE.fullmatch(self.value) is None:
+            raise ValueError(
+                f"sql_fingerprint must be 16 lowercase hex chars, got {self.value!r}"
+            )
+
+    def __str__(self) -> str:
+        return self.value
+
+    @classmethod
+    def parse(cls, raw: str) -> SqlFingerprint:
+        """Strictly parse a 16-character lowercase hexadecimal fingerprint."""
+        return cls(raw)
+
+    @classmethod
+    def coerce(cls, raw: SqlFingerprint | str) -> SqlFingerprint:
+        """Return ``raw`` if already a :class:`SqlFingerprint`, otherwise parse it strictly."""
+        if isinstance(raw, SqlFingerprint):
+            return raw
+        return cls.parse(raw)
+
+    @classmethod
+    def parse_cli(cls, raw: SqlFingerprint | str) -> SqlFingerprint:
+        """Parse a CLI ``--fingerprint`` value (optional ``0x`` prefix, 1..=16 hex digits)."""
+        if isinstance(raw, SqlFingerprint):
+            return raw
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"sql_fingerprint must be a hex string, got {type(raw).__name__}"
+            )
+        trimmed = raw[2:] if raw.startswith(("0x", "0X")) else raw
+        if not trimmed or _ASCII_HEX_RE.fullmatch(trimmed) is None:
+            raise ValueError(
+                f"invalid sql_fingerprint {raw!r}: expected hexadecimal u64 fingerprint"
+            )
+        numeric = int(trimmed, 16)
+        if numeric > _MAX_U64:
+            raise ValueError(
+                f"invalid sql_fingerprint {raw!r}: hexadecimal fingerprint overflows u64"
+            )
+        return cls(f"{numeric:016x}")
+
+
+@dataclass(frozen=True, slots=True)
+class NonEmptyCommand:
+    """Immutable non-empty argv tuple of non-empty strings for CLI harness execution."""
+
+    parts: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.parts, tuple):
+            raise TypeError("NonEmptyCommand.parts must be a tuple of strings")
+        if not self.parts:
+            raise ValueError("command must not be empty")
+        for part in self.parts:
+            if not isinstance(part, str):
+                raise TypeError(
+                    f"command entries must be str, got {type(part).__name__}"
+                )
+            if not part:
+                raise ValueError("command entries must not be empty")
+
+    @classmethod
+    def parse(cls, command: Sequence[str]) -> NonEmptyCommand:
+        """Validate a sequence of non-empty strings without silently stringifying entries."""
+        if isinstance(command, (str, bytes)):
+            raise TypeError("command must be a sequence of strings, not a raw str/bytes")
+        return cls(tuple(command))
+
+    @classmethod
+    def coerce(cls, command: NonEmptyCommand | Sequence[str]) -> NonEmptyCommand:
+        """Return ``command`` if already a :class:`NonEmptyCommand`, otherwise parse it."""
+        if isinstance(command, NonEmptyCommand):
+            return command
+        return cls.parse(command)
+
+    def __len__(self) -> int:
+        return len(self.parts)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.parts)
+
+    def to_list(self) -> list[str]:
+        """Return a mutable list copy of the command parts."""
+        return list(self.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,7 +689,7 @@ class ActiveWorkers:
         workers: set[WorkerId] = set()
         for part in raw.split(","):
             token = part.strip(_ASCII_WHITESPACE)
-            if not token or not token.isascii() or not token.isdigit():
+            if _CANONICAL_UINT_RE.fullmatch(token) is None:
                 raise ValueError(f"invalid worker id {part!r} in PGSIM_WORKERS={raw!r}")
             try:
                 workers.add(WorkerId.parse(token))

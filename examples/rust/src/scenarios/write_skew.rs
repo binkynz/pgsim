@@ -1,6 +1,6 @@
 //! Scenario 02: `REPEATABLE READ` disjoint-row write skew.
 
-use pgsim::{error as sim_error, explore, prelude::*, wire::sqlstate};
+use pgsim::{prelude::*, wire::sqlstate};
 
 use super::{ScenarioError, ScenarioKind, ScenarioOutcome, explore_outcome, sqlstate_code};
 
@@ -104,9 +104,7 @@ pub(super) async fn fixed(db: &pgsim_testdb::TestDb) -> Result<ScenarioOutcome, 
     )
 }
 
-async fn check_on_call(
-    scenario: Scenario,
-) -> Result<explore::BoundedExhaustiveOutcome, ScenarioError> {
+async fn check_on_call(scenario: Scenario) -> Result<BoundedExhaustiveOutcome, ScenarioError> {
     let outcome = scenario
         .explore()
         .max_runs(16)
@@ -114,11 +112,11 @@ async fn check_on_call(
             let on_call: i64 = ctx.query_scalar(COUNT_ON_CALL_SQL).await?;
 
             if on_call >= 1 {
-                Ok::<_, sim_error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "write skew: expected at least 1 on-call doctor, got {on_call}"
-                )))
+                ))
             }
         })
         .await?;

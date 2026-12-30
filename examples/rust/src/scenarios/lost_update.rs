@@ -1,6 +1,6 @@
 //! Scenario 01: `READ COMMITTED` read-modify-write lost update.
 
-use pgsim::{error as sim_error, explore, prelude::*};
+use pgsim::prelude::*;
 
 use super::{ScenarioError, ScenarioKind, ScenarioOutcome, explore_outcome};
 
@@ -33,7 +33,7 @@ pub(super) async fn fixed(db: &pgsim_testdb::TestDb) -> Result<ScenarioOutcome, 
 async fn explore_deposits(
     db: &pgsim_testdb::TestDb,
     read_sql: &'static str,
-) -> Result<explore::BoundedExhaustiveOutcome, ScenarioError> {
+) -> Result<BoundedExhaustiveOutcome, ScenarioError> {
     let init = db.connect().await?;
     init.batch_execute(SETUP_SQL).await?;
     drop(init);
@@ -54,7 +54,7 @@ async fn explore_deposits(
                 .await?;
             client.simple_query("COMMIT").await?;
 
-            Ok::<_, sim_error::SimError>(())
+            Ok::<_, SimError>(())
         })
         .explore()
         .max_runs(16)
@@ -64,11 +64,11 @@ async fn explore_deposits(
                 .await?;
 
             if balance == EXPECTED_BALANCE {
-                Ok::<_, sim_error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "lost update: expected balance {EXPECTED_BALANCE}, got {balance}"
-                )))
+                ))
             }
         })
         .await?;

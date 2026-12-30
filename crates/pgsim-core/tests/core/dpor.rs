@@ -420,11 +420,11 @@ fn advisory_lock_key_footprint_canonical_serde_and_merge() {
 
     // Malformed advisory entries must still fail validation.
     let empty_modes =
-        r#"{"Observed":{"relations":{},"advisory":[[{"classid":0,"objid":1,"objsubid":1},[]]]}}"#;
+        r#"{"observed":{"relations":{},"advisory":[[{"classid":0,"objid":1,"objsubid":1},[]]]}}"#;
     assert!(
         serde_json::from_str::<policy::dpor::dependence::AccessFootprint>(empty_modes).is_err()
     );
 
-    let dup_keys = r#"{"Observed":{"relations":{},"advisory":[[{"classid":0,"objid":1,"objsubid":1},["Exclusive"]],[{"classid":0,"objid":1,"objsubid":1},["Share"]]]}}"#;
+    let dup_keys = r#"{"observed":{"relations":{},"advisory":[[{"classid":0,"objid":1,"objsubid":1},["exclusive"]],[{"classid":0,"objid":1,"objsubid":1},["share"]]]}}"#;
     assert!(serde_json::from_str::<policy::dpor::dependence::AccessFootprint>(dup_keys).is_err());
 }

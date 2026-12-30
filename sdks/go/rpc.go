@@ -99,15 +99,62 @@ type opOnlyRequest struct {
 	Op string `json:"op"`
 }
 
-type rpcResponse struct {
-	Status          string            `json:"status"`
-	ProtocolVersion *uint32           `json:"protocol_version,omitempty"`
-	PgsimVersion    *string           `json:"pgsim_version,omitempty"`
-	Capabilities    []*string         `json:"capabilities,omitempty"`
-	Value           *int              `json:"value,omitempty"`
-	Workers         map[string]string `json:"workers,omitempty"`
-	Step            *uint64           `json:"step,omitempty"`
-	Message         *string           `json:"message,omitempty"`
+// rpcResponse is a sealed union of validated Control RPC response variants.
+type rpcResponse interface {
+	isRPCResponse()
+	statusName() string
+}
+
+type okRPCResponse struct{}
+
+func (okRPCResponse) isRPCResponse()     {}
+func (okRPCResponse) statusName() string { return "ok" }
+
+type helloRPCResponse struct {
+	protocolVersion uint32
+	pgsimVersion    string
+	capabilities    []string
+}
+
+func (helloRPCResponse) isRPCResponse()     {}
+func (helloRPCResponse) statusName() string { return "hello" }
+
+type choiceRPCResponse struct {
+	value int
+}
+
+func (choiceRPCResponse) isRPCResponse()     {}
+func (choiceRPCResponse) statusName() string { return "choice" }
+
+type statusRPCResponse struct {
+	workers map[WorkerID]WorkerState
+	step    uint64
+}
+
+func (statusRPCResponse) isRPCResponse()     {}
+func (statusRPCResponse) statusName() string { return "status" }
+
+type errorRPCResponse struct {
+	message string
+}
+
+func (errorRPCResponse) isRPCResponse()     {}
+func (errorRPCResponse) statusName() string { return "error" }
+
+type unknownRPCResponse struct {
+	status string
+}
+
+func (unknownRPCResponse) isRPCResponse()       {}
+func (r unknownRPCResponse) statusName() string { return r.status }
+
+func validateAllowedMapKeys(fields map[string]json.RawMessage, allowed map[string]struct{}, kind string) error {
+	for k := range fields {
+		if _, ok := allowed[k]; !ok {
+			return fmt.Errorf("unexpected field %q in %s", k, kind)
+		}
+	}
+	return nil
 }
 
 func validateAllowedJSONKeys(raw []byte, allowed map[string]struct{}, kind string) error {
@@ -115,12 +162,185 @@ func validateAllowedJSONKeys(raw []byte, allowed map[string]struct{}, kind strin
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return fmt.Errorf("invalid %s JSON object: %v", kind, err)
 	}
-	for k := range fields {
-		if _, ok := allowed[k]; !ok {
-			return fmt.Errorf("unexpected field %q in %s", k, kind)
-		}
+	return validateAllowedMapKeys(fields, allowed, kind)
+}
+
+func decodeStrictObjectMap(trimmed []byte, kind string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var fields map[string]json.RawMessage
+	if err := dec.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("invalid %s JSON object: %v", kind, err)
 	}
-	return nil
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("unexpected trailing JSON data")
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("invalid %s JSON object: expected object", kind)
+	}
+	return fields, nil
+}
+
+func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
+	fields, err := decodeStrictObjectMap(trimmed, "control RPC response")
+	if err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode control RPC response: %v", err), err)
+	}
+
+	rawStatus, ok := fields["status"]
+	if !ok {
+		return nil, true, newRPCError(op, "", "missing status in control RPC response", nil)
+	}
+	var status string
+	if err := json.Unmarshal(rawStatus, &status); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode control RPC response status: %v", err), err)
+	}
+
+	switch status {
+	case "ok":
+		if err := validateAllowedMapKeys(fields, okResponseKeys, "ok response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return okRPCResponse{}, false, nil
+
+	case "hello":
+		if err := validateAllowedMapKeys(fields, helloResponseKeys, "hello response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return parseHelloRPCResponse(op, status, fields)
+
+	case "choice":
+		if err := validateAllowedMapKeys(fields, choiceResponseKeys, "choice response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return parseChoiceRPCResponse(op, status, fields)
+
+	case "status":
+		if err := validateAllowedMapKeys(fields, statusResponseKeys, "status response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return parseStatusRPCResponse(op, status, fields)
+
+	case "error":
+		if err := validateAllowedMapKeys(fields, errorResponseKeys, "error response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		rawMsg, ok := fields["message"]
+		if !ok || bytes.Equal(bytes.TrimSpace(rawMsg), []byte("null")) {
+			return nil, true, newRPCError(op, "", "missing message in error response", nil)
+		}
+		var msg string
+		if err := json.Unmarshal(rawMsg, &msg); err != nil {
+			return nil, true, newRPCError(op, "", fmt.Sprintf("decode error response message: %v", err), err)
+		}
+		return errorRPCResponse{message: msg}, false, newRPCError(op, "error", msg, nil)
+
+	default:
+		return unknownRPCResponse{status: status}, false, nil
+	}
+}
+
+func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
+	rawVer, ok := fields["protocol_version"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawVer), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing protocol_version in hello response", nil)
+	}
+	var protoVer uint32
+	if err := json.Unmarshal(rawVer, &protoVer); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode hello response protocol_version: %v", err), err)
+	}
+	if protoVer != ProtocolVersion {
+		verErr := &ProtocolVersionError{
+			ServerVersion:   protoVer,
+			ExpectedVersion: ProtocolVersion,
+			Source:          "rpc",
+		}
+		return nil, false, newRPCError(op, "protocol_mismatch", verErr.Error(), verErr)
+	}
+
+	rawPgsimVer, ok := fields["pgsim_version"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawPgsimVer), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing pgsim_version in hello response", nil)
+	}
+	var pgsimVer string
+	if err := json.Unmarshal(rawPgsimVer, &pgsimVer); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode hello response pgsim_version: %v", err), err)
+	}
+
+	rawCaps, ok := fields["capabilities"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawCaps), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing capabilities in hello response", nil)
+	}
+	var rawCapPtrs []*string
+	if err := json.Unmarshal(rawCaps, &rawCapPtrs); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode hello response capabilities: %v", err), err)
+	}
+	caps := make([]string, len(rawCapPtrs))
+	for i, capPtr := range rawCapPtrs {
+		if capPtr == nil {
+			return nil, false, newRPCError(op, status, fmt.Sprintf("null capability at index %d in hello response", i), nil)
+		}
+		caps[i] = *capPtr
+	}
+
+	return helloRPCResponse{
+		protocolVersion: protoVer,
+		pgsimVersion:    pgsimVer,
+		capabilities:    caps,
+	}, false, nil
+}
+
+func parseChoiceRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
+	rawVal, ok := fields["value"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing value in choice response", nil)
+	}
+	var val int
+	if err := json.Unmarshal(rawVal, &val); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode choice response value: %v", err), err)
+	}
+	return choiceRPCResponse{value: val}, false, nil
+}
+
+func parseStatusRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
+	rawWorkers, ok := fields["workers"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawWorkers), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing workers map in status response", nil)
+	}
+	var workerMap map[string]string
+	if err := json.Unmarshal(rawWorkers, &workerMap); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode status response workers: %v", err), err)
+	}
+
+	rawStep, ok := fields["step"]
+	if !ok || bytes.Equal(bytes.TrimSpace(rawStep), []byte("null")) {
+		return nil, false, newRPCError(op, status, "missing step counter in status response", nil)
+	}
+	var step uint64
+	if err := json.Unmarshal(rawStep, &step); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode status response step: %v", err), err)
+	}
+
+	workers := make(map[WorkerID]WorkerState, len(workerMap))
+	for k, rawState := range workerMap {
+		if !isCanonicalDecimalKey(k) {
+			return nil, false, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: must be canonical decimal", k), nil)
+		}
+		id, err := ParseWorkerID(k)
+		if err != nil {
+			return nil, false, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: %v", k, err), err)
+		}
+		state, err := ParseWorkerState(rawState)
+		if err != nil {
+			return nil, false, newRPCError(op, status, fmt.Sprintf("worker %d: %v", id, err), err)
+		}
+		workers[id] = state
+	}
+
+	return statusRPCResponse{
+		workers: workers,
+		step:    step,
+	}, false, nil
 }
 
 func isCanonicalDecimalKey(k string) bool {
@@ -292,20 +512,20 @@ func (c *ControlRPCClient) readBoundedLine(op string, maxLineBytes int) ([]byte,
 
 func (c *ControlRPCClient) send(ctx context.Context, op string, req any) (rpcResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return rpcResponse{}, newRPCError(op, "", err.Error(), err)
+		return nil, newRPCError(op, "", err.Error(), err)
 	}
 
 	select {
 	case <-ctx.Done():
-		return rpcResponse{}, newRPCError(op, "", ctx.Err().Error(), ctx.Err())
+		return nil, newRPCError(op, "", ctx.Err().Error(), ctx.Err())
 	case <-c.closeCh:
-		return rpcResponse{}, newRPCError(op, "", ErrClientClosed.Error(), ErrClientClosed)
+		return nil, newRPCError(op, "", ErrClientClosed.Error(), ErrClientClosed)
 	case <-c.gate:
 	}
 	defer func() { c.gate <- struct{}{} }()
 
 	if err := ctx.Err(); err != nil {
-		return rpcResponse{}, newRPCError(op, "", err.Error(), err)
+		return nil, newRPCError(op, "", err.Error(), err)
 	}
 
 	c.stateMu.Lock()
@@ -315,7 +535,7 @@ func (c *ControlRPCClient) send(ctx context.Context, op string, req any) (rpcRes
 	c.stateMu.Unlock()
 
 	if conn == nil {
-		return rpcResponse{}, newRPCError(op, "", ErrClientClosed.Error(), ErrClientClosed)
+		return nil, newRPCError(op, "", ErrClientClosed.Error(), ErrClientClosed)
 	}
 
 	var deadline time.Time
@@ -343,65 +563,39 @@ func (c *ControlRPCClient) send(ctx context.Context, op string, req any) (rpcRes
 
 	encoded, err := json.Marshal(req)
 	if err != nil {
-		return rpcResponse{}, newRPCError(op, "", fmt.Sprintf("encode control RPC request: %v", err), err)
+		return nil, newRPCError(op, "", fmt.Sprintf("encode control RPC request: %v", err), err)
 	}
 	encoded = append(encoded, '\n')
 
 	if _, err := conn.Write(encoded); err != nil {
 		_ = c.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcResponse{}, newRPCError(op, "", fmt.Sprintf("write control RPC request canceled: %v", ctxErr), ctxErr)
+			return nil, newRPCError(op, "", fmt.Sprintf("write control RPC request canceled: %v", ctxErr), ctxErr)
 		}
-		return rpcResponse{}, newRPCError(op, "", fmt.Sprintf("write control RPC request: %v", err), err)
+		return nil, newRPCError(op, "", fmt.Sprintf("write control RPC request: %v", err), err)
 	}
 
 	raw, err := c.readBoundedLine(op, maxLineBytes)
 	if err != nil {
 		_ = c.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcResponse{}, newRPCError(op, "", fmt.Sprintf("read control RPC response canceled: %v", ctxErr), ctxErr)
+			return nil, newRPCError(op, "", fmt.Sprintf("read control RPC response canceled: %v", ctxErr), ctxErr)
 		}
-		return rpcResponse{}, err
+		return nil, err
 	}
 
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		_ = c.Close()
-		return rpcResponse{}, newRPCError(op, "", "control RPC response must be a JSON object", nil)
+		return nil, newRPCError(op, "", "control RPC response must be a JSON object", nil)
 	}
 
-	var resp rpcResponse
-	if err := decodeStrictObject(trimmed, &resp); err != nil {
+	resp, poison, err := parseRPCResponse(op, trimmed)
+	if poison {
 		_ = c.Close()
-		return rpcResponse{}, newRPCError(op, "", fmt.Sprintf("decode control RPC response: %v", err), err)
 	}
-
-	var allowed map[string]struct{}
-	switch resp.Status {
-	case "ok":
-		allowed = okResponseKeys
-	case "hello":
-		allowed = helloResponseKeys
-	case "choice":
-		allowed = choiceResponseKeys
-	case "status":
-		allowed = statusResponseKeys
-	case "error":
-		allowed = errorResponseKeys
-	}
-	if allowed != nil {
-		if err := validateAllowedJSONKeys(trimmed, allowed, resp.Status+" response"); err != nil {
-			_ = c.Close()
-			return rpcResponse{}, newRPCError(op, "", err.Error(), err)
-		}
-	}
-
-	if resp.Status == "error" {
-		if resp.Message == nil {
-			_ = c.Close()
-			return rpcResponse{}, newRPCError(op, "", "missing message in error response", nil)
-		}
-		return rpcResponse{}, newRPCError(op, "error", *resp.Message, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return resp, nil
@@ -412,11 +606,11 @@ func (c *ControlRPCClient) expectOk(ctx context.Context, op string, req any) err
 	if err != nil {
 		return err
 	}
-	if resp.Status != "ok" {
+	if _, ok := resp.(okRPCResponse); !ok {
 		return newRPCError(
 			op,
-			resp.Status,
-			fmt.Sprintf("expected 'ok' response for %q, got %q", op, resp.Status),
+			resp.statusName(),
+			fmt.Sprintf("expected 'ok' response for %q, got %q", op, resp.statusName()),
 			nil,
 		)
 	}
@@ -443,42 +637,19 @@ func (c *ControlRPCClient) Hello(ctx context.Context, sdk, sdkVersion string) (H
 	if err != nil {
 		return HelloResponse{}, err
 	}
-	if resp.Status != "hello" {
+	hello, ok := resp.(helloRPCResponse)
+	if !ok {
 		return HelloResponse{}, newRPCError(
 			"hello",
-			resp.Status,
-			fmt.Sprintf("expected 'hello' response, got %q", resp.Status),
+			resp.statusName(),
+			fmt.Sprintf("expected 'hello' response, got %q", resp.statusName()),
 			nil,
 		)
 	}
-	if resp.ProtocolVersion == nil {
-		return HelloResponse{}, newRPCError("hello", resp.Status, "missing protocol_version in hello response", nil)
-	}
-	if *resp.ProtocolVersion != ProtocolVersion {
-		verErr := &ProtocolVersionError{
-			ServerVersion:   *resp.ProtocolVersion,
-			ExpectedVersion: ProtocolVersion,
-			Source:          "rpc",
-		}
-		return HelloResponse{}, newRPCError("hello", "protocol_mismatch", verErr.Error(), verErr)
-	}
-	if resp.PgsimVersion == nil {
-		return HelloResponse{}, newRPCError("hello", resp.Status, "missing pgsim_version in hello response", nil)
-	}
-	if resp.Capabilities == nil {
-		return HelloResponse{}, newRPCError("hello", resp.Status, "missing capabilities in hello response", nil)
-	}
-	caps := make([]string, len(resp.Capabilities))
-	for i, capPtr := range resp.Capabilities {
-		if capPtr == nil {
-			return HelloResponse{}, newRPCError("hello", resp.Status, fmt.Sprintf("null capability at index %d in hello response", i), nil)
-		}
-		caps[i] = *capPtr
-	}
 	return HelloResponse{
-		ProtocolVersion: *resp.ProtocolVersion,
-		PgsimVersion:    *resp.PgsimVersion,
-		Capabilities:    caps,
+		ProtocolVersion: hello.protocolVersion,
+		PgsimVersion:    hello.pgsimVersion,
+		Capabilities:    hello.capabilities,
 	}, nil
 }
 
@@ -519,27 +690,24 @@ func (c *ControlRPCClient) Choose(ctx context.Context, workerID WorkerID, domain
 	if err != nil {
 		return 0, err
 	}
-	if resp.Status != "choice" {
+	choice, ok := resp.(choiceRPCResponse)
+	if !ok {
 		return 0, newRPCError(
 			"choose",
-			resp.Status,
-			fmt.Sprintf("expected 'choice' response, got %q", resp.Status),
+			resp.statusName(),
+			fmt.Sprintf("expected 'choice' response, got %q", resp.statusName()),
 			nil,
 		)
 	}
-	if resp.Value == nil {
-		return 0, newRPCError("choose", resp.Status, "missing value in choice response", nil)
-	}
-	val := *resp.Value
-	if val < 0 || val >= domain.Len() {
+	if choice.value < 0 || choice.value >= domain.Len() {
 		return 0, newRPCError(
 			"choose",
-			resp.Status,
-			fmt.Sprintf("choice value %d out of bounds for domainLen=%d", val, domain.Len()),
+			resp.statusName(),
+			fmt.Sprintf("choice value %d out of bounds for domainLen=%d", choice.value, domain.Len()),
 			nil,
 		)
 	}
-	return val, nil
+	return choice.value, nil
 }
 
 // Status queries current worker states and the completed-step counter.
@@ -548,40 +716,18 @@ func (c *ControlRPCClient) Status(ctx context.Context) (StatusResponse, error) {
 	if err != nil {
 		return StatusResponse{}, err
 	}
-	if resp.Status != "status" {
+	st, ok := resp.(statusRPCResponse)
+	if !ok {
 		return StatusResponse{}, newRPCError(
 			"status",
-			resp.Status,
-			fmt.Sprintf("expected 'status' response, got %q", resp.Status),
+			resp.statusName(),
+			fmt.Sprintf("expected 'status' response, got %q", resp.statusName()),
 			nil,
 		)
 	}
-	if resp.Workers == nil {
-		return StatusResponse{}, newRPCError("status", resp.Status, "missing workers map in status response", nil)
-	}
-	if resp.Step == nil {
-		return StatusResponse{}, newRPCError("status", resp.Status, "missing step counter in status response", nil)
-	}
-
-	workers := make(map[WorkerID]WorkerState, len(resp.Workers))
-	for k, rawState := range resp.Workers {
-		if !isCanonicalDecimalKey(k) {
-			return StatusResponse{}, newRPCError("status", resp.Status, fmt.Sprintf("invalid worker id key %q: must be canonical decimal", k), nil)
-		}
-		id, err := ParseWorkerID(k)
-		if err != nil {
-			return StatusResponse{}, newRPCError("status", resp.Status, fmt.Sprintf("invalid worker id key %q: %v", k, err), err)
-		}
-		state, err := ParseWorkerState(rawState)
-		if err != nil {
-			return StatusResponse{}, newRPCError("status", resp.Status, fmt.Sprintf("worker %d: %v", id, err), err)
-		}
-		workers[id] = state
-	}
-
 	return StatusResponse{
-		Workers: workers,
-		Step:    *resp.Step,
+		Workers: st.workers,
+		Step:    st.step,
 	}, nil
 }
 

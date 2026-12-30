@@ -1,0 +1,242 @@
+import { ParseError } from "./errors.ts";
+import { isNonNegativeSafeInteger, isPositiveSafeInteger, isU32Integer } from "./json.ts";
+import type {
+  CommonRunnerOptions,
+  ExploreOptions,
+  FuzzOptions,
+  ShrinkOptions,
+  SweepOptions,
+} from "./runner-types.ts";
+import {
+  MAX_WORKER_ID,
+  parseExploreDivergence,
+  parseExtraArgs,
+  parseFaultKind,
+  parseFaultPolicy,
+  parseNonEmptyCommand,
+  parseNonEmptyPath,
+  parseSamplingStrategy,
+  parseSiteKind,
+  parseSqlFingerprintCli,
+  parseWorkerIdCli,
+  validatePositiveTimeout,
+} from "./types.ts";
+import type { FaultKind, NonEmptyCommand, SiteKind, WorkerId } from "./types.ts";
+import { formatPostgresEndpoint, resolveUpstreamEndpoint } from "./url.ts";
+
+function parseFaultKindsOption(faultKinds: readonly FaultKind[]): readonly FaultKind[] {
+  return faultKinds.map((kind) => parseFaultKind(kind, "faultKinds"));
+}
+
+function parseSiteKindsOption(siteKinds: readonly SiteKind[]): readonly SiteKind[] {
+  return siteKinds.map((kind) => parseSiteKind(kind, "siteKinds"));
+}
+
+function parseCommonOptions(options: CommonRunnerOptions): string {
+  const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
+  if (options.resetSql !== undefined && typeof options.resetSql !== "string") {
+    throw new ParseError("resetSql must be a string", "resetSql");
+  }
+  if (options.traceOut !== undefined) {
+    parseNonEmptyPath(options.traceOut, "traceOut");
+  }
+  if (options.extraArgs !== undefined) {
+    parseExtraArgs(options.extraArgs, "extraArgs");
+  }
+  if (options.timeoutMs !== undefined) {
+    validatePositiveTimeout(options.timeoutMs, "timeoutMs");
+  }
+
+  return upstreamUrl;
+}
+
+function appendCommonArgs(args: string[], upstreamUrl: string, options: CommonRunnerOptions): void {
+  args.push("--upstream", upstreamUrl);
+  if (options.resetSql !== undefined) {
+    args.push("--reset-sql", options.resetSql);
+  }
+  if (options.traceOut !== undefined) {
+    args.push("--trace-out", options.traceOut);
+  }
+  for (const extra of options.extraArgs ?? []) {
+    args.push(extra);
+  }
+  args.push("--json");
+}
+
+function pushNonNegativeInt(args: string[], flag: string, value: number, field: string): void {
+  if (!isNonNegativeSafeInteger(value)) {
+    throw new ParseError(`${field} must be a non-negative safe integer, got ${String(value)}`, field);
+  }
+  args.push(flag, String(value));
+}
+
+function pushPositiveInt(args: string[], flag: string, value: number, field: string): void {
+  if (!isPositiveSafeInteger(value)) {
+    throw new ParseError(`${field} must be a safe integer >= 1, got ${String(value)}`, field);
+  }
+  args.push(flag, String(value));
+}
+
+function pushU32Int(args: string[], flag: string, value: number, field: string): void {
+  if (!isU32Integer(value)) {
+    throw new ParseError(`${field} must be an integer in 0..=${MAX_WORKER_ID}, got ${String(value)}`, field);
+  }
+  args.push(flag, String(value));
+}
+
+export function buildExploreArgs(
+  command: NonEmptyCommand | readonly string[],
+  options: ExploreOptions,
+): string[] {
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseCommonOptions(options);
+  const args: string[] = ["explore"];
+
+  if (options.maxChoiceDepth !== undefined) {
+    pushNonNegativeInt(args, "--max-choice-depth", options.maxChoiceDepth, "maxChoiceDepth");
+  }
+  if (options.maxChoiceRuns !== undefined) {
+    pushPositiveInt(args, "--max-choice-runs", options.maxChoiceRuns, "maxChoiceRuns");
+  }
+  if (options.maxPreemptions !== undefined) {
+    pushU32Int(args, "--max-preemptions", options.maxPreemptions, "maxPreemptions");
+  }
+  if (options.maxDporRuns !== undefined) {
+    pushPositiveInt(args, "--max-dpor-runs", options.maxDporRuns, "maxDporRuns");
+  }
+  if (options.maxSteps !== undefined) {
+    pushPositiveInt(args, "--max-steps", options.maxSteps, "maxSteps");
+  }
+  if (options.divergence !== undefined) {
+    args.push("--divergence", parseExploreDivergence(options.divergence));
+  }
+
+  appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}
+
+export function buildSweepArgs(
+  command: NonEmptyCommand | readonly string[],
+  options: SweepOptions,
+): string[] {
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseCommonOptions(options);
+  const args: string[] = ["sweep"];
+
+  if (options.seed !== undefined) {
+    pushNonNegativeInt(args, "--seed", options.seed, "seed");
+  }
+  if (options.maxPreemptions !== undefined) {
+    pushU32Int(args, "--max-preemptions", options.maxPreemptions, "maxPreemptions");
+  }
+  if (options.yieldBudget !== undefined) {
+    pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
+  }
+  if (options.faultKinds !== undefined) {
+    for (const faultKind of parseFaultKindsOption(options.faultKinds)) {
+      args.push("--fault-kind", faultKind);
+    }
+  }
+  if (options.faultPolicy !== undefined) {
+    args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
+  }
+  if (options.maxFaults !== undefined) {
+    pushNonNegativeInt(args, "--max-faults", options.maxFaults, "maxFaults");
+  }
+  for (const rawWorker of options.workers ?? []) {
+    let workerId: WorkerId;
+    try {
+      workerId = parseWorkerIdCli(rawWorker, "workers");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ParseError(`invalid workers entry: ${msg}`, "workers");
+    }
+    args.push("--worker", String(workerId));
+  }
+  if (options.siteKinds !== undefined) {
+    for (const siteKind of parseSiteKindsOption(options.siteKinds)) {
+      args.push("--site-kind", siteKind);
+    }
+  }
+  for (const rawFingerprint of options.fingerprints ?? []) {
+    args.push("--fingerprint", parseSqlFingerprintCli(rawFingerprint, "fingerprints"));
+  }
+  if (options.sampling !== undefined) {
+    args.push("--sampling", parseSamplingStrategy(options.sampling));
+  }
+  if (options.includeTxControl) {
+    args.push("--include-tx-control");
+  }
+
+  appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}
+
+export function buildFuzzArgs(
+  command: NonEmptyCommand | readonly string[],
+  options: FuzzOptions,
+): string[] {
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseCommonOptions(options);
+  const args: string[] = ["fuzz"];
+
+  if (options.seed !== undefined) {
+    pushNonNegativeInt(args, "--seed", options.seed, "seed");
+  }
+  if (options.maxIterations !== undefined) {
+    pushPositiveInt(args, "--max-iterations", options.maxIterations, "maxIterations");
+  }
+  if (options.initialSeeds !== undefined) {
+    pushNonNegativeInt(args, "--initial-seeds", options.initialSeeds, "initialSeeds");
+  }
+  if (options.maxFaults !== undefined) {
+    pushNonNegativeInt(args, "--max-faults", options.maxFaults, "maxFaults");
+  }
+  if (options.faultKinds !== undefined) {
+    for (const faultKind of parseFaultKindsOption(options.faultKinds)) {
+      args.push("--fault-kind", faultKind);
+    }
+  }
+  if (options.faultPolicy !== undefined) {
+    args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
+  }
+  if (options.maxPreemptions !== undefined) {
+    pushU32Int(args, "--max-preemptions", options.maxPreemptions, "maxPreemptions");
+  }
+  if (options.yieldBudget !== undefined) {
+    pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
+  }
+
+  appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}
+
+export function buildShrinkArgs(
+  tracePath: string,
+  command: NonEmptyCommand | readonly string[],
+  options: ShrinkOptions,
+): string[] {
+  const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseCommonOptions(options);
+  const args: string[] = ["shrink", validatedTracePath];
+
+  if (options.yieldBudget !== undefined) {
+    pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
+  }
+  if (options.faultPolicy !== undefined) {
+    args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
+  }
+
+  appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}

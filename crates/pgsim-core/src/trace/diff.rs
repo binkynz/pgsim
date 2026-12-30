@@ -1,0 +1,625 @@
+//! Validated structural comparison types and diffing for `.trace` v1 records.
+
+use std::{fmt, num::NonZeroUsize};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{error, fault, ids, policy, trace};
+
+/// Zero-based index of an event position inside a [`trace::Trace`] event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EventIndex(pub usize);
+
+impl EventIndex {
+    /// Returns the raw zero-based event index.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl From<usize> for EventIndex {
+    fn from(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for EventIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Validated pair guaranteeing `left != right`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    try_from = "(T, T)",
+    into = "(T, T)",
+    bound(
+        serialize = "T: Clone + Serialize",
+        deserialize = "T: PartialEq + Deserialize<'de>"
+    )
+)]
+pub struct DistinctPair<T> {
+    left: T,
+    right: T,
+}
+
+impl<T: PartialEq> DistinctPair<T> {
+    /// Constructs a validated pair enforcing `left != right`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::TraceCodec`] if `left == right`.
+    pub fn new(left: T, right: T) -> Result<Self, error::CoreError> {
+        if left == right {
+            return Err(error::CoreError::TraceCodec(
+                "distinct pair contains equal left and right values".to_owned(),
+            ));
+        }
+
+        Ok(Self { left, right })
+    }
+
+    /// Returns a validated pair when `left != right`, or `None` when equal.
+    fn diff_of(left: &T, right: &T) -> Option<Self>
+    where
+        T: Clone,
+    {
+        if left == right {
+            return None;
+        }
+
+        Self::new(left.clone(), right.clone()).ok()
+    }
+
+    /// Returns a reference to the left value.
+    #[must_use]
+    pub const fn left(&self) -> &T {
+        &self.left
+    }
+
+    /// Returns a reference to the right value.
+    #[must_use]
+    pub const fn right(&self) -> &T {
+        &self.right
+    }
+
+    /// Consumes the pair and returns `(left, right)`.
+    #[must_use]
+    pub fn into_inner(self) -> (T, T) {
+        (self.left, self.right)
+    }
+}
+
+impl<T: PartialEq> TryFrom<(T, T)> for DistinctPair<T> {
+    type Error = error::CoreError;
+
+    fn try_from((left, right): (T, T)) -> Result<Self, Self::Error> {
+        Self::new(left, right)
+    }
+}
+
+impl<T> From<DistinctPair<T>> for (T, T) {
+    fn from(pair: DistinctPair<T>) -> Self {
+        (pair.left, pair.right)
+    }
+}
+
+/// Validated modified-event record guaranteeing `left != right`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawModifiedEvent", into = "ModifiedEventWire")]
+pub struct ModifiedEvent {
+    index: EventIndex,
+    events: DistinctPair<trace::TraceEvent>,
+}
+
+#[derive(Debug, Serialize)]
+struct ModifiedEventWire {
+    index: EventIndex,
+    left: trace::TraceEvent,
+    right: trace::TraceEvent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModifiedEvent {
+    index: EventIndex,
+    left: trace::TraceEvent,
+    right: trace::TraceEvent,
+}
+
+impl ModifiedEvent {
+    /// Constructs a validated modified-event record enforcing `left != right`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::TraceCodec`] if `left == right`.
+    pub fn new(
+        index: EventIndex,
+        left: trace::TraceEvent,
+        right: trace::TraceEvent,
+    ) -> Result<Self, error::CoreError> {
+        let events = DistinctPair::new(left, right).map_err(|_| {
+            error::CoreError::TraceCodec(format!(
+                "EventDivergence::Modified at index {index} has identical events"
+            ))
+        })?;
+
+        Ok(Self { index, events })
+    }
+
+    /// Returns the zero-based event index of the mismatch.
+    #[must_use]
+    pub const fn index(&self) -> EventIndex {
+        self.index
+    }
+
+    /// Returns the event present in the left trace.
+    #[must_use]
+    pub const fn left(&self) -> &trace::TraceEvent {
+        self.events.left()
+    }
+
+    /// Returns the event present in the right trace.
+    #[must_use]
+    pub const fn right(&self) -> &trace::TraceEvent {
+        self.events.right()
+    }
+
+    /// Returns the validated differing `(left, right)` event pair.
+    #[must_use]
+    pub const fn events(&self) -> &DistinctPair<trace::TraceEvent> {
+        &self.events
+    }
+}
+
+impl From<ModifiedEvent> for ModifiedEventWire {
+    fn from(modified: ModifiedEvent) -> Self {
+        let (left, right) = modified.events.into_inner();
+
+        Self {
+            index: modified.index,
+            left,
+            right,
+        }
+    }
+}
+
+impl TryFrom<RawModifiedEvent> for ModifiedEvent {
+    type Error = error::CoreError;
+
+    fn try_from(raw: RawModifiedEvent) -> Result<Self, Self::Error> {
+        Self::new(raw.index, raw.left, raw.right)
+    }
+}
+
+/// First event position where two traces diverge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum EventDivergence {
+    /// Both traces contain an event at `index`, but the events differ.
+    Modified(ModifiedEvent),
+    /// The left trace has an extra event past the end of the right trace.
+    LeftExtra {
+        /// Zero-based event index of the first extra event.
+        index: EventIndex,
+        /// First extra event in the left trace.
+        event: trace::TraceEvent,
+    },
+    /// The right trace has an extra event past the end of the left trace.
+    RightExtra {
+        /// Zero-based event index of the first extra event.
+        index: EventIndex,
+        /// First extra event in the right trace.
+        event: trace::TraceEvent,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EventStreamDiffKind {
+    Equal {
+        count: usize,
+    },
+    Modified {
+        left_count: usize,
+        right_count: usize,
+        first: EventDivergence,
+    },
+    LeftExtra {
+        right_count: usize,
+        extra_len: NonZeroUsize,
+        first: EventDivergence,
+    },
+    RightExtra {
+        left_count: usize,
+        extra_len: NonZeroUsize,
+        first: EventDivergence,
+    },
+}
+
+/// Validated event-stream comparison guaranteeing `first` agrees with `left_count`/`right_count`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventStreamDiff {
+    kind: EventStreamDiffKind,
+}
+
+impl EventStreamDiff {
+    /// Constructs a validated event-stream difference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::TraceCodec`] if `first` is inconsistent with `left_count` or
+    /// `right_count`.
+    pub fn new(
+        left_count: usize,
+        right_count: usize,
+        first: Option<EventDivergence>,
+    ) -> Result<Self, error::CoreError> {
+        let kind = match first {
+            Some(EventDivergence::Modified(modified)) => {
+                if modified.index().get() >= left_count || modified.index().get() >= right_count {
+                    return Err(error::CoreError::TraceCodec(
+                        "EventDivergence::Modified index is out of bounds for event counts"
+                            .to_owned(),
+                    ));
+                }
+
+                EventStreamDiffKind::Modified {
+                    left_count,
+                    right_count,
+                    first: EventDivergence::Modified(modified),
+                }
+            }
+            Some(div @ EventDivergence::LeftExtra { index, .. }) => {
+                let Some(extra_len) = left_count
+                    .checked_sub(right_count)
+                    .and_then(NonZeroUsize::new)
+                else {
+                    return Err(error::CoreError::TraceCodec(
+                        "EventDivergence::LeftExtra is inconsistent with event counts".to_owned(),
+                    ));
+                };
+
+                if index.get() != right_count {
+                    return Err(error::CoreError::TraceCodec(
+                        "EventDivergence::LeftExtra is inconsistent with event counts".to_owned(),
+                    ));
+                }
+
+                EventStreamDiffKind::LeftExtra {
+                    right_count,
+                    extra_len,
+                    first: div,
+                }
+            }
+            Some(div @ EventDivergence::RightExtra { index, .. }) => {
+                let Some(extra_len) = right_count
+                    .checked_sub(left_count)
+                    .and_then(NonZeroUsize::new)
+                else {
+                    return Err(error::CoreError::TraceCodec(
+                        "EventDivergence::RightExtra is inconsistent with event counts".to_owned(),
+                    ));
+                };
+
+                if index.get() != left_count {
+                    return Err(error::CoreError::TraceCodec(
+                        "EventDivergence::RightExtra is inconsistent with event counts".to_owned(),
+                    ));
+                }
+
+                EventStreamDiffKind::RightExtra {
+                    left_count,
+                    extra_len,
+                    first: div,
+                }
+            }
+            None => {
+                if left_count != right_count {
+                    return Err(error::CoreError::TraceCodec(
+                        "TraceDifferences has differing event counts without first_event_divergence"
+                            .to_owned(),
+                    ));
+                }
+
+                EventStreamDiffKind::Equal { count: left_count }
+            }
+        };
+
+        Ok(Self { kind })
+    }
+
+    fn from_streams(left: &[trace::TraceEvent], right: &[trace::TraceEvent]) -> Self {
+        let left_count = left.len();
+        let right_count = right.len();
+
+        for (index, (left_event, right_event)) in left.iter().zip(right.iter()).enumerate() {
+            if let Ok(modified) =
+                ModifiedEvent::new(EventIndex(index), left_event.clone(), right_event.clone())
+            {
+                return Self {
+                    kind: EventStreamDiffKind::Modified {
+                        left_count,
+                        right_count,
+                        first: EventDivergence::Modified(modified),
+                    },
+                };
+            }
+        }
+
+        if let (Some(extra_len), Some(event)) = (
+            left_count
+                .checked_sub(right_count)
+                .and_then(NonZeroUsize::new),
+            left.get(right_count),
+        ) {
+            return Self {
+                kind: EventStreamDiffKind::LeftExtra {
+                    right_count,
+                    extra_len,
+                    first: EventDivergence::LeftExtra {
+                        index: EventIndex(right_count),
+                        event: event.clone(),
+                    },
+                },
+            };
+        }
+
+        if let (Some(extra_len), Some(event)) = (
+            right_count
+                .checked_sub(left_count)
+                .and_then(NonZeroUsize::new),
+            right.get(left_count),
+        ) {
+            return Self {
+                kind: EventStreamDiffKind::RightExtra {
+                    left_count,
+                    extra_len,
+                    first: EventDivergence::RightExtra {
+                        index: EventIndex(left_count),
+                        event: event.clone(),
+                    },
+                },
+            };
+        }
+
+        Self {
+            kind: EventStreamDiffKind::Equal { count: left_count },
+        }
+    }
+
+    /// Returns the total number of events recorded in the left trace.
+    #[must_use]
+    pub const fn left_count(&self) -> usize {
+        match &self.kind {
+            EventStreamDiffKind::Equal { count } => *count,
+            EventStreamDiffKind::Modified { left_count, .. }
+            | EventStreamDiffKind::RightExtra { left_count, .. } => *left_count,
+            EventStreamDiffKind::LeftExtra {
+                right_count,
+                extra_len,
+                ..
+            } => right_count.saturating_add(extra_len.get()),
+        }
+    }
+
+    /// Returns the total number of events recorded in the right trace.
+    #[must_use]
+    pub const fn right_count(&self) -> usize {
+        match &self.kind {
+            EventStreamDiffKind::Equal { count } => *count,
+            EventStreamDiffKind::Modified { right_count, .. }
+            | EventStreamDiffKind::LeftExtra { right_count, .. } => *right_count,
+            EventStreamDiffKind::RightExtra {
+                left_count,
+                extra_len,
+                ..
+            } => left_count.saturating_add(extra_len.get()),
+        }
+    }
+
+    /// Returns the first event divergence, if the two streams differ.
+    #[must_use]
+    pub const fn first(&self) -> Option<&EventDivergence> {
+        match &self.kind {
+            EventStreamDiffKind::Equal { .. } => None,
+            EventStreamDiffKind::Modified { first, .. }
+            | EventStreamDiffKind::LeftExtra { first, .. }
+            | EventStreamDiffKind::RightExtra { first, .. } => Some(first),
+        }
+    }
+
+    fn into_parts(self) -> (usize, usize, Option<EventDivergence>) {
+        let left_count = self.left_count();
+        let right_count = self.right_count();
+        let first = match self.kind {
+            EventStreamDiffKind::Equal { .. } => None,
+            EventStreamDiffKind::Modified { first, .. }
+            | EventStreamDiffKind::LeftExtra { first, .. }
+            | EventStreamDiffKind::RightExtra { first, .. } => Some(first),
+        };
+
+        (left_count, right_count, first)
+    }
+}
+
+/// Detailed differences between two diverging `.trace` v1 records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTraceDifferences", into = "TraceDifferencesWire")]
+#[non_exhaustive]
+pub struct TraceDifferences {
+    seed_diff: Option<DistinctPair<ids::Seed>>,
+    mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
+    workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
+    faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
+    events: EventStreamDiff,
+}
+
+#[derive(Debug, Serialize)]
+struct TraceDifferencesWire {
+    seed_diff: Option<DistinctPair<ids::Seed>>,
+    mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
+    workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
+    faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
+    left_event_count: usize,
+    right_event_count: usize,
+    first_event_divergence: Option<EventDivergence>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTraceDifferences {
+    seed_diff: Option<DistinctPair<ids::Seed>>,
+    mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
+    workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
+    faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
+    left_event_count: usize,
+    right_event_count: usize,
+    first_event_divergence: Option<EventDivergence>,
+}
+
+impl TraceDifferences {
+    /// Constructs a validated [`TraceDifferences`] containing at least one difference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::TraceCodec`] if all difference fields are empty.
+    pub fn new(
+        seed_diff: Option<DistinctPair<ids::Seed>>,
+        mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
+        workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
+        faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
+        events: EventStreamDiff,
+    ) -> Result<Self, error::CoreError> {
+        let has_diff = seed_diff.is_some()
+            || mode_diff.is_some()
+            || workers_diff.is_some()
+            || faults_diff.is_some()
+            || events.first().is_some();
+
+        if !has_diff {
+            return Err(error::CoreError::TraceCodec(
+                "TraceDiff::Different must contain at least one difference".to_owned(),
+            ));
+        }
+
+        Ok(Self {
+            seed_diff,
+            mode_diff,
+            workers_diff,
+            faults_diff,
+            events,
+        })
+    }
+
+    /// Returns the differing `(left, right)` seeds, when seeds do not match.
+    #[must_use]
+    pub const fn seed_diff(&self) -> Option<&DistinctPair<ids::Seed>> {
+        self.seed_diff.as_ref()
+    }
+
+    /// Returns the differing `(left, right)` exploration modes, when modes do not match.
+    #[must_use]
+    pub const fn mode_diff(&self) -> Option<&DistinctPair<policy::ExplorationMode>> {
+        self.mode_diff.as_ref()
+    }
+
+    /// Returns the differing `(left, right)` worker lists, when they do not match.
+    #[must_use]
+    pub const fn workers_diff(&self) -> Option<&DistinctPair<Vec<ids::WorkerId>>> {
+        self.workers_diff.as_ref()
+    }
+
+    /// Returns the differing `(left, right)` scheduled fault lists, when they do not match.
+    #[must_use]
+    pub const fn faults_diff(&self) -> Option<&DistinctPair<Vec<fault::ScheduledFault>>> {
+        self.faults_diff.as_ref()
+    }
+
+    /// Returns the validated event-stream comparison.
+    #[must_use]
+    pub const fn events(&self) -> &EventStreamDiff {
+        &self.events
+    }
+}
+
+impl From<TraceDifferences> for TraceDifferencesWire {
+    fn from(diff: TraceDifferences) -> Self {
+        let (left_event_count, right_event_count, first_event_divergence) =
+            diff.events.into_parts();
+
+        Self {
+            seed_diff: diff.seed_diff,
+            mode_diff: diff.mode_diff,
+            workers_diff: diff.workers_diff,
+            faults_diff: diff.faults_diff,
+            left_event_count,
+            right_event_count,
+            first_event_divergence,
+        }
+    }
+}
+
+impl TryFrom<RawTraceDifferences> for TraceDifferences {
+    type Error = error::CoreError;
+
+    fn try_from(raw: RawTraceDifferences) -> Result<Self, Self::Error> {
+        let events = EventStreamDiff::new(
+            raw.left_event_count,
+            raw.right_event_count,
+            raw.first_event_divergence,
+        )?;
+
+        Self::new(
+            raw.seed_diff,
+            raw.mode_diff,
+            raw.workers_diff,
+            raw.faults_diff,
+            events,
+        )
+    }
+}
+
+/// Structured comparison between two validated `.trace` v1 records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum TraceDiff {
+    /// Traces have matching metadata, workers, faults, and events.
+    Identical {
+        /// Number of events in each identical trace.
+        event_count: usize,
+    },
+    /// Traces differ in metadata, workers, faults, or events.
+    Different(Box<TraceDifferences>),
+}
+
+impl TraceDiff {
+    /// Returns `true` when both traces are completely identical.
+    #[must_use]
+    pub const fn is_identical(&self) -> bool {
+        matches!(self, Self::Identical { .. })
+    }
+}
+
+impl trace::Trace {
+    /// Computes a structured comparison between `self` (left) and `other` (right).
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> TraceDiff {
+        let seed_diff = DistinctPair::diff_of(&self.seed, &other.seed);
+        let mode_diff = DistinctPair::diff_of(&self.mode, &other.mode);
+        let workers_diff = DistinctPair::diff_of(&self.workers, &other.workers);
+        let faults_diff = DistinctPair::diff_of(&self.faults, &other.faults);
+        let events = EventStreamDiff::from_streams(&self.events, &other.events);
+        let left_count = events.left_count();
+
+        match TraceDifferences::new(seed_diff, mode_diff, workers_diff, faults_diff, events) {
+            Ok(differences) => TraceDiff::Different(Box::new(differences)),
+            Err(_) => TraceDiff::Identical {
+                event_count: left_count,
+            },
+        }
+    }
+}

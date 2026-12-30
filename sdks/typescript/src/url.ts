@@ -1,13 +1,34 @@
 import { ParseError } from "./errors.ts";
+import { CANONICAL_DECIMAL_KEY } from "./json.ts";
 
 export const DEFAULT_POSTGRES_PORT = 5432;
 export const MAX_TCP_PORT = 65_535;
 
-export interface HostPort {
+/**
+ * Unbranded structural input shape for host/port objects accepted at coercion boundaries.
+ */
+export interface HostPortInput {
   readonly host: string;
   readonly port: number;
 }
 
+declare const hostPortBrand: unique symbol;
+/**
+ * Validated socket endpoint with a non-empty host (IPv6 unbracketed) and TCP port in `1..=65535`.
+ */
+export type HostPort = HostPortInput & { readonly [hostPortBrand]: true };
+
+declare const listenAddressBrand: unique symbol;
+/**
+ * Validated bind address with a non-empty host (IPv6 unbracketed) and TCP port in `0..=65535`
+ * (port `0` requests an OS-assigned ephemeral port).
+ */
+export type ListenAddress = HostPortInput & { readonly [listenAddressBrand]: true };
+
+declare const postgresEndpointBrand: unique symbol;
+/**
+ * Parsed `postgres://` or `postgresql://` connection URL components.
+ */
 export interface PostgresEndpoint {
   readonly scheme: "postgres" | "postgresql";
   readonly userinfo: string | null;
@@ -15,36 +36,45 @@ export interface PostgresEndpoint {
   readonly path: string;
   readonly queryParams: readonly string[];
   readonly fragment: string | null;
+  readonly [postgresEndpointBrand]?: true;
 }
 
-function parseTcpPort(raw: string, context: string): number {
-  if (!/^[0-9]+$/.test(raw)) {
+function parseTcpPort(raw: string, context: string, allowPortZero: boolean): number {
+  if (!CANONICAL_DECIMAL_KEY.test(raw)) {
     throw new ParseError(`invalid TCP port '${raw}' in '${context}'`, "port");
   }
 
+  const minPort = allowPortZero ? 0 : 1;
   const port = Number.parseInt(raw, 10);
-  if (!Number.isSafeInteger(port) || port < 1 || port > MAX_TCP_PORT) {
+  if (!Number.isSafeInteger(port) || port < minPort || port > MAX_TCP_PORT) {
     throw new ParseError(`TCP port out of range (${raw}) in '${context}'`, "port");
   }
 
   return port;
 }
 
-/**
- * Normalize and validate an already-structured {@link HostPort} value.
- *
- * Strips a single pair of surrounding brackets from IPv6 literals and enforces
- * a non-empty host and TCP port in `1..=65535`.
- */
-export function normalizeHostPort(hp: HostPort): HostPort {
+function normalizeHostPortValue(
+  hp: HostPortInput,
+  allowPortZero: boolean,
+  field: string,
+): HostPortInput {
   if (typeof hp !== "object" || hp === null) {
-    throw new ParseError("hostPort must be an object", "hostPort");
+    throw new ParseError(`${field} must be an object`, field);
   }
   if (typeof hp.host !== "string" || hp.host.length === 0) {
     throw new ParseError("target host must be a non-empty string", "host");
   }
-  if (typeof hp.port !== "number" || !Number.isInteger(hp.port) || hp.port < 1 || hp.port > MAX_TCP_PORT) {
-    throw new ParseError(`target port must be an integer in 1..=${MAX_TCP_PORT}, got ${String(hp.port)}`, "port");
+  const minPort = allowPortZero ? 0 : 1;
+  if (
+    typeof hp.port !== "number" ||
+    !Number.isInteger(hp.port) ||
+    hp.port < minPort ||
+    hp.port > MAX_TCP_PORT
+  ) {
+    throw new ParseError(
+      `target port must be an integer in ${minPort}..=${MAX_TCP_PORT}, got ${String(hp.port)}`,
+      "port",
+    );
   }
 
   let normalized = hp.host;
@@ -58,19 +88,25 @@ export function normalizeHostPort(hp: HostPort): HostPort {
     throw new ParseError(`invalid brackets in host '${hp.host}'`, "host");
   }
 
-  return { host: normalized, port: hp.port };
+  return { host: normalized, port: hp.port === 0 ? 0 : hp.port };
 }
 
 /**
- * Parse an authority `host[:port]` or `[ipv6][:port]` string.
+ * Normalize and validate an already-structured {@link HostPortInput} value.
  *
- * When `defaultPort` is omitted, an explicit port in `1..=65535` is required.
+ * Strips a single pair of surrounding brackets from IPv6 literals and enforces
+ * a non-empty host and TCP port in `1..=65535`.
  */
-export function parseAuthorityHostPort(
+export function normalizeHostPort(hp: HostPort | HostPortInput): HostPort {
+  return normalizeHostPortValue(hp, false, "hostPort") as HostPort;
+}
+
+function parseAuthorityInternal(
   authority: string,
   context: string,
-  defaultPort?: number,
-): HostPort {
+  defaultPort: number | undefined,
+  allowPortZero: boolean,
+): HostPortInput {
   if (typeof authority !== "string" || authority.length === 0) {
     throw new ParseError(`invalid address '${context}': missing host`, "hostPort");
   }
@@ -91,7 +127,7 @@ export function parseAuthorityHostPort(
       }
       port = defaultPort;
     } else if (after.startsWith(":")) {
-      port = parseTcpPort(after.slice(1), context);
+      port = parseTcpPort(after.slice(1), context, allowPortZero);
     } else {
       throw new ParseError(
         `invalid address '${context}': unexpected characters after IPv6 host`,
@@ -103,9 +139,9 @@ export function parseAuthorityHostPort(
     if (colon !== -1) {
       host = authority.slice(0, colon);
       if (host.includes(":")) {
-        throw new ParseError(`invalid address '${context}': IPv6 host must be bracketed`, "host");
+        throw new ParseError(`invalid address '${context}': IPv6 host must be bracketed`, "hostPort");
       }
-      port = parseTcpPort(authority.slice(colon + 1), context);
+      port = parseTcpPort(authority.slice(colon + 1), context, allowPortZero);
     } else {
       if (defaultPort === undefined) {
         throw new ParseError(`invalid address '${context}': missing port`, "port");
@@ -118,8 +154,24 @@ export function parseAuthorityHostPort(
   if (host.length === 0) {
     throw new ParseError(`invalid address '${context}': missing host`, "host");
   }
+  if (host.includes("[") || host.includes("]")) {
+    throw new ParseError(`invalid address '${context}': invalid brackets in host`, "host");
+  }
 
   return { host, port };
+}
+
+/**
+ * Parse an authority `host[:port]` or `[ipv6][:port]` string.
+ *
+ * When `defaultPort` is omitted, an explicit port in `1..=65535` is required.
+ */
+export function parseAuthorityHostPort(
+  authority: string,
+  context: string,
+  defaultPort?: number,
+): HostPort {
+  return parseAuthorityInternal(authority, context, defaultPort, false) as HostPort;
 }
 
 /**
@@ -131,13 +183,48 @@ export function parseHostPort(raw: string): HostPort {
     throw new ParseError("socket address must not be empty", "hostPort");
   }
 
-  return parseAuthorityHostPort(raw, raw);
+  return parseAuthorityInternal(raw, raw, undefined, false) as HostPort;
+}
+
+/**
+ * Parse a bind/listen address requiring an explicit port in `0..=65535`.
+ * IPv6 hosts must be bracketed and are returned unbracketed.
+ */
+export function parseListenAddress(
+  raw: ListenAddress | string,
+  field = "listen",
+): ListenAddress {
+  if (typeof raw === "string") {
+    if (raw.length === 0) {
+      throw new ParseError(`${field} must be a non-empty host:port string`, field);
+    }
+    try {
+      return parseAuthorityInternal(raw, raw, undefined, true) as ListenAddress;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ParseError(`invalid ${field} address: ${msg}`, field);
+    }
+  }
+
+  return normalizeHostPortValue(raw, true, field) as ListenAddress;
+}
+
+/**
+ * Format a {@link HostPort} or {@link ListenAddress} as `host:port` or `[ipv6]:port`.
+ */
+export function formatListenAddress(addr: ListenAddress | HostPort | HostPortInput): string {
+  const normalized = normalizeHostPortValue(addr, true, "listen");
+  if (normalized.host.includes(":")) {
+    return `[${normalized.host}]:${normalized.port}`;
+  }
+
+  return `${normalized.host}:${normalized.port}`;
 }
 
 /**
  * Format a {@link HostPort} as `host:port` or `[ipv6]:port`.
  */
-export function formatHostPort(hp: HostPort): string {
+export function formatHostPort(hp: HostPort | HostPortInput): string {
   const normalized = normalizeHostPort(hp);
   if (normalized.host.includes(":")) {
     return `[${normalized.host}]:${normalized.port}`;
@@ -213,12 +300,40 @@ export function parsePostgresEndpoint(raw: string): PostgresEndpoint {
 }
 
 /**
+ * Resolve and validate an upstream PostgreSQL endpoint supplied as either a URL string
+ * or a structured {@link PostgresEndpoint}.
+ */
+export function resolveUpstreamEndpoint(
+  upstream: PostgresEndpoint | string,
+  field = "upstream",
+): PostgresEndpoint {
+  if (typeof upstream === "string") {
+    return parsePostgresEndpoint(upstream);
+  }
+  if (
+    typeof upstream !== "object" ||
+    upstream === null ||
+    (upstream.scheme !== "postgres" && upstream.scheme !== "postgresql")
+  ) {
+    throw new ParseError(
+      `${field} must be a postgres:// URL string or PostgresEndpoint`,
+      field,
+    );
+  }
+
+  return {
+    ...upstream,
+    hostPort: normalizeHostPort(upstream.hostPort),
+  };
+}
+
+/**
  * Return a new {@link PostgresEndpoint} routed through `target` with any prior
  * `application_name` query parameters replaced by `appName`.
  */
 export function rewritePostgresEndpoint(
   ep: PostgresEndpoint,
-  target: HostPort,
+  target: HostPort | HostPortInput,
   appName: string,
 ): PostgresEndpoint {
   const normalizedTarget = normalizeHostPort(target);

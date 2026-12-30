@@ -37,7 +37,7 @@ async fn doctor_passes_against_real_postgres() {
             env.payload
                 .checks
                 .iter()
-                .all(|check| !check.name.is_empty() && !check.status.is_empty())
+                .all(|check| !check.name.is_empty() && !check.status.as_lower().is_empty())
         );
     })
     .await

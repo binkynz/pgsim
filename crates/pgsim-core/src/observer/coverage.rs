@@ -14,6 +14,7 @@ use crate::{choice, fault, ids, lock_graph, observer, trace};
 
 /// Coarse row-count bucket distinguishing empty, singleton, and multi-row command results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RowCountBucket {
     /// Zero rows reported (`0`).
@@ -38,6 +39,7 @@ impl RowCountBucket {
 
 /// Normalized PostgreSQL `CommandComplete` bucket for coverage deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CommandBucket {
     /// `BEGIN` or `START TRANSACTION`.
@@ -127,6 +129,7 @@ pub struct LockWaitEdge {
 
 /// Single deterministic coverage feature observed during a simulation run.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CoverageFeature {
     /// PostgreSQL `ErrorResponse` SQLSTATE code observed on the wire.
@@ -385,9 +388,9 @@ pub(crate) mod tx_status_serde {
 
     pub(crate) fn parse(raw: &str) -> Result<backend::TransactionStatus, String> {
         match raw {
-            "Idle" => Ok(backend::TransactionStatus::Idle),
-            "InTransaction" => Ok(backend::TransactionStatus::InTransaction),
-            "Failed" => Ok(backend::TransactionStatus::Failed),
+            "idle" => Ok(backend::TransactionStatus::Idle),
+            "in_transaction" => Ok(backend::TransactionStatus::InTransaction),
+            "failed" => Ok(backend::TransactionStatus::Failed),
             other => Err(format!("invalid transaction status `{other}`")),
         }
     }
@@ -400,9 +403,9 @@ pub(crate) mod tx_status_serde {
         S: Serializer,
     {
         let label = match status {
-            backend::TransactionStatus::Idle => "Idle",
-            backend::TransactionStatus::InTransaction => "InTransaction",
-            backend::TransactionStatus::Failed => "Failed",
+            backend::TransactionStatus::Idle => "idle",
+            backend::TransactionStatus::InTransaction => "in_transaction",
+            backend::TransactionStatus::Failed => "failed",
             other => {
                 return Err(serde::ser::Error::custom(format!(
                     "unsupported transaction status byte `{}`",

@@ -3,7 +3,7 @@
 
 use std::{fs, process::Command};
 
-use pgsim::core::{fault, ids, policy, trace};
+use pgsim::core::{choice, fault, ids, policy, trace};
 use pgsim_proxy::rpc;
 
 use crate::{output, process_support};
@@ -483,6 +483,292 @@ async fn proxy_json_emits_ndjson_ready_with_protocol_version_and_completed() {
             completed.body,
             output::ServerEventJson::Completed { .. }
         ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_replays_recorded_choices_deterministically() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let w1 = ids::WorkerId(1);
+        let d10 = choice::ChoiceDomain::new(10).unwrap();
+        let d5 = choice::ChoiceDomain::new(5).unwrap();
+        let d100 = choice::ChoiceDomain::new(100).unwrap();
+        let expected = [
+            (d10, choice::ChoiceValue(7)),
+            (d5, choice::ChoiceValue(3)),
+            (d100, choice::ChoiceValue(42)),
+        ];
+        let events: Vec<trace::TraceEvent> = expected
+            .iter()
+            .enumerate()
+            .map(|(idx, (domain, value))| trace::TraceEvent::ChoiceMade {
+                step: ids::StepIndex(0),
+                decision: choice::ChoiceDecision::new(
+                    choice::ChoiceIndex(u32::try_from(idx).unwrap()),
+                    w1,
+                    *domain,
+                    *value,
+                )
+                .unwrap(),
+            })
+            .collect();
+        let recorded = trace::Trace::new(
+            ids::Seed(99),
+            policy::ExplorationMode::Pct,
+            vec![w1],
+            Vec::new(),
+            events,
+        )
+        .unwrap();
+        let trace_file =
+            pgsim_testdb::TempTraceFile::write("cli_replay_choices", &recorded.to_json().unwrap())
+                .unwrap();
+
+        for divergence in ["strict", "fallback"] {
+            let mut replay_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+            replay_cmd.args([
+                "replay",
+                trace_file.path().to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--rpc-listen",
+                "127.0.0.1:0",
+                "--upstream",
+                &url,
+                "--divergence",
+                divergence,
+            ]);
+            let replay_srv = process_support::spawn_and_read_addrs(replay_cmd);
+            let mut client = rpc::ControlRpcClient::connect(replay_srv.rpc_addr)
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.register(w1).await.unwrap(),
+                rpc::RpcResponse::Ok
+            ));
+
+            for (domain, expected_value) in expected {
+                match client.choose(w1, domain).await.unwrap() {
+                    rpc::RpcResponse::Choice { value } => assert_eq!(
+                        value, expected_value,
+                        "divergence={divergence} domain={domain:?}"
+                    ),
+                    other => panic!("expected Choice response, got {other:?}"),
+                }
+            }
+
+            assert!(matches!(
+                client.shutdown().await.unwrap(),
+                rpc::RpcResponse::Ok
+            ));
+            let (status, stdout, stderr) = replay_srv.wait_and_collect().await;
+            assert!(
+                status.success(),
+                "replay ({divergence}) exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "stdout: {stdout}");
+            let completed: output::ServerEventEnvelopeJson =
+                serde_json::from_str(lines[1]).unwrap();
+            match completed.body {
+                output::ServerEventJson::Completed { choices, .. } => {
+                    assert_eq!(choices, recorded.to_choice_decisions());
+                }
+                other => panic!("expected completed event, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_strict_rejects_extra_choice_on_zero_choice_trace() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let w1 = ids::WorkerId(1);
+        let recorded = trace::Trace::new(
+            ids::Seed(11),
+            policy::ExplorationMode::Scripted,
+            vec![w1],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let trace_file = pgsim_testdb::TempTraceFile::write(
+            "cli_strict_zero_choices",
+            &recorded.to_json().unwrap(),
+        )
+        .unwrap();
+
+        let mut replay_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        replay_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--rpc-listen",
+            "127.0.0.1:0",
+            "--upstream",
+            &url,
+            "--divergence",
+            "strict",
+        ]);
+
+        let replay_srv = process_support::spawn_and_read_addrs(replay_cmd);
+        let mut client = rpc::ControlRpcClient::connect(replay_srv.rpc_addr)
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.register(w1).await.unwrap(),
+            rpc::RpcResponse::Ok
+        ));
+
+        let resp = client
+            .choose(w1, choice::ChoiceDomain::new(4).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, rpc::RpcResponse::Error { .. }),
+            "expected RPC error on extra choice under strict replay, got {resp:?}"
+        );
+        drop(client);
+
+        let (status, stdout, stderr) = replay_srv.wait_and_collect().await;
+        assert_eq!(
+            status.code(),
+            Some(3),
+            "expected exit 3 on strict choice divergence\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let lines: Vec<&str> = stdout.lines().collect();
+        let err_event: output::ServerEventEnvelopeJson =
+            serde_json::from_str(lines.last().unwrap()).unwrap();
+        match err_event.body {
+            output::ServerEventJson::Error { error } => {
+                assert_eq!(error.code, "choice_diverged");
+            }
+            other => panic!("expected error NDJSON event, got {other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_fallback_delegates_reordered_worker_choice_to_seeded_oracle() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let seed = ids::Seed(73);
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let d10 = choice::ChoiceDomain::new(10).unwrap();
+        let d7 = choice::ChoiceDomain::new(7).unwrap();
+        let recorded = trace::Trace::new(
+            seed,
+            policy::ExplorationMode::Pct,
+            vec![w1, w2],
+            Vec::new(),
+            vec![
+                trace::TraceEvent::ChoiceMade {
+                    step: ids::StepIndex(0),
+                    decision: choice::ChoiceDecision::new(
+                        choice::ChoiceIndex(0),
+                        w1,
+                        d10,
+                        choice::ChoiceValue(6),
+                    )
+                    .unwrap(),
+                },
+                trace::TraceEvent::ChoiceMade {
+                    step: ids::StepIndex(0),
+                    decision: choice::ChoiceDecision::new(
+                        choice::ChoiceIndex(1),
+                        w1,
+                        d10,
+                        choice::ChoiceValue(9),
+                    )
+                    .unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        let trace_file = pgsim_testdb::TempTraceFile::write(
+            "cli_fallback_reordered_choices",
+            &recorded.to_json().unwrap(),
+        )
+        .unwrap();
+
+        let mut expected_seeded = choice::SeededChoices::new(seed);
+        let fallback_first = choice::ChoiceOracle::choose(&mut expected_seeded, w2, d10).unwrap();
+        let fallback_second = choice::ChoiceOracle::choose(&mut expected_seeded, w1, d7).unwrap();
+
+        let mut replay_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        replay_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--rpc-listen",
+            "127.0.0.1:0",
+            "--upstream",
+            &url,
+            "--divergence",
+            "fallback",
+        ]);
+        let replay_srv = process_support::spawn_and_read_addrs(replay_cmd);
+        let mut client = rpc::ControlRpcClient::connect(replay_srv.rpc_addr)
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.register(w1).await.unwrap(),
+            rpc::RpcResponse::Ok
+        ));
+        assert!(matches!(
+            client.register(w2).await.unwrap(),
+            rpc::RpcResponse::Ok
+        ));
+
+        // Choice 0 matches recorded prefix exactly.
+        match client.choose(w1, d10).await.unwrap() {
+            rpc::RpcResponse::Choice { value } => assert_eq!(value, choice::ChoiceValue(6)),
+            other => panic!("expected Choice response, got {other:?}"),
+        }
+        // Choice 1 swaps worker w1 -> w2, triggering seeded fallback.
+        match client.choose(w2, d10).await.unwrap() {
+            rpc::RpcResponse::Choice { value } => assert_eq!(value, fallback_first),
+            other => panic!("expected Choice response, got {other:?}"),
+        }
+        // Choice 2 is past the recorded script and continues from SeededChoices.
+        match client.choose(w1, d7).await.unwrap() {
+            rpc::RpcResponse::Choice { value } => assert_eq!(value, fallback_second),
+            other => panic!("expected Choice response, got {other:?}"),
+        }
+
+        assert!(matches!(
+            client.shutdown().await.unwrap(),
+            rpc::RpcResponse::Ok
+        ));
+        let (status, stdout, stderr) = replay_srv.wait_and_collect().await;
+        assert!(
+            status.success(),
+            "replay (fallback) exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "stdout: {stdout}");
+        let completed: output::ServerEventEnvelopeJson = serde_json::from_str(lines[1]).unwrap();
+        match completed.body {
+            output::ServerEventJson::Completed { choices, .. } => {
+                assert_eq!(choices.len(), 3);
+                assert_eq!(choices[0].value(), choice::ChoiceValue(6));
+                assert_eq!(choices[1].worker(), w2);
+                assert_eq!(choices[1].value(), fallback_first);
+                assert_eq!(choices[2].value(), fallback_second);
+            }
+            other => panic!("expected completed event, got {other:?}"),
+        }
     })
     .await
     .unwrap();

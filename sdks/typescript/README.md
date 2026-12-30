@@ -14,6 +14,8 @@ Binary resolution (`resolveBinary()`): explicit `binary` -> `PGSIM_BIN` -> optio
 
 ## Quickstart (`ProxySidecar`, `checkpoint`, `resetSql`, `replay`)
 
+`ProxySidecar.start(upstream, options)` and `ProxySidecar.replay(tracePath, options)` accept either a `postgres://` URL string or a parsed `PostgresEndpoint`. Calling `await sidecar.worker(id)` creates a `Worker` bound to the proxy endpoint and upstream URL and auto-registers it over Control RPC before returning:
+
 ```ts
 import pg from "pg";
 import { ProxySidecar, parseWorkerId } from "@pgsim/sdk";
@@ -25,7 +27,7 @@ await using sidecar = await ProxySidecar.start(upstream, {
   faultPolicy: "strict",
   resetSql: "TRUNCATE items;",
 });
-const worker = await sidecar.worker(parseWorkerId(1));
+const worker = await sidecar.worker(parseWorkerId(1)); // auto-registered
 await worker.checkpoint("after_register");
 const mode = await worker.anyChoice(["skip", "retry"]);
 
@@ -65,34 +67,56 @@ const results = await harness.run(
 const w1 = results.get(parseWorkerId(1));
 ```
 
-## CLI Runners (`explore`, `sweep`)
+## CLI Runners (`explore`, `sweep`, `fuzz`, `shrink`)
 
-Typed wrappers around `pgsim explore --json` and `pgsim sweep --json` reuse `resolveBinary()` and parse stdout against `spec/schemas/cli-output.v1.schema.json`. Domain failures (non-zero exit with a valid JSON payload) resolve with `ok: false`; spawn errors, timeouts, CLI error envelopes, and invalid JSON reject:
+Typed wrappers around `pgsim explore|sweep|fuzz|shrink --json` reuse `resolveBinary()`, accept `upstream: PostgresEndpoint | string`, and parse stdout against `spec/schemas/cli-output.v1.schema.json` (with `snake_case` enums and 16-char lowercase hex `sql_fingerprint` validation). Domain failures (non-zero exit with a valid JSON payload) resolve with `ok: false`; spawn errors, timeouts, CLI error envelopes, and invalid JSON reject:
 
 ```ts
-import { explore, sweep } from "@pgsim/sdk";
+import { explore, fuzz, shrink, sweep } from "@pgsim/sdk";
+
+const upstream = process.env.DATABASE_URL!;
 
 const exp = await explore(["node", "harness.js"], {
-  upstream: process.env.DATABASE_URL!,
+  upstream,
   resetSql: "TRUNCATE accounts;",
   maxChoiceRuns: 1,
   maxDporRuns: 16,
+  divergence: "skip_and_continue",
 });
 
 const sw = await sweep(["node", "harness.js"], {
-  upstream: process.env.DATABASE_URL!,
+  upstream,
   faultKinds: ["ambiguous_commit"],
   siteKinds: ["commit_boundary"],
   includeTxControl: false,
   resetSql: "TRUNCATE payments, ledger;",
 });
+
+const fz = await fuzz(["node", "harness.js"], {
+  upstream,
+  seed: 7,
+  maxIterations: 32,
+  yieldBudget: 4,
+  faultKinds: ["statement_timeout", "read_only_transaction"],
+  traceOut: "/tmp/fuzz-fail.trace",
+});
+
+if (!fz.ok && fz.traceOut !== undefined) {
+  const shrunk = await shrink(fz.traceOut, ["node", "harness.js"], {
+    upstream,
+    yieldBudget: 4,
+    faultPolicy: "strict",
+    traceOut: "/tmp/fuzz-min.trace",
+  });
+  console.log(shrunk.initialSize, "->", shrunk.finalSize, shrunk.nextCommands);
+}
 ```
 
 ## Core Types & Errors
 
 - Value parsers: `parseWorkerId`, `workerApplicationName`, `parseChoiceDomain`, `choiceRange`, `parseCheckpointLabel`, `parseStepIndex`, `parseHostPort`, `formatHostPort`, `parsePostgresEndpoint`, `rewritePostgresEndpoint`, `formatPostgresEndpoint`, `parseActiveWorkers`, `isWorkerActive`, `parseHarnessEnv`.
 - Framing & codec: `LineFrameDecoder`, `encodeRpcRequestLine`, `parseRpcRequest`, `parseRpcResponse`, `parseSidecarEvent`, `buildSidecarArgs`.
-- Runners: `explore`, `sweep` (`ExploreOptions`, `ExploreResult`, `SweepOptions`, `SweepResult`).
+- Runners: `explore`, `sweep`, `fuzz`, `shrink` (`ExploreOptions`, `ExploreResult`, `ExploreDivergence`, `SweepOptions`, `SweepResult`, `FuzzOptions`, `FuzzResult`, `FuzzStatus`, `ShrinkOptions`, `ShrinkResult`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `FaultKind`, `SiteKind`, `IsolationLevel`).
 - Errors (all with `.code`): `ParseError`, `ControlRpcError`, `SidecarError`.
 
 ## Live Tests

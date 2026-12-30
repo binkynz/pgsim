@@ -19,7 +19,7 @@ Standalone `pgsim` CLI binary that lets any language harness (Rust, Python, Type
 ## Output Contract & Exit Codes
 
 - Output is always structured JSON (`schema_version: 1`): pretty-printed on a TTY and compact when piped. Override with `--pretty` or `--compact` (`--json` is accepted for compatibility). `proxy` and `replay` stream NDJSON events.
-- Fault flags (`--fault-kind` and `<worker:site:kind>`) use `snake_case`; JSON payloads serialize `FaultKind` variants in `PascalCase`.
+- JSON enums use `snake_case` everywhere (matching CLI flags and `<worker:site:kind>` specs), and `sql_fingerprint` is serialized as a 16-character lowercase hex string.
 - `proxy` / `replay` emit `observed_sites` (array of `FaultSite`); `sweep`, `explore`, and `fuzz` emit `observed_site_count` (integer).
 - Exit codes: `0` success/identical/healthy, `1` domain failure (invariant violated, `diff` different, `doctor` unhealthy, `shrink` not reproduced), `2` usage/input/trace-parse error, `3` runtime/infrastructure error or strict replay divergence, `130` `SIGINT`, `143` `SIGTERM`.
 
@@ -96,7 +96,7 @@ pgsim shrink failing.trace \
   -- python3 harness.py
 ```
 
-Explore `any()` choices and lock-driven DPOR (uses `WaitAndRelationLocks`, no faults; `--max-choice-runs` and `--max-dpor-runs` must be `>= 1`; `pruned_branches` and `diverged_branches` are integers on `all_passed`, `null` on `failure_found`):
+Explore `any()` choices and lock-driven DPOR (uses `WaitAndRelationLocks`, no faults; `--max-choice-runs` and `--max-dpor-runs` must be `>= 1`; `--divergence <fail_fast|skip_and_continue>` defaults to `fail_fast`; `pruned_branches` and `diverged_branches` are integers on `all_passed` and omitted on `failure_found`):
 
 ```sh
 pgsim explore \
@@ -106,6 +106,7 @@ pgsim explore \
   --max-preemptions 2 \
   --max-dpor-runs 128 \
   --max-steps 256 \
+  --divergence fail_fast \
   --reset-sql "TRUNCATE items;" \
   --trace-out failing.trace \
   -- python3 harness.py

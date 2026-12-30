@@ -5,7 +5,7 @@
 //! cargo run -p pgsim --example write_skew
 //! ```
 
-use pgsim::{error, explore, prelude::*, wire::sqlstate};
+use pgsim::{prelude::*, wire::sqlstate};
 
 const SEED: Seed = Seed(202);
 const MAX_RETRIES: usize = 5;
@@ -82,7 +82,7 @@ async fn try_go_off_call(
 async fn run_variant(
     db: &pgsim_testdb::TestDb,
     strategy: Strategy,
-) -> Result<explore::BoundedExhaustiveOutcome, error::SimError> {
+) -> Result<BoundedExhaustiveOutcome, SimError> {
     let outcome = Scenario::try_new(db.database_url())?
         .seed(SEED)
         .reset_sql(RESET_SQL)
@@ -100,11 +100,11 @@ async fn run_variant(
                 .await?;
 
             if on_call >= 1 {
-                Ok::<_, error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "write skew: expected at least 1 on-call doctor, got {on_call}"
-                )))
+                ))
             }
         })
         .await?;
@@ -120,14 +120,14 @@ async fn main() -> BoxResult<()> {
         drop(init);
 
         match run_variant(&db, Strategy::RepeatableRead).await? {
-            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+            BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
                 println!("buggy (REPEATABLE READ): caught -> {reason}");
             }
             other => return Err(format!("expected write skew failure, got {other:?}").into()),
         }
 
         match run_variant(&db, Strategy::SerializableRetry).await? {
-            explore::BoundedExhaustiveOutcome::AllPassed { runs_executed, .. } => {
+            BoundedExhaustiveOutcome::AllPassed { runs_executed, .. } => {
                 println!("fixed (SERIALIZABLE + 40001 retry): passed ({runs_executed} runs)");
             }
             other => return Err(format!("expected SERIALIZABLE to pass, got {other:?}").into()),

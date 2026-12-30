@@ -45,6 +45,8 @@ defer replay.Close()
 
 Use `pgsim.StartTestSidecar(t, ctx, upstream, opts...)` in Go tests to register `t.Cleanup`. Option interfaces prevent mixing proxy-only flags (`WithSeed`, `WithMaxPreemptions`, `WithYieldBudget`, `WithFaults`) with replay-only flags (`WithDivergence`) at compile time; `WithFaultPolicy` applies to both.
 
+> **Important (`Worker` vs `StartWorker`):** In Go, `sidecar.Worker(id)` and `harness.Worker(id)` return an **unregistered** `*pgsim.Worker` handle (you must call `w.Register(ctx)` explicitly before sending queries or RPCs). Use `sidecar.StartWorker(ctx, id)` to construct and register in one call. This contrasts with the Python and TypeScript SDKs where `worker()` registers automatically.
+
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
 `pgsim.FromEnv(ctx)` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, filters active workers, pre-registers all active workers in sorted ID order before spawning goroutines, guarantees a bounded `Done`, and returns the first error. Each `*pgsim.Worker` created via `Harness.Worker` or `ProxySidecar.Worker` pre-binds its proxy connection URL at `w.URL()`.
@@ -70,16 +72,18 @@ err = harness.Run(ctx,
 
 Use `harness.RunWorkers(ctx, map[pgsim.WorkerID]pgsim.WorkerFunc{...})` for explicit worker IDs.
 
-## Typed CLI Runners (`Explore`, `Sweep`)
+## Typed CLI Runners (`Explore`, `Sweep`, `Fuzz`, `Shrink`)
 
-`pgsim.Explore` and `pgsim.Sweep` invoke `pgsim explore --json` and `pgsim sweep --json` using `ResolveBinary`. On domain failure (non-zero exit code with a valid `schema_version=1` JSON envelope), they return `(result, nil)` with `result.OK == false`; errors are reserved for invalid options, spawn/timeout failures, CLI error envelopes, or invalid JSON output.
+`pgsim.Explore`, `pgsim.Sweep`, `pgsim.Fuzz`, and `pgsim.Shrink` invoke `pgsim explore --json`, `pgsim sweep --json`, `pgsim fuzz --json`, and `pgsim shrink --json` using `ResolveBinary`. Use the generic `pgsim.Ptr[T]` helper to populate optional pointer fields (`MaxDporRuns`, `MaxIterations`, `YieldBudget`, etc.).
+
+All CLI envelopes follow `schema_version=1` with `snake_case` enum strings (e.g. `ambiguous_commit`, `commit_boundary`, `read_committed`) and 16-char lowercase hex `sql_fingerprint` values. On domain failure (`Explore`/`Sweep`/`Fuzz` returning `failure_found` or `baseline_failed`, or `Shrink` returning `not_reproduced`), runners return `(result, nil)` with `result.OK == false`; errors are reserved for invalid options, spawn/timeout failures, CLI error envelopes, or invalid JSON output.
 
 ```go
-maxDpor := 16
 res, err := pgsim.Explore(ctx, []string{"./harness", "-scenario", "01-lost-update", "-mode", "fixed"}, pgsim.ExploreOptions{
 	Upstream:    os.Getenv("DATABASE_URL"),
 	ResetSQL:    "TRUNCATE accounts;",
-	MaxDporRuns: &maxDpor,
+	MaxDporRuns: pgsim.Ptr(16),
+	Divergence:  pgsim.ExploreDivergenceFailFast, // or pgsim.ExploreDivergenceSkipAndContinue
 })
 if err != nil {
 	panic(err)
@@ -91,9 +95,24 @@ if !res.OK {
 sweepRes, err := pgsim.Sweep(ctx, []string{"./harness", "-scenario", "04-timeout-recovery", "-mode", "fixed"}, pgsim.SweepOptions{
 	Upstream:         os.Getenv("DATABASE_URL"),
 	ResetSQL:         "TRUNCATE jobs;",
-	FaultKinds:       []string{"statement_timeout"},
+	FaultKinds:       []pgsim.FaultKind{pgsim.FaultKindStatementTimeout},
 	IncludeTxControl: false,
 })
+
+fuzzRes, err := pgsim.Fuzz(ctx, []string{"./harness", "-scenario", "01-lost-update", "-mode", "buggy"}, pgsim.FuzzOptions{
+	Upstream:      os.Getenv("DATABASE_URL"),
+	ResetSQL:      "TRUNCATE accounts;",
+	MaxIterations: pgsim.Ptr(32),
+	TraceOut:      "/tmp/fuzz.trace",
+})
+
+shrinkRes, err := pgsim.Shrink(ctx, "/tmp/fuzz.trace", []string{"./harness", "-scenario", "01-lost-update", "-mode", "buggy"}, pgsim.ShrinkOptions{
+	Upstream:    os.Getenv("DATABASE_URL"),
+	ResetSQL:    "TRUNCATE accounts;",
+	YieldBudget: pgsim.Ptr(16),
+	TraceOut:    "/tmp/min.trace",
+})
+_, _, _ = sweepRes, fuzzRes, shrinkRes
 ```
 
 ## Tests

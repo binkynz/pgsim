@@ -32,7 +32,7 @@ tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
-pgsim-testdb = { path = "../pgsim-testdb" }
+pgsim-testdb.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-postgres.workspace = true

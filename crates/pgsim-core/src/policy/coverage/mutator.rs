@@ -9,6 +9,7 @@ use crate::{choice, fault, ids, trace};
 
 /// Mutation operator applied to derive a child [`super::EvolutionInput`] from a corpus parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MutationKind {
     /// Replace the PCT scheduling seed with a fresh pseudorandom seed.

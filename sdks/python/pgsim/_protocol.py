@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import socket
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-from .binary import resolve_binary
 from .errors import (
     ControlRpcError,
     ProtocolMismatchError,
@@ -20,9 +18,10 @@ from .errors import (
 from .types import (
     CheckpointLabel,
     ChoiceDomain,
+    DivergenceMode,
+    FaultPolicy,
     HostPort,
     MAX_WORKER_ID,
-    PostgresEndpoint,
     WorkerId,
 )
 
@@ -50,11 +49,6 @@ WorkerState: TypeAlias = Literal[
 _VALID_WORKER_STATES: Final[frozenset[str]] = frozenset(
     {"runnable", "in_flight", "blocked", "parked", "terminating", "done"}
 )
-
-FaultPolicy: TypeAlias = Literal["strict", "permissive"]
-DivergenceMode: TypeAlias = Literal["strict", "fallback"]
-_VALID_FAULT_POLICIES: Final[frozenset[str]] = frozenset({"strict", "permissive"})
-_VALID_DIVERGENCE_MODES: Final[frozenset[str]] = frozenset({"strict", "fallback"})
 
 _OK_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status"})
 _HELLO_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
@@ -128,13 +122,11 @@ __all__ = [
     "RpcResponse",
     "SDK_VERSION",
     "ShutdownRequest",
-    "SidecarConfig",
     "SidecarEvent",
     "StatusRequest",
     "StatusResponse",
     "UnparkedRequest",
     "WorkerState",
-    "_TailBuffer",
     "_set_tcp_nodelay",
     "_validate_max_line_bytes",
     "_validate_timeout",
@@ -214,32 +206,22 @@ def _strip_single_line_ending(raw: bytes) -> tuple[bytes, bool]:
     return raw, False
 
 
-def _freeze_json_value(raw: object) -> JsonValue:
+def _freeze_json_value(raw: object, *, strict_containers: bool = True) -> JsonValue:
     if raw is None or isinstance(raw, (bool, int, float, str)):
         return raw
-    if isinstance(raw, list):
-        return tuple(_freeze_json_value(item) for item in raw)
-    if isinstance(raw, dict):
+    seq_types: tuple[type[object], ...] = (list,) if strict_containers else (list, tuple)
+    if isinstance(raw, seq_types):
+        return tuple(
+            _freeze_json_value(item, strict_containers=strict_containers)
+            for item in raw
+        )
+    map_types: tuple[type[object], ...] = (dict,) if strict_containers else (Mapping,)
+    if isinstance(raw, map_types):
         frozen: dict[str, JsonValue] = {}
         for key, value in raw.items():
             if not isinstance(key, str):
                 raise ValueError(f"JSON object key must be str, got {type(key).__name__}")
-            frozen[key] = _freeze_json_value(value)
-        return MappingProxyType(frozen)
-    raise ValueError(f"unsupported JSON value type: {type(raw).__name__}")
-
-
-def _freeze_json_input_value(raw: object) -> JsonValue:
-    if raw is None or isinstance(raw, (bool, int, float, str)):
-        return raw
-    if isinstance(raw, (list, tuple)):
-        return tuple(_freeze_json_input_value(item) for item in raw)
-    if isinstance(raw, Mapping):
-        frozen: dict[str, JsonValue] = {}
-        for key, value in raw.items():
-            if not isinstance(key, str):
-                raise ValueError(f"JSON object key must be str, got {type(key).__name__}")
-            frozen[key] = _freeze_json_input_value(value)
+            frozen[key] = _freeze_json_value(value, strict_containers=strict_containers)
         return MappingProxyType(frozen)
     raise ValueError(f"unsupported JSON value type: {type(raw).__name__}")
 
@@ -247,7 +229,7 @@ def _freeze_json_input_value(raw: object) -> JsonValue:
 def _freeze_json_object_input(raw: object, context: str) -> Mapping[str, JsonValue]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"expected mapping for {context}, got {type(raw).__name__}")
-    frozen = _freeze_json_input_value(raw)
+    frozen = _freeze_json_value(raw, strict_containers=False)
     if not isinstance(frozen, Mapping):
         raise ValueError(f"expected mapping for {context}")
     return frozen
@@ -263,7 +245,7 @@ def _freeze_json_object(raw: object, context: str) -> Mapping[str, JsonValue]:
     if not isinstance(raw, dict):
         raise SidecarProtocolError(f"expected JSON object for {context}, got {type(raw).__name__}")
     try:
-        frozen = _freeze_json_value(raw)
+        frozen = _freeze_json_value(raw, strict_containers=True)
     except ValueError as exc:
         raise SidecarProtocolError(f"invalid JSON object for {context}: {exc}") from exc
     if not isinstance(frozen, Mapping):
@@ -302,34 +284,6 @@ def _require_non_negative_int(raw: object, field: str, context: str) -> int:
             f"invalid {field} in {context}: expected non-negative integer, got {raw!r}"
         )
     return raw
-
-
-class _TailBuffer:
-    """Bounded trailing byte buffer keeping only the most recent ``max_bytes`` bytes."""
-
-    __slots__ = ("_buf", "_max_bytes")
-
-    def __init__(self, max_bytes: int = MAX_STDERR_TAIL_BYTES) -> None:
-        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
-            raise ValueError(f"max_bytes must be an integer >= 1, got {max_bytes!r}")
-        self._max_bytes = max_bytes
-        self._buf = bytearray()
-
-    def append(self, chunk: bytes) -> None:
-        """Append ``chunk`` and discard oldest bytes if capacity is exceeded."""
-        if not chunk:
-            return
-        if len(chunk) >= self._max_bytes:
-            self._buf[:] = chunk[-self._max_bytes :]
-            return
-        self._buf.extend(chunk)
-        overflow = len(self._buf) - self._max_bytes
-        if overflow > 0:
-            del self._buf[:overflow]
-
-    def text(self) -> str:
-        """Decode the retained tail bytes as stripped UTF-8 with replacement."""
-        return self._buf.decode("utf-8", errors="replace").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -908,151 +862,3 @@ def parse_sidecar_event_line(raw: bytes, max_line_bytes: int) -> SidecarEvent | 
     if kind == "error":
         return _parse_error_event(decoded)
     return None
-
-
-@dataclass(frozen=True, slots=True)
-class SidecarConfig:
-    """Validated immutable configuration for spawning ``pgsim proxy`` or ``pgsim replay``."""
-
-    upstream: PostgresEndpoint
-    binary: str
-    listen: str = "127.0.0.1:0"
-    rpc_listen: str = "127.0.0.1:0"
-    seed: int | None = None
-    max_preemptions: int | None = None
-    yield_budget: int | None = None
-    faults: tuple[str, ...] = ()
-    fault_policy: FaultPolicy | None = None
-    reset_sql: str | None = None
-    trace_out: str | None = None
-    replay_trace: str | None = None
-    divergence: DivergenceMode | None = None
-    extra_args: tuple[str, ...] = ()
-    startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
-    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.upstream, PostgresEndpoint):
-            raise ValueError(f"upstream must be a PostgresEndpoint, got {self.upstream!r}")
-        if not isinstance(self.binary, str) or not self.binary.strip():
-            raise ValueError("sidecar binary path must not be empty")
-        if not isinstance(self.listen, str) or not self.listen:
-            raise ValueError("listen address must not be empty")
-        if not isinstance(self.rpc_listen, str) or not self.rpc_listen:
-            raise ValueError("rpc_listen address must not be empty")
-        if self.seed is not None and not _is_non_bool_int(self.seed):
-            raise ValueError(f"seed must be an integer, got {self.seed!r}")
-        if self.max_preemptions is not None and (
-            not _is_non_bool_int(self.max_preemptions) or self.max_preemptions < 0
-        ):
-            raise ValueError(
-                f"max_preemptions must be a non-negative integer, got {self.max_preemptions!r}"
-            )
-        if self.yield_budget is not None and (
-            not _is_non_bool_int(self.yield_budget) or self.yield_budget < 1
-        ):
-            raise ValueError(
-                f"yield_budget must be a positive integer, got {self.yield_budget!r}"
-            )
-        if self.fault_policy is not None and self.fault_policy not in _VALID_FAULT_POLICIES:
-            raise ValueError(f"invalid fault_policy: {self.fault_policy!r}")
-        if self.divergence is not None and self.divergence not in _VALID_DIVERGENCE_MODES:
-            raise ValueError(f"invalid divergence mode: {self.divergence!r}")
-        if not isinstance(self.faults, tuple) or not all(isinstance(f, str) for f in self.faults):
-            raise ValueError("faults must be a tuple of strings")
-        if not isinstance(self.extra_args, tuple) or not all(
-            isinstance(a, str) for a in self.extra_args
-        ):
-            raise ValueError("extra_args must be a tuple of strings")
-        _validate_timeout(self.startup_timeout, "startup_timeout")
-        _validate_timeout(self.shutdown_timeout, "shutdown_timeout")
-
-    @classmethod
-    def create(
-        cls,
-        upstream: PostgresEndpoint | str,
-        *,
-        binary: str | None = None,
-        listen: str = "127.0.0.1:0",
-        rpc_listen: str = "127.0.0.1:0",
-        seed: int | None = None,
-        max_preemptions: int | None = None,
-        yield_budget: int | None = None,
-        faults: Sequence[str] = (),
-        fault_policy: FaultPolicy | None = None,
-        reset_sql: str | None = None,
-        trace_out: str | os.PathLike[str] | None = None,
-        replay_trace: str | os.PathLike[str] | None = None,
-        divergence: DivergenceMode | None = None,
-        extra_args: Sequence[str] = (),
-        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
-        shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
-    ) -> SidecarConfig:
-        """Build and validate a :class:`SidecarConfig`, resolving the binary via :func:`resolve_binary`."""
-        resolved_binary = resolve_binary(binary)
-        return cls(
-            upstream=PostgresEndpoint.coerce(upstream),
-            binary=resolved_binary,
-            listen=listen,
-            rpc_listen=rpc_listen,
-            seed=seed,
-            max_preemptions=max_preemptions,
-            yield_budget=yield_budget,
-            faults=tuple(faults),
-            fault_policy=fault_policy,
-            reset_sql=reset_sql,
-            trace_out=os.fspath(trace_out) if trace_out is not None else None,
-            replay_trace=os.fspath(replay_trace) if replay_trace is not None else None,
-            divergence=divergence,
-            extra_args=tuple(extra_args),
-            startup_timeout=startup_timeout,
-            shutdown_timeout=shutdown_timeout,
-        )
-
-    def build_command(self) -> tuple[str, ...]:
-        """Build the immutable ``argv`` tuple for launching ``pgsim proxy`` or ``pgsim replay``."""
-        upstream_url = self.upstream.to_url()
-        if self.replay_trace is not None:
-            cmd: list[str] = [
-                self.binary,
-                "replay",
-                self.replay_trace,
-                "--json",
-                "--listen",
-                self.listen,
-                "--rpc-listen",
-                self.rpc_listen,
-                "--upstream",
-                upstream_url,
-            ]
-            if self.divergence is not None:
-                cmd.extend(["--divergence", self.divergence])
-        else:
-            cmd = [
-                self.binary,
-                "proxy",
-                "--json",
-                "--listen",
-                self.listen,
-                "--rpc-listen",
-                self.rpc_listen,
-                "--upstream",
-                upstream_url,
-            ]
-            if self.seed is not None:
-                cmd.extend(["--seed", str(self.seed)])
-            if self.max_preemptions is not None:
-                cmd.extend(["--max-preemptions", str(self.max_preemptions)])
-            if self.yield_budget is not None:
-                cmd.extend(["--yield-budget", str(self.yield_budget)])
-            for fault in self.faults:
-                cmd.extend(["--fault", fault])
-
-        if self.fault_policy is not None:
-            cmd.extend(["--fault-policy", self.fault_policy])
-        if self.reset_sql is not None:
-            cmd.extend(["--reset-sql", self.reset_sql])
-        if self.trace_out is not None:
-            cmd.extend(["--trace-out", self.trace_out])
-        cmd.extend(self.extra_args)
-        return tuple(cmd)

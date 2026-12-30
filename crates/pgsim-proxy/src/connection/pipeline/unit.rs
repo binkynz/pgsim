@@ -6,9 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use pgsim_core::{fault, observer, trace};
 use pgwire_core::{backend, command_tag, frame, sqlstate};
 
-use super as pipeline;
 use super::super::sql_scan;
-use crate::broker;
+use crate::{broker, connection::pipeline};
 
 /// Tracks whether an active unit holds a broker-granted step turn to complete on `ReadyForQuery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,17 +61,20 @@ pub(in crate::connection) enum WaitProbe {
     Armed { next_delay: Duration },
 }
 
+/// Distinguishes explicit `COMMIT` buffering from single-statement autocommit-DML buffering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferedKind {
+    Commit,
+    AutocommitDml,
+}
+
 /// Algebraic state of commit/DML buffering with its attributed SQL fingerprint and effective
 /// isolation level captured prior to transaction teardown.
 enum CommitBoundary {
     Observing,
     InExplicitTx,
-    BufferedCommit {
-        frames: Vec<frame::RawFrame>,
-        fingerprint: Option<trace::SqlFingerprint>,
-        isolation: Option<fault::IsolationLevel>,
-    },
-    BufferedAutocommitDml {
+    Buffered {
+        kind: BufferedKind,
         frames: Vec<frame::RawFrame>,
         fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
@@ -208,15 +210,24 @@ impl UnitTxTracker {
         frame: &frame::RawFrame,
     ) -> pipeline::FrameEmit {
         match &mut self.boundary {
-            CommitBoundary::BufferedCommit { frames, .. } => {
+            CommitBoundary::Buffered {
+                kind: BufferedKind::Commit,
+                frames,
+                ..
+            } => {
                 frames.push(frame.clone());
                 pipeline::FrameEmit::None
             }
-            CommitBoundary::BufferedAutocommitDml { frames, .. } => {
+            CommitBoundary::Buffered {
+                kind: BufferedKind::AutocommitDml,
+                frames,
+                ..
+            } => {
                 if cmd_kind.is_commit() {
                     let mut moved = std::mem::take(frames);
                     moved.push(frame.clone());
-                    self.boundary = CommitBoundary::BufferedCommit {
+                    self.boundary = CommitBoundary::Buffered {
+                        kind: BufferedKind::Commit,
                         frames: moved,
                         fingerprint: cmd_fp,
                         isolation: pre_cmd_isolation,
@@ -235,7 +246,8 @@ impl UnitTxTracker {
             }
             CommitBoundary::InExplicitTx => {
                 if cmd_kind.is_commit() {
-                    self.boundary = CommitBoundary::BufferedCommit {
+                    self.boundary = CommitBoundary::Buffered {
+                        kind: BufferedKind::Commit,
                         frames: vec![frame.clone()],
                         fingerprint: cmd_fp,
                         isolation: pre_cmd_isolation,
@@ -251,7 +263,8 @@ impl UnitTxTracker {
             }
             CommitBoundary::Observing => {
                 if cmd_kind.is_commit() {
-                    self.boundary = CommitBoundary::BufferedCommit {
+                    self.boundary = CommitBoundary::Buffered {
+                        kind: BufferedKind::Commit,
                         frames: vec![frame.clone()],
                         fingerprint: cmd_fp,
                         isolation: pre_cmd_isolation,
@@ -269,7 +282,8 @@ impl UnitTxTracker {
                 if cmd_kind.is_dml_write()
                     && matches!(self.effective_status, backend::TransactionStatus::Idle)
                 {
-                    self.boundary = CommitBoundary::BufferedAutocommitDml {
+                    self.boundary = CommitBoundary::Buffered {
+                        kind: BufferedKind::AutocommitDml,
                         frames: vec![frame.clone()],
                         fingerprint: cmd_fp,
                         isolation: pre_cmd_isolation,
@@ -284,8 +298,7 @@ impl UnitTxTracker {
 
     fn buffer_if_pending(&mut self, frame: &frame::RawFrame) -> pipeline::FrameEmit {
         match &mut self.boundary {
-            CommitBoundary::BufferedCommit { frames, .. }
-            | CommitBoundary::BufferedAutocommitDml { frames, .. } => {
+            CommitBoundary::Buffered { frames, .. } => {
                 frames.push(frame.clone());
                 pipeline::FrameEmit::None
             }
@@ -297,8 +310,7 @@ impl UnitTxTracker {
 
     fn into_buffered_frames(self) -> Vec<frame::RawFrame> {
         match self.boundary {
-            CommitBoundary::BufferedCommit { frames, .. }
-            | CommitBoundary::BufferedAutocommitDml { frames, .. } => frames,
+            CommitBoundary::Buffered { frames, .. } => frames,
             CommitBoundary::Observing | CommitBoundary::InExplicitTx => Vec::new(),
         }
     }
@@ -315,23 +327,19 @@ impl UnitTxTracker {
         let old = std::mem::replace(&mut self.boundary, CommitBoundary::Observing);
 
         match old {
-            CommitBoundary::BufferedCommit {
-                frames,
-                fingerprint,
-                isolation,
-            } => (
-                Some(fault::SiteKind::CommitBoundary),
-                fingerprint,
-                isolation,
-                frames,
-            ),
-            CommitBoundary::BufferedAutocommitDml {
+            CommitBoundary::Buffered {
+                kind,
                 frames,
                 fingerprint,
                 isolation,
             } => {
-                let site = matches!(status, backend::TransactionStatus::Idle)
-                    .then_some(fault::SiteKind::AutocommitDml);
+                let site = match kind {
+                    BufferedKind::Commit => Some(fault::SiteKind::CommitBoundary),
+                    BufferedKind::AutocommitDml => {
+                        matches!(status, backend::TransactionStatus::Idle)
+                            .then_some(fault::SiteKind::AutocommitDml)
+                    }
+                };
                 (site, fingerprint, isolation, frames)
             }
             CommitBoundary::Observing | CommitBoundary::InExplicitTx => {
@@ -458,11 +466,14 @@ impl ClientUnit {
         if matches!(self.tx.effective_status, backend::TransactionStatus::Idle)
             && matches!(
                 self.tx.boundary,
-                CommitBoundary::BufferedAutocommitDml { .. }
+                CommitBoundary::Buffered {
+                    kind: BufferedKind::AutocommitDml,
+                    ..
+                }
             )
         {
             let old = std::mem::replace(&mut self.tx.boundary, CommitBoundary::Observing);
-            if let CommitBoundary::BufferedAutocommitDml { frames, .. } = old {
+            if let CommitBoundary::Buffered { frames, .. } = old {
                 return Some(frames);
             }
         }

@@ -2,9 +2,11 @@
 //! unified prepared-statement/portal metadata, transactional isolation tracking, and FIFO
 //! in-flight unit tracking.
 //!
-//! Uses a two-phase frontend API ([`ConnectionPipeline::plan_frontend`] followed by
-//! [`ConnectionPipeline::commit_frontend`]) so no state mutates before broker step grants or
-//! fault-injection decisions complete.
+//! Uses a two-phase frontend API ([`ConnectionPipeline::plan_frontend`] followed by a
+//! variant-specific commit method such as [`ConnectionPipeline::commit_injectable`],
+//! [`ConnectionPipeline::commit_extended_sync`], [`ConnectionPipeline::commit_passthrough`], or
+//! [`ConnectionPipeline::commit_terminate`]) so no state mutates before broker step grants or
+//! fault-injection decisions complete, and illegal plan/ownership/probe pairings are uncompilable.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -73,8 +75,8 @@ impl InjectablePlan {
 
 /// Two-phase frontend plan token pairing classification with pre-scanned metadata.
 ///
-/// Dropping a plan without calling [`ConnectionPipeline::commit_frontend`] leaves the pipeline
-/// completely untouched.
+/// Dropping a plan without calling its matching commit method leaves the pipeline completely
+/// untouched.
 pub(super) enum FrontendPlan {
     /// Simple query or extended `Execute` eligible for broker scheduling and fault injection.
     Injectable(InjectablePlan),
@@ -97,6 +99,12 @@ pub(super) enum PreservedApplyOutcome {
     BypassCopyBoth,
     /// Session terminated.
     Terminated,
+}
+
+/// Internal result of advancing `pgwire_core::session::Session` for one frontend message.
+enum SessionAdvance {
+    Continue(backend::TransactionStatus),
+    Stop(FrontendCommitOutcome),
 }
 
 /// Outcome of committing a validated frontend frame.
@@ -332,39 +340,151 @@ impl ConnectionPipeline {
         }
     }
 
-    /// Atomic Phase 2 commit advancing `Session`, `PreparedCatalog`, and `units` together.
+    /// Commits a client `Terminate` (`'X'`) frame.
     ///
     /// # Errors
     ///
     /// Returns [`error::ProxyError::Wire`] if the session rejects the message.
-    pub(super) fn commit_frontend(
-        &mut self,
-        view: &frontend::FrontendView<'_>,
-        plan: FrontendPlan,
-        ownership: StepOwnership,
-        wait_probe: WaitProbe,
-    ) -> Result<FrontendCommitOutcome, error::ProxyError> {
-        let transition = self.session.on_frontend(view)?;
-        match transition {
-            session::SessionTransition::BypassCopyBoth => {
-                return Ok(FrontendCommitOutcome::BypassCopyBoth);
-            }
-            session::SessionTransition::Terminated => {
-                return Ok(FrontendCommitOutcome::Terminated);
-            }
-            session::SessionTransition::Continue(_) => {}
-            _ => {
-                return Err(error::ProxyError::SessionClosed {
-                    detail: "unexpected frontend session transition",
-                });
-            }
-        }
+    pub(super) fn commit_terminate(&mut self) -> Result<FrontendCommitOutcome, error::ProxyError> {
+        self.commit_session_only(&frontend::FrontendView::Terminate)
+    }
 
-        let tx_status = self.session.tx_status();
-        self.apply_committed_frontend(view, plan, tx_status, ownership, wait_probe);
+    /// Commits an extended-protocol `Sync` (`'S'`) closing the current extended batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::Wire`] if the session rejects the message.
+    pub(super) fn commit_extended_sync(
+        &mut self,
+    ) -> Result<FrontendCommitOutcome, error::ProxyError> {
+        let tx_status = match self.advance_frontend_session(&frontend::FrontendView::Sync)? {
+            SessionAdvance::Continue(status) => status,
+            SessionAdvance::Stop(outcome) => return Ok(outcome),
+        };
+
+        self.catalog.push_pending(catalog::PendingOp::SyncBoundary);
+        self.finish_extended_sync_unit(tx_status);
         self.assert_invariants();
 
         Ok(FrontendCommitOutcome::Continue)
+    }
+
+    /// Commits a cache, control, or data pass-through frame that never acquires a broker step or
+    /// arms a wait probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::Wire`] if the session rejects the message.
+    pub(super) fn commit_passthrough(
+        &mut self,
+        view: &frontend::FrontendView<'_>,
+    ) -> Result<FrontendCommitOutcome, error::ProxyError> {
+        if let SessionAdvance::Stop(outcome) = self.advance_frontend_session(view)? {
+            return Ok(outcome);
+        }
+
+        self.apply_catalog_only(view);
+        self.assert_invariants();
+
+        Ok(FrontendCommitOutcome::Continue)
+    }
+
+    /// Commits an injectable `Query` or `Execute` plan with its broker step ownership and lock-wait
+    /// probe configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::Wire`] if the session rejects the message.
+    pub(super) fn commit_injectable(
+        &mut self,
+        view: &frontend::FrontendView<'_>,
+        plan: InjectablePlan,
+        ownership: StepOwnership,
+        wait_probe: WaitProbe,
+    ) -> Result<FrontendCommitOutcome, error::ProxyError> {
+        debug_assert!(
+            matches!(
+                (view, &plan),
+                (
+                    frontend::FrontendView::Query { .. },
+                    InjectablePlan::SimpleQuery(_)
+                ) | (
+                    frontend::FrontendView::Execute { .. },
+                    InjectablePlan::ExtendedExecute { .. }
+                )
+            ),
+            "InjectablePlan must match the committed FrontendView"
+        );
+
+        let tx_status = match self.advance_frontend_session(view)? {
+            SessionAdvance::Continue(status) => status,
+            SessionAdvance::Stop(outcome) => return Ok(outcome),
+        };
+
+        match plan {
+            InjectablePlan::SimpleQuery(scanned) => {
+                let fp = scanned.fingerprint;
+                self.catalog.push_pending(catalog::PendingOp::SimpleQuery {
+                    statements: VecDeque::from(scanned.statements),
+                });
+                let client_unit = unit::ClientUnit::new(
+                    unit::UnitProtocol::simple(Some(fp)),
+                    tx_status,
+                    ownership,
+                    RfqDisposition::Forward,
+                    wait_probe,
+                );
+                self.units
+                    .push_back(unit::InFlightUnit::Client(client_unit));
+            }
+            InjectablePlan::ExtendedExecute { meta, .. } => {
+                let (fp, effects) = match meta {
+                    Some(m) => (Some(m.fingerprint), m.effects),
+                    None => (None, Vec::new()),
+                };
+                self.catalog
+                    .push_pending(catalog::PendingOp::Execute { effects });
+                self.record_extended_execute_unit(tx_status, ownership, wait_probe, fp);
+            }
+        }
+
+        self.assert_invariants();
+
+        Ok(FrontendCommitOutcome::Continue)
+    }
+
+    fn commit_session_only(
+        &mut self,
+        view: &frontend::FrontendView<'_>,
+    ) -> Result<FrontendCommitOutcome, error::ProxyError> {
+        match self.session.on_frontend(view)? {
+            session::SessionTransition::Continue(_) => Ok(FrontendCommitOutcome::Continue),
+            session::SessionTransition::BypassCopyBoth => Ok(FrontendCommitOutcome::BypassCopyBoth),
+            session::SessionTransition::Terminated => Ok(FrontendCommitOutcome::Terminated),
+            _ => Err(error::ProxyError::SessionClosed {
+                detail: "unexpected frontend session transition",
+            }),
+        }
+    }
+
+    fn advance_frontend_session(
+        &mut self,
+        view: &frontend::FrontendView<'_>,
+    ) -> Result<SessionAdvance, error::ProxyError> {
+        match self.session.on_frontend(view)? {
+            session::SessionTransition::Continue(_) => {
+                Ok(SessionAdvance::Continue(self.session.tx_status()))
+            }
+            session::SessionTransition::BypassCopyBoth => {
+                Ok(SessionAdvance::Stop(FrontendCommitOutcome::BypassCopyBoth))
+            }
+            session::SessionTransition::Terminated => {
+                Ok(SessionAdvance::Stop(FrontendCommitOutcome::Terminated))
+            }
+            _ => Err(error::ProxyError::SessionClosed {
+                detail: "unexpected frontend session transition",
+            }),
+        }
     }
 
     /// Atomically applies a preserved cache-management frame (`Parse`/`Close`/`Describe(S)`)
@@ -499,49 +619,6 @@ impl ConnectionPipeline {
         self.assert_invariants();
 
         Ok(outcome)
-    }
-
-    fn apply_committed_frontend(
-        &mut self,
-        view: &frontend::FrontendView<'_>,
-        plan: FrontendPlan,
-        tx_status: backend::TransactionStatus,
-        ownership: StepOwnership,
-        wait_probe: WaitProbe,
-    ) {
-        match plan {
-            FrontendPlan::Injectable(InjectablePlan::SimpleQuery(scanned)) => {
-                let fp = scanned.fingerprint;
-                self.catalog.push_pending(catalog::PendingOp::SimpleQuery {
-                    statements: VecDeque::from(scanned.statements),
-                });
-                let client_unit = unit::ClientUnit::new(
-                    unit::UnitProtocol::simple(Some(fp)),
-                    tx_status,
-                    ownership,
-                    RfqDisposition::Forward,
-                    wait_probe,
-                );
-                self.units
-                    .push_back(unit::InFlightUnit::Client(client_unit));
-            }
-            FrontendPlan::Injectable(InjectablePlan::ExtendedExecute { meta, .. }) => {
-                let (fp, effects) = match meta {
-                    Some(m) => (Some(m.fingerprint), m.effects),
-                    None => (None, Vec::new()),
-                };
-                self.catalog
-                    .push_pending(catalog::PendingOp::Execute { effects });
-                self.record_extended_execute_unit(tx_status, ownership, wait_probe, fp);
-            }
-            FrontendPlan::ExtendedSync => {
-                self.catalog.push_pending(catalog::PendingOp::SyncBoundary);
-                self.finish_extended_sync_unit(tx_status);
-            }
-            FrontendPlan::PassThrough | FrontendPlan::Terminated => {
-                self.apply_catalog_only(view);
-            }
-        }
     }
 
     fn apply_catalog_only(&mut self, view: &frontend::FrontendView<'_>) {
@@ -772,16 +849,15 @@ impl ConnectionPipeline {
 
                 let disposition = match client_unit.step_ownership {
                     StepOwnership::BrokerGranted => {
-                        Some(UnitDisposition::BrokerGranted(broker::StepCompletion {
+                        UnitDisposition::BrokerGranted(broker::StepCompletion {
                             pid: self.backend_pid(),
                             tx_status: status,
                             tx_transition,
                             wire_signals,
                             sql_fingerprint: sql_fingerprint.or(client_unit.last_sql_fingerprint),
-                        }))
+                        })
                     }
-                    StepOwnership::Ungranted => (!wire_signals.is_empty())
-                        .then_some(UnitDisposition::Ungranted(wire_signals)),
+                    StepOwnership::Ungranted => UnitDisposition::Ungranted(wire_signals),
                 };
 
                 if let Some(kind) = site_kind {
@@ -796,11 +872,16 @@ impl ConnectionPipeline {
                             isolation: site_isolation.or(pre_rfq_isolation),
                         },
                         pass_through_frames,
-                        disposition: disposition.unwrap_or_else(|| {
-                            UnitDisposition::Ungranted(broker::UnitWireSignals::new(status))
-                        }),
+                        disposition,
                     }));
                 }
+
+                let disposition = match disposition {
+                    granted @ UnitDisposition::BrokerGranted(_) => Some(granted),
+                    UnitDisposition::Ungranted(signals) => {
+                        (!signals.is_empty()).then_some(UnitDisposition::Ungranted(signals))
+                    }
+                };
 
                 let emit = match (pass_through_frames.is_empty(), client_unit.rfq_disposition) {
                     (true, RfqDisposition::Forward) => FrameEmit::Current,

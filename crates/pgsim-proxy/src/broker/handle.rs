@@ -6,8 +6,7 @@ use pgsim_core::{choice, fault, ids, trace};
 use pgwire_core::cancel;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super as broker;
-use crate::error;
+use crate::{broker, error};
 
 /// Worker lifecycle and broker status/shutdown commands.
 pub(super) enum LifecycleCmd {

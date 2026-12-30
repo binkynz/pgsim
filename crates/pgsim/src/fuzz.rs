@@ -2,7 +2,7 @@
 
 use std::future::{self, Future};
 
-use pgsim_core::{choice, fault, observer, policy};
+use pgsim_core::{choice, fault, observer, policy, trace};
 
 use crate::{sim, sweep};
 
@@ -111,6 +111,38 @@ pub enum CoverageGuidedOutcome {
     },
 }
 
+impl CoverageGuidedOutcome {
+    /// Returns `true` when all executed fuzz iterations satisfied the invariant.
+    #[must_use]
+    pub const fn is_passed(&self) -> bool {
+        matches!(self, Self::AllPassed { .. })
+    }
+
+    /// Returns `true` when fuzzing stopped on an invariant violation.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        !self.is_passed()
+    }
+
+    /// Returns the invariant violation message when fuzzing failed.
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    /// Returns the redacted trace of the failing run, if fuzzing failed.
+    #[must_use]
+    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { outcome, .. } => Some(outcome.trace()),
+        }
+    }
+}
+
 /// Drives [`policy::coverage::CoverageExplorer`] against an async simulation closure and
 /// invariant checker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +191,7 @@ impl CoverageGuidedRunner {
     /// Propagates any error `E` returned by `run_once`.
     pub async fn run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
         &self,
-        mut run_once: RunFn,
+        run_once: RunFn,
         mut check: CheckFn,
     ) -> Result<CoverageGuidedOutcome, E>
     where
@@ -167,6 +199,30 @@ impl CoverageGuidedRunner {
         RunFut: Future<Output = Result<FuzzRunOutcome, E>>,
         CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
         CheckFut: Future<Output = sweep::InvariantStatus>,
+    {
+        self.try_run_async(run_once, |outcome| {
+            let fut = check(outcome);
+            async move { Ok(fut.await) }
+        })
+        .await
+    }
+
+    /// Runs evolutionary search until the iteration budget is exhausted or a fallible async
+    /// checker reports [`sweep::InvariantStatus::Violated`] or returns `Err(E)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error `E` returned by `run_once` or `check`.
+    pub async fn try_run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
+        &self,
+        mut run_once: RunFn,
+        mut check: CheckFn,
+    ) -> Result<CoverageGuidedOutcome, E>
+    where
+        RunFn: FnMut(CoverageRunPlan) -> RunFut,
+        RunFut: Future<Output = Result<FuzzRunOutcome, E>>,
+        CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
+        CheckFut: Future<Output = Result<sweep::InvariantStatus, E>>,
     {
         let mut explorer = policy::coverage::CoverageExplorer::new(self.config.clone());
 
@@ -196,7 +252,7 @@ impl CoverageGuidedRunner {
 
             let _new_features = explorer.record_run(input.clone(), feedback);
 
-            if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await {
+            if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await? {
                 return Ok(CoverageGuidedOutcome::FailureFound {
                     run_index,
                     input,

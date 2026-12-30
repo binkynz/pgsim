@@ -1,6 +1,6 @@
 //! Scenario 05: Primary failover `25006` (`read_only_sql_transaction`) handling.
 
-use pgsim::{error as sim_error, prelude::*, wire::sqlstate};
+use pgsim::{prelude::*, wire::sqlstate};
 
 use super::{ScenarioError, ScenarioKind, ScenarioOutcome, sqlstate_code, sweep_outcome};
 
@@ -88,9 +88,9 @@ async fn sweep_rows(scenario: Scenario) -> Result<ScenarioOutcome, ScenarioError
             let rows: i64 = ctx.query_scalar("SELECT count(*) FROM ex_ro_items").await?;
 
             if rows == EXPECTED_ROWS {
-                Ok::<_, sim_error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!("expected {EXPECTED_ROWS} rows, got {rows}")))
+                ctx.fail(format!("expected {EXPECTED_ROWS} rows, got {rows}"))
             }
         })
         .await?;

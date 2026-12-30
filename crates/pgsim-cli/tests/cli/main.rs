@@ -12,4 +12,5 @@ mod explore_and_fuzz;
 mod inspect;
 mod process_support;
 mod proxy_and_replay;
+mod schema;
 mod sweep_and_shrink;

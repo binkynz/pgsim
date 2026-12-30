@@ -73,13 +73,21 @@ async fn explore_finds_hidden_choice_branch_writes_trace_and_outputs_json() {
         assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
         assert_eq!(env.command, "explore");
         assert_eq!(env.outcome, "failure_found");
-        assert_eq!(env.payload.run_index, Some(3));
-        assert!(env.payload.pruned_branches.is_none());
-        assert_eq!(env.payload.choices.len(), 2);
-        assert_eq!(env.payload.choices[0].value(), choice::ChoiceValue(1));
-        assert_eq!(env.payload.choices[1].value(), choice::ChoiceValue(1));
-        assert!(env.payload.trace_out.is_some());
-        assert!(env.payload.next_commands.is_some());
+        match env.payload {
+            output::ExploreOutputJson::FailureFound {
+                run_index,
+                choices,
+                saved_trace,
+                ..
+            } => {
+                assert_eq!(run_index, 3);
+                assert_eq!(choices.len(), 2);
+                assert_eq!(choices[0].value(), choice::ChoiceValue(1));
+                assert_eq!(choices[1].value(), choice::ChoiceValue(1));
+                assert!(saved_trace.and_then(|s| s.next_commands).is_some());
+            }
+            other => panic!("expected FailureFound, got {other:?}"),
+        }
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -140,9 +148,12 @@ async fn explore_all_passed_exits_zero_without_writing_trace_and_runs_multiple_b
 
         let env: output::CommandEnvelope<output::ExploreOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(env.payload.status, "all_passed");
-        assert!(env.payload.pruned_branches.is_some());
-        assert!(env.payload.runs_executed >= 2);
+        match env.payload {
+            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
+                assert!(runs_executed >= 2);
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         assert_zero_backends(&db).await;
     })
@@ -203,28 +214,39 @@ async fn explore_two_worker_sql_exercises_relation_locks_and_sleep_set_pruning()
              INSERT INTO cli_dpor_b VALUES (1, 0);";
 
         let disjoint = run_explore_sql_mode(&url, reset_sql, "disjoint").await;
-        assert_eq!(disjoint.payload.status, "all_passed");
-        assert_eq!(
-            disjoint.payload.runs_executed, 1,
-            "expected WaitAndRelationLocks disjoint tables to prune to 1 DPOR run, got {disjoint:?}"
-        );
+        match &disjoint.payload {
+            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
+                assert_eq!(
+                    *runs_executed, 1,
+                    "expected WaitAndRelationLocks disjoint tables to prune to 1 DPOR run, got {disjoint:?}"
+                );
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         let conflict = run_explore_sql_mode(&url, reset_sql, "conflict").await;
-        assert_eq!(conflict.payload.status, "all_passed");
-        assert!(
-            conflict.payload.runs_executed >= 2,
-            "expected WaitAndRelationLocks conflict to trigger >=2 DPOR runs, got {conflict:?}"
-        );
+        match &conflict.payload {
+            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
+                assert!(
+                    *runs_executed >= 2,
+                    "expected WaitAndRelationLocks conflict to trigger >=2 DPOR runs, got {conflict:?}"
+                );
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         let sleep = run_explore_sql_mode(&url, reset_sql, "sleep_prune").await;
-        assert_eq!(sleep.payload.status, "all_passed");
-        assert!(
-            sleep
-                .payload
-                .pruned_branches
-                .is_some_and(|pruned| pruned >= 1),
-            "expected SleepSetPruned passthrough to report pruned_branches >= 1, got {sleep:?}"
-        );
+        match &sleep.payload {
+            output::ExploreOutputJson::AllPassed {
+                pruned_branches, ..
+            } => {
+                assert!(
+                    *pruned_branches >= 1,
+                    "expected SleepSetPruned passthrough to report pruned_branches >= 1, got {sleep:?}"
+                );
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         assert_zero_backends(&db).await;
     })
@@ -346,16 +368,30 @@ async fn fuzz_finds_ambiguous_commit_writes_trace_and_outputs_json() {
 
         let env: output::CommandEnvelope<output::FuzzOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(env.payload.status, "failure_found");
-        assert!(env.payload.total_features > 0);
-        assert!(
-            !env.payload.faults_fired.is_empty(),
-            "expected non-empty faults_fired in JSON output: {:?}",
-            env.payload
-        );
-        assert!(env.payload.runs_attempted >= 1);
-        assert!(env.payload.trace_out.is_some());
-        assert!(env.payload.next_commands.is_some());
+        match &env.payload {
+            output::FuzzOutputJson::FailureFound {
+                total_features,
+                faults_fired,
+                runs_attempted,
+                saved_trace,
+                ..
+            } => {
+                assert!(*total_features > 0);
+                assert!(
+                    !faults_fired.is_empty(),
+                    "expected non-empty faults_fired in JSON output: {:?}",
+                    env.payload
+                );
+                assert!(*runs_attempted >= 1);
+                assert!(
+                    saved_trace
+                        .as_ref()
+                        .and_then(|s| s.next_commands.as_ref())
+                        .is_some()
+                );
+            }
+            other => panic!("expected FailureFound, got {other:?}"),
+        }
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -427,10 +463,19 @@ async fn fuzz_all_passed_exits_zero_without_writing_trace_and_counts_exact_runs(
 
         let env: output::CommandEnvelope<output::FuzzOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(env.payload.status, "all_passed");
-        assert_eq!(env.payload.runs_executed, 3);
-        assert_eq!(env.payload.runs_attempted, 3);
-        assert!(env.payload.total_features > 0);
+        match env.payload {
+            output::FuzzOutputJson::AllPassed {
+                runs_executed,
+                runs_attempted,
+                total_features,
+                ..
+            } => {
+                assert_eq!(runs_executed, 3);
+                assert_eq!(runs_attempted, 3);
+                assert!(total_features > 0);
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         assert_zero_backends(&db).await;
     })
@@ -477,13 +522,21 @@ async fn fuzz_skips_choice_diverged_mutants_and_reports_runs_attempted() {
 
         let env: output::CommandEnvelope<output::FuzzOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(env.payload.status, "all_passed");
-        assert_eq!(env.payload.runs_attempted, 20);
-        assert!(
-            env.payload.runs_executed > 0 && env.payload.runs_executed < 20,
-            "expected skipped ChoiceDiverged mutants (0 < runs_executed < 20 == runs_attempted), got {:?}",
-            env.payload
-        );
+        match &env.payload {
+            output::FuzzOutputJson::AllPassed {
+                runs_executed,
+                runs_attempted,
+                ..
+            } => {
+                assert_eq!(*runs_attempted, 20);
+                assert!(
+                    *runs_executed > 0 && *runs_executed < 20,
+                    "expected skipped ChoiceDiverged mutants (0 < runs_executed < 20 == runs_attempted), got {:?}",
+                    env.payload
+                );
+            }
+            other => panic!("expected AllPassed, got {other:?}"),
+        }
 
         assert_zero_backends(&db).await;
     })
@@ -540,15 +593,18 @@ async fn fuzz_permissive_policy_injects_serialization_failure_under_read_committ
 
         let env: output::CommandEnvelope<output::FuzzOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(env.payload.status, "failure_found");
-        assert!(
-            env.payload
-                .faults_fired
-                .iter()
-                .any(|entry| entry.kind == fault::FaultKind::SerializationFailure),
-            "expected SerializationFailure in faults_fired: {:?}",
-            env.payload
-        );
+        match &env.payload {
+            output::FuzzOutputJson::FailureFound { faults_fired, .. } => {
+                assert!(
+                    faults_fired
+                        .iter()
+                        .any(|entry| entry.kind == fault::FaultKind::SerializationFailure),
+                    "expected SerializationFailure in faults_fired: {:?}",
+                    env.payload
+                );
+            }
+            other => panic!("expected FailureFound, got {other:?}"),
+        }
 
         assert_zero_backends(&db).await;
     })
@@ -656,20 +712,21 @@ async fn explore_emits_structured_json_with_harness_stderr_tail_on_failure() {
         let env: output::CommandEnvelope<output::ExploreOutputJson> =
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "failure_found");
-        assert!(
-            env.payload
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("line1 line2  line3"))
-        );
-        assert!(
-            env.payload
-                .harness
-                .harness_stderr_tail
-                .as_deref()
-                .is_some_and(|s| s.contains("line1\nline2\r\nline3\n"))
-        );
-        assert_eq!(env.payload.harness.harness_exit_code, Some(1));
+        match env.payload {
+            output::ExploreOutputJson::FailureFound {
+                reason, harness, ..
+            } => {
+                assert!(reason.contains("line1 line2  line3"));
+                assert!(
+                    harness
+                        .harness_stderr_tail
+                        .as_deref()
+                        .is_some_and(|s| s.contains("line1\nline2\r\nline3\n"))
+                );
+                assert_eq!(harness.harness_exit_code, Some(1));
+            }
+            other => panic!("expected FailureFound, got {other:?}"),
+        }
     })
     .await
     .unwrap();

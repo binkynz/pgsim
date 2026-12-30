@@ -26,27 +26,47 @@ import {
   encodeRpcRequestLine,
   explore,
   formatHostPort,
+  formatListenAddress,
   formatPostgresEndpoint,
+  fuzz,
   isWorkerActive,
   parseActiveWorkers,
   parseCheckpointLabel,
   parseChoiceDomain,
+  parseExploreDivergence,
+  parseFaultKind,
+  parseFaultPolicy,
   parseHarnessEnv,
   parseHostPort,
+  parseIsolationLevel,
+  parseListenAddress,
+  parseNonEmptyCommand,
   parsePostgresEndpoint,
+  parseReplayDivergence,
   parseRpcRequest,
   parseRpcResponse,
+  parseSamplingStrategy,
   parseSidecarEvent,
+  parseSiteKind,
+  parseSqlFingerprint,
   parseStepIndex,
   parseWorkerId,
   platformPackageName,
   resolveBinary,
   rewriteEndpointWithAppName,
   rewritePostgresEndpoint,
+  shrink,
   sweep,
   workerApplicationName,
 } from "../src/index.ts";
-import type { RpcRequest } from "../src/index.ts";
+import type {
+  ChoiceDecision,
+  EvolutionInput,
+  PreemptionPoint,
+  RpcRequest,
+  ScheduledFault,
+  TriggeredFault,
+} from "../src/index.ts";
 
 const VECTORS_DIR = path.resolve(import.meta.dirname, "..", "..", "..", "spec", "vectors");
 
@@ -185,6 +205,59 @@ test("value parsers enforce strict invariants (WorkerId, ChoiceDomain, Checkpoin
   assert.throws(() => formatHostPort({ host: "", port: 5432 }), ParseError);
   assert.throws(() => formatHostPort({ host: "127.0.0.1", port: 0 }), ParseError);
   assert.throws(() => formatHostPort({ host: "127.0.0.1", port: 65_536 }), ParseError);
+
+  const listenZero = parseListenAddress("127.0.0.1:0");
+  assert.deepEqual(listenZero, { host: "127.0.0.1", port: 0 });
+  assert.equal(formatListenAddress(listenZero), "127.0.0.1:0");
+  const listenIpv6 = parseListenAddress("[::1]:0");
+  assert.deepEqual(listenIpv6, { host: "::1", port: 0 });
+  assert.equal(formatListenAddress(listenIpv6), "[::1]:0");
+  assert.throws(() => parseListenAddress(""), ParseError);
+  assert.throws(() => parseListenAddress("127.0.0.1"), ParseError);
+  assert.throws(() => parseListenAddress("127.0.0.1:65536"), ParseError);
+
+  assert.equal(parseSqlFingerprint("0123456789abcdef"), "0123456789abcdef");
+  for (const badFp of [
+    "",
+    "0123456789ABCDEF",
+    "0x0123456789abcdef",
+    "abc",
+    "0123456789abcdef0",
+    "0123456789abcdeg",
+    " 0123456789abcdef",
+    123 as unknown as string,
+  ]) {
+    assert.throws(() => parseSqlFingerprint(badFp), ParseError);
+  }
+
+  assert.equal(parseFaultKind("ambiguous_commit"), "ambiguous_commit");
+  assert.throws(() => parseFaultKind("AmbiguousCommit"), ParseError);
+  assert.equal(parseSiteKind("commit_boundary"), "commit_boundary");
+  assert.throws(() => parseSiteKind("CommitBoundary"), ParseError);
+  assert.equal(parseIsolationLevel("repeatable_read"), "repeatable_read");
+  assert.throws(() => parseIsolationLevel("read_committed_extra"), ParseError);
+  assert.equal(parseSamplingStrategy("uniform"), "uniform");
+  assert.equal(parseSamplingStrategy("prefix"), "prefix");
+  assert.throws(() => parseSamplingStrategy("random"), ParseError);
+  assert.equal(parseExploreDivergence("fail_fast"), "fail_fast");
+  assert.equal(parseExploreDivergence("skip_and_continue"), "skip_and_continue");
+  assert.throws(() => parseExploreDivergence("ignore"), ParseError);
+  assert.equal(parseFaultPolicy("strict"), "strict");
+  assert.equal(parseFaultPolicy("permissive"), "permissive");
+  assert.throws(() => parseFaultPolicy("lax"), ParseError);
+  assert.equal(parseReplayDivergence("strict"), "strict");
+  assert.equal(parseReplayDivergence("fallback"), "fallback");
+  assert.throws(() => parseReplayDivergence("skip"), ParseError);
+
+  const cmdInput = ["node", "app.js"];
+  const parsedCmd = parseNonEmptyCommand(cmdInput);
+  assert.deepEqual(parsedCmd, ["node", "app.js"]);
+  assert(Object.isFrozen(parsedCmd));
+  cmdInput.push("mutated");
+  assert.deepEqual(parsedCmd, ["node", "app.js"]);
+  assert.throws(() => parseNonEmptyCommand([]), ParseError);
+  assert.throws(() => parseNonEmptyCommand([""]), ParseError);
+  assert.throws(() => parseNonEmptyCommand(["node", 42 as unknown as string]), ParseError);
 });
 
 test("LineFrameDecoder handles LF, CRLF, split chunks, flush, invalid UTF-8, and maxLineBytes", () => {
@@ -739,10 +812,13 @@ test("Worker validates eagerly and infers literal tuple types on anyChoice", asy
         "postgres://postgres@127.0.0.1:6432/app?options=-csearch_path=s1&application_name=pgsim:7",
       );
 
-      const noEndpointWorker = new Worker(8, rpc, {
-        proxyUrl: "postgres://postgres@127.0.0.1:5432/app",
-      });
-      assert.throws(() => noEndpointWorker.url, ParseError);
+      assert.throws(
+        () =>
+          new Worker(8, rpc, {
+            proxyUrl: "postgres://postgres@127.0.0.1:5432/app",
+          }),
+        ParseError,
+      );
       await worker.register();
       await worker.parked();
       await worker.unparked();
@@ -972,21 +1048,85 @@ test("Harness pre-registers all active workers, cleans up on registration failur
   }
 });
 
-test("explore and sweep runners handle args, domain failures, invalid JSON, errors, and timeouts", async () => {
+test("explore, sweep, fuzz, and shrink runners handle args, v1 DTOs, divergence, endpoints, and errors", async () => {
+  const upstreamStr = "postgres://postgres@127.0.0.1:5432/db";
+  const upstreamEp = parsePostgresEndpoint(upstreamStr);
+
+  // explore validation
+  await assert.rejects(() => explore([], { upstream: upstreamStr }), ParseError);
+  await assert.rejects(() => explore(["true"], { upstream: "http://not-postgres/db" }), ParseError);
   await assert.rejects(
-    () => explore([], { upstream: "postgres://postgres@127.0.0.1:5432/db" }),
+    () => explore(["true"], { upstream: { scheme: "http", userinfo: null, hostPort: { host: "127.0.0.1", port: 5432 }, path: "/db", queryParams: [], fragment: null } as never }),
     ParseError,
   );
   await assert.rejects(
-    () => explore(["true"], { upstream: "http://not-postgres/db" }),
+    () => explore(["true"], { upstream: upstreamStr, maxChoiceRuns: 0 }),
     ParseError,
   );
   await assert.rejects(
-    () => explore(["true"], { upstream: "postgres://postgres@127.0.0.1:5432/db", maxChoiceRuns: 0 }),
+    () => explore(["true"], { upstream: upstreamStr, divergence: "ignore" as never }),
+    ParseError,
+  );
+
+  // sweep validation
+  await assert.rejects(
+    () => sweep(["true"], { upstream: upstreamStr, sampling: "bad" as never }),
     ParseError,
   );
   await assert.rejects(
-    () => sweep(["true"], { upstream: "postgres://postgres@127.0.0.1:5432/db", sampling: "bad" as never }),
+    () => sweep(["true"], { upstream: upstreamStr, faultKinds: ["AmbiguousCommit" as never] }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => sweep(["true"], { upstream: upstreamStr, siteKinds: ["CommitBoundary" as never] }),
+    ParseError,
+  );
+
+  // fuzz validation
+  await assert.rejects(() => fuzz([], { upstream: upstreamStr }), ParseError);
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, seed: -1 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, maxIterations: 0 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, initialSeeds: -1 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, maxFaults: -1 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, maxPreemptions: -1 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, yieldBudget: 0 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, faultKinds: ["bad_fault" as never] }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => fuzz(["true"], { upstream: upstreamStr, faultPolicy: "lax" as never }),
+    ParseError,
+  );
+
+  // shrink validation
+  await assert.rejects(() => shrink("", ["true"], { upstream: upstreamStr }), ParseError);
+  await assert.rejects(() => shrink("   ", ["true"], { upstream: upstreamStr }), ParseError);
+  await assert.rejects(() => shrink("/tmp/a.trace", [], { upstream: upstreamStr }), ParseError);
+  await assert.rejects(
+    () => shrink("/tmp/a.trace", ["true"], { upstream: upstreamStr, yieldBudget: 0 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => shrink("/tmp/a.trace", ["true"], { upstream: upstreamStr, faultPolicy: "lax" as never }),
     ParseError,
   );
 
@@ -1011,7 +1151,7 @@ process.stdout.write(JSON.stringify({
   duration_ms: 12,
   runs_executed: 4,
   pruned_branches: 1,
-  diverged_branches: 0,
+  diverged_branches: 2,
   choices: [],
   observed_site_count: 6,
   deadlocks: [],
@@ -1020,16 +1160,18 @@ process.stdout.write(JSON.stringify({
     );
     const expPass = await explore(["node", "app.js"], {
       binary: explorePassScript,
-      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      upstream: upstreamEp,
       resetSql: "TRUNCATE t;",
       maxChoiceRuns: 1,
       maxDporRuns: 16,
+      divergence: "skip_and_continue",
     });
     assert.equal(expPass.ok, true);
     assert.equal(expPass.exitCode, 0);
     assert.equal(expPass.status, "all_passed");
     assert.equal(expPass.runsExecuted, 4);
     assert.equal(expPass.prunedBranches, 1);
+    assert.equal(expPass.divergedBranches, 2);
     assert.equal(expPass.observedSiteCount, 6);
     const recordedExploreArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
     assert.deepEqual(recordedExploreArgs, [
@@ -1038,8 +1180,10 @@ process.stdout.write(JSON.stringify({
       "1",
       "--max-dpor-runs",
       "16",
+      "--divergence",
+      "skip_and_continue",
       "--upstream",
-      "postgres://postgres@127.0.0.1:5432/db",
+      upstreamStr,
       "--reset-sql",
       "TRUNCATE t;",
       "--json",
@@ -1059,24 +1203,47 @@ process.stdout.write(JSON.stringify({
   runs_executed: 2,
   run_index: 1,
   reason: "lost update",
-  choices: [],
+  choices: [{ index: 0, worker: 1, domain: 2, value: 1 }],
+  trace_out: "/tmp/explore.trace",
   observed_site_count: 5,
   deadlocks: [[1, 2]],
-  coverage_features: 4
+  coverage_features: 4,
+  harness_stdout_tail: "out-tail",
+  harness_stderr_tail: "err-tail",
+  harness_exit_code: 1,
+  next_commands: {
+    inspect: "pgsim inspect /tmp/explore.trace",
+    replay: "pgsim replay /tmp/explore.trace --upstream postgres://postgres@127.0.0.1:5432/db",
+    shrink: "pgsim shrink /tmp/explore.trace --upstream postgres://postgres@127.0.0.1:5432/db -- <cmd>"
+  }
 }));
 process.exitCode = 1;`,
     );
     const expFail = await explore(["node", "app.js"], {
       binary: exploreFailScript,
-      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      upstream: upstreamStr,
+      divergence: "fail_fast",
     });
     assert.equal(expFail.ok, false);
     assert.equal(expFail.exitCode, 1);
     assert.equal(expFail.status, "failure_found");
     assert.equal(expFail.reason, "lost update");
     assert.equal(expFail.runIndex, 1);
+    const expectedChoice: ChoiceDecision = {
+      index: 0,
+      worker: parseWorkerId(1),
+      domain: parseChoiceDomain(2),
+      value: 1,
+    };
+    assert.deepEqual(expFail.choices, [expectedChoice]);
     assert.deepEqual(expFail.deadlocks, [[1, 2]]);
+    assert.equal(expFail.harnessStdoutTail, "out-tail");
+    assert.equal(expFail.harnessStderrTail, "err-tail");
+    assert.equal(expFail.harnessExitCode, 1);
+    assert.equal(expFail.nextCommands?.inspect, "pgsim inspect /tmp/explore.trace");
 
+    // Sweep with snake_case enums and valid 16-char lowercase hex sql_fingerprint.
+    const validFp = "0123456789abcdef";
     const sweepFailScript = makeScript(
       "sweep-fail.mjs",
       `import fs from "node:fs";
@@ -1089,17 +1256,33 @@ process.stdout.write(JSON.stringify({
   duration_ms: 15,
   faults_tested: 1,
   reason: "duplicate ledger entry",
-  fault: { worker: 1, site_index: 2, kind: "AmbiguousCommit" },
+  fault: { worker: 1, site_index: 2, kind: "ambiguous_commit" },
+  triggered_fault: {
+    worker: 1,
+    site_index: 2,
+    kind: "ambiguous_commit",
+    site_kind: "commit_boundary",
+    sql_fingerprint: ${JSON.stringify(validFp)},
+    isolation: "repeatable_read"
+  },
+  trace_out: "/tmp/sweep.trace",
   observed_site_count: 3,
-  faults_fired: [{ worker: 1, site_index: 2, kind: "AmbiguousCommit" }],
+  faults_fired: [{ worker: 1, site_index: 2, kind: "ambiguous_commit" }],
   deadlocks: [],
-  coverage_features: 2
+  coverage_features: 2,
+  harness_stderr_tail: "duplicate row",
+  harness_exit_code: 1,
+  next_commands: {
+    inspect: "pgsim inspect /tmp/sweep.trace",
+    replay: "pgsim replay /tmp/sweep.trace --upstream postgres://postgres@127.0.0.1:5432/db",
+    shrink: "pgsim shrink /tmp/sweep.trace --upstream postgres://postgres@127.0.0.1:5432/db -- <cmd>"
+  }
 }));
 process.exitCode = 1;`,
     );
     const swFail = await sweep(["node", "app.js"], {
       binary: sweepFailScript,
-      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      upstream: upstreamEp,
       faultKinds: ["ambiguous_commit"],
       siteKinds: ["commit_boundary"],
       includeTxControl: true,
@@ -1110,7 +1293,27 @@ process.exitCode = 1;`,
     assert.equal(swFail.status, "failure_found");
     assert.equal(swFail.faultsTested, 1);
     assert.equal(swFail.reason, "duplicate ledger entry");
-    assert.equal(swFail.faultsFired.length, 1);
+    const expectedFault: ScheduledFault = {
+      worker: parseWorkerId(1),
+      site_index: 2,
+      kind: "ambiguous_commit",
+    };
+    const expectedTriggered: TriggeredFault = {
+      worker: parseWorkerId(1),
+      site_index: 2,
+      kind: "ambiguous_commit",
+      site_kind: "commit_boundary",
+      sql_fingerprint: parseSqlFingerprint(validFp),
+      isolation: "repeatable_read",
+    };
+    assert.deepEqual(swFail.fault, expectedFault);
+    assert.deepEqual(swFail.triggeredFault, expectedTriggered);
+    assert.deepEqual(swFail.faultsFired, [expectedFault]);
+    assert(Object.isFrozen(swFail.raw));
+    assert(Object.isFrozen(swFail.raw.triggered_fault));
+    assert.equal(swFail.harnessStderrTail, "duplicate row");
+    assert.equal(swFail.harnessExitCode, 1);
+    assert.equal(swFail.nextCommands?.shrink.startsWith("pgsim shrink /tmp/sweep.trace"), true);
     const recordedSweepArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
     assert(recordedSweepArgs.includes("--include-tx-control"));
     assert(recordedSweepArgs.includes("--fault-kind"));
@@ -1118,6 +1321,81 @@ process.exitCode = 1;`,
     assert(recordedSweepArgs.includes("--site-kind"));
     assert(recordedSweepArgs.includes("commit_boundary"));
     assert(recordedSweepArgs.includes("--json"));
+
+    // PascalCase fault kind from legacy output is rejected strictly.
+    const pascalFaultScript = makeScript(
+      "pascal-fault.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 5,
+  faults_tested: 1,
+  fault: { worker: 1, site_index: 0, kind: "AmbiguousCommit" },
+  observed_site_count: 1,
+  faults_fired: [],
+  deadlocks: [],
+  coverage_features: 1
+}));`,
+    );
+    await assert.rejects(
+      () => sweep(["true"], { binary: pascalFaultScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+
+    // Invalid sql_fingerprint values rejected strictly.
+    for (const badFp of ["0123456789ABCDEF", "0x0123456789abcdef", "abc", "0123456789abcdef0", "0123456789abcdeg", 123]) {
+      const badFpScript = makeScript(
+        "bad-fp.mjs",
+        `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 5,
+  faults_tested: 1,
+  fault: { worker: 1, site_index: 0, kind: "statement_timeout" },
+  triggered_fault: {
+    worker: 1,
+    site_index: 0,
+    kind: "statement_timeout",
+    sql_fingerprint: ${JSON.stringify(badFp)}
+  },
+  observed_site_count: 1,
+  faults_fired: [],
+  deadlocks: [],
+  coverage_features: 1
+}));`,
+      );
+      await assert.rejects(
+        () => sweep(["true"], { binary: badFpScript, upstream: upstreamStr }),
+        (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+        `expected PROTOCOL_ERROR for sql_fingerprint=${String(badFp)}`,
+      );
+    }
+
+    // Extra unexpected field in triggered_fault rejected.
+    const extraFieldScript = makeScript(
+      "extra-field.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 5,
+  faults_tested: 1,
+  triggered_fault: { worker: 1, site_index: 0, kind: "disconnect", extra: true },
+  observed_site_count: 1,
+  faults_fired: [],
+  deadlocks: [],
+  coverage_features: 1
+}));`,
+    );
+    await assert.rejects(
+      () => sweep(["true"], { binary: extraFieldScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
 
     const sweepNoTxScript = makeScript(
       "sweep-notx.mjs",
@@ -1138,19 +1416,279 @@ process.stdout.write(JSON.stringify({
     );
     const swPass = await sweep(["node", "app.js"], {
       binary: sweepNoTxScript,
-      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      upstream: upstreamStr,
     });
     assert.equal(swPass.ok, true);
     const recordedNoTxArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
     assert(!recordedNoTxArgs.includes("--include-tx-control"));
 
+    // fuzz: all_passed + failure_found with EvolutionInput
+    const fuzzPassScript = makeScript(
+      "fuzz-pass.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "fuzz",
+  outcome: "all_passed",
+  status: "all_passed",
+  duration_ms: 33,
+  runs_executed: 8,
+  runs_attempted: 10,
+  corpus_size: 4,
+  total_features: 19,
+  observed_site_count: 0,
+  faults_fired: [],
+  deadlocks: [],
+  choices: []
+}));`,
+    );
+    const fzPass = await fuzz(["node", "app.js"], {
+      binary: fuzzPassScript,
+      upstream: upstreamEp,
+      seed: 9,
+      maxIterations: 10,
+      initialSeeds: 2,
+      maxFaults: 3,
+      faultKinds: ["statement_timeout", "read_only_transaction"],
+      faultPolicy: "permissive",
+      maxPreemptions: 5,
+      yieldBudget: 4,
+      resetSql: "TRUNCATE t;",
+      traceOut: "/tmp/fz.trace",
+    });
+    assert.equal(fzPass.ok, true);
+    assert.equal(fzPass.exitCode, 0);
+    assert.equal(fzPass.status, "all_passed");
+    assert.equal(fzPass.runsExecuted, 8);
+    assert.equal(fzPass.runsAttempted, 10);
+    assert.equal(fzPass.corpusSize, 4);
+    assert.equal(fzPass.totalFeatures, 19);
+    const recordedFuzzArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert.deepEqual(recordedFuzzArgs, [
+      "fuzz",
+      "--seed",
+      "9",
+      "--max-iterations",
+      "10",
+      "--initial-seeds",
+      "2",
+      "--max-faults",
+      "3",
+      "--fault-kind",
+      "statement_timeout",
+      "--fault-kind",
+      "read_only_transaction",
+      "--fault-policy",
+      "permissive",
+      "--max-preemptions",
+      "5",
+      "--yield-budget",
+      "4",
+      "--upstream",
+      upstreamStr,
+      "--reset-sql",
+      "TRUNCATE t;",
+      "--trace-out",
+      "/tmp/fz.trace",
+      "--json",
+      "--",
+      "node",
+      "app.js",
+    ]);
+
+    const expectedEvolutionInput: EvolutionInput = {
+      seed: 9,
+      max_preemptions: 2,
+      yield_budget: 4,
+      faults: [{ worker: parseWorkerId(1), site_index: 1, kind: "statement_timeout" }],
+      choice_prefix: [0, 1],
+      preemption_overrides: { "3": parseWorkerId(2) },
+    };
+    const fuzzFailScript = makeScript(
+      "fuzz-fail.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "fuzz",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 42,
+  runs_executed: 5,
+  runs_attempted: 6,
+  total_features: 11,
+  run_index: 4,
+  reason: "invariant broken",
+  input: ${JSON.stringify(expectedEvolutionInput)},
+  trace_out: "/tmp/fz-fail.trace",
+  observed_site_count: 7,
+  faults_fired: [{ worker: 1, site_index: 1, kind: "statement_timeout" }],
+  deadlocks: [],
+  choices: [{ index: 0, worker: 1, domain: 2, value: 0 }],
+  harness_stdout_tail: "fz-out",
+  harness_stderr_tail: "fz-err",
+  harness_exit_code: 1,
+  next_commands: {
+    inspect: "pgsim inspect /tmp/fz-fail.trace",
+    replay: "pgsim replay /tmp/fz-fail.trace --upstream postgres://postgres@127.0.0.1:5432/db",
+    shrink: "pgsim shrink /tmp/fz-fail.trace --upstream postgres://postgres@127.0.0.1:5432/db -- <cmd>"
+  }
+}));
+process.exitCode = 1;`,
+    );
+    const fzFail = await fuzz(["node", "app.js"], {
+      binary: fuzzFailScript,
+      upstream: upstreamStr,
+    });
+    assert.equal(fzFail.ok, false);
+    assert.equal(fzFail.exitCode, 1);
+    assert.equal(fzFail.status, "failure_found");
+    assert.equal(fzFail.runIndex, 4);
+    assert.equal(fzFail.reason, "invariant broken");
+    assert.deepEqual(fzFail.input, expectedEvolutionInput);
+    assert(Object.isFrozen(fzFail.input));
+    assert(Object.isFrozen(fzFail.input?.preemption_overrides));
+    assert(Object.isFrozen(fzFail.raw));
+    assert.deepEqual(fzFail.faultsFired, expectedEvolutionInput.faults);
+    assert.equal(fzFail.harnessStdoutTail, "fz-out");
+    assert.equal(fzFail.harnessStderrTail, "fz-err");
+    assert.equal(fzFail.harnessExitCode, 1);
+    assert.equal(fzFail.nextCommands?.inspect, "pgsim inspect /tmp/fz-fail.trace");
+
+    // Bad preemption_overrides key rejected.
+    const badFuzzKeyScript = makeScript(
+      "bad-fuzz-key.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "fuzz",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 5,
+  runs_executed: 1,
+  runs_attempted: 1,
+  total_features: 1,
+  input: {
+    seed: 1,
+    max_preemptions: 1,
+    yield_budget: 1,
+    faults: [],
+    choice_prefix: [],
+    preemption_overrides: { "01": 2 }
+  },
+  observed_site_count: 0,
+  faults_fired: [],
+  deadlocks: [],
+  choices: []
+}));`,
+    );
+    await assert.rejects(
+      () => fuzz(["true"], { binary: badFuzzKeyScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+
+    // shrink: reproduced + not_reproduced
+    const expectedPreemption: PreemptionPoint = {
+      step: parseStepIndex(3),
+      next_worker: parseWorkerId(2),
+    };
+    const shrinkOkScript = makeScript(
+      "shrink-ok.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "shrink",
+  outcome: "reproduced",
+  duration_ms: 55,
+  reproduced: true,
+  initial_size: 8,
+  final_size: 2,
+  evaluations: 14,
+  workers: [1, 2],
+  faults: [{ worker: 1, site_index: 0, kind: "disconnect" }],
+  preemptions: [{ step: 3, next_worker: 2 }],
+  choices: [{ index: 0, worker: 1, domain: 2, value: 1 }],
+  trace_out: "/tmp/min.trace",
+  next_commands: {
+    inspect: "pgsim inspect /tmp/min.trace",
+    replay: "pgsim replay /tmp/min.trace --upstream postgres://postgres@127.0.0.1:5432/db",
+    shrink: "pgsim shrink /tmp/min.trace --upstream postgres://postgres@127.0.0.1:5432/db -- <cmd>"
+  }
+}));`,
+    );
+    const shOk = await shrink("/tmp/fail.trace", ["node", "app.js"], {
+      binary: shrinkOkScript,
+      upstream: upstreamEp,
+      yieldBudget: 4,
+      faultPolicy: "permissive",
+      resetSql: "TRUNCATE t;",
+      traceOut: "/tmp/min.trace",
+    });
+    assert.equal(shOk.ok, true);
+    assert.equal(shOk.exitCode, 0);
+    assert.equal(shOk.outcome, "reproduced");
+    assert.equal(shOk.reproduced, true);
+    assert.equal(shOk.initialSize, 8);
+    assert.equal(shOk.finalSize, 2);
+    assert.equal(shOk.evaluations, 14);
+    assert.deepEqual(shOk.workers, [1, 2]);
+    assert.deepEqual(shOk.faults, [{ worker: 1, site_index: 0, kind: "disconnect" }]);
+    assert.deepEqual(shOk.preemptions, [expectedPreemption]);
+    assert.deepEqual(shOk.choices, [{ index: 0, worker: 1, domain: 2, value: 1 }]);
+    assert.equal(shOk.traceOut, "/tmp/min.trace");
+    assert.equal(shOk.nextCommands?.inspect, "pgsim inspect /tmp/min.trace");
+    const recordedShrinkArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert.deepEqual(recordedShrinkArgs, [
+      "shrink",
+      "/tmp/fail.trace",
+      "--yield-budget",
+      "4",
+      "--fault-policy",
+      "permissive",
+      "--upstream",
+      upstreamStr,
+      "--reset-sql",
+      "TRUNCATE t;",
+      "--trace-out",
+      "/tmp/min.trace",
+      "--json",
+      "--",
+      "node",
+      "app.js",
+    ]);
+
+    const shrinkNotReproScript = makeScript(
+      "shrink-not-repro.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "shrink",
+  outcome: "not_reproduced",
+  duration_ms: 10,
+  reproduced: false,
+  initial_size: 5,
+  final_size: 5,
+  evaluations: 1,
+  workers: [],
+  faults: [],
+  preemptions: [],
+  choices: []
+}));
+process.exitCode = 1;`,
+    );
+    const shNo = await shrink("/tmp/fail.trace", ["node", "app.js"], {
+      binary: shrinkNotReproScript,
+      upstream: upstreamStr,
+    });
+    assert.equal(shNo.ok, false);
+    assert.equal(shNo.exitCode, 1);
+    assert.equal(shNo.outcome, "not_reproduced");
+    assert.equal(shNo.reproduced, false);
+    assert.equal(shNo.initialSize, 5);
+    assert.equal(shNo.finalSize, 5);
+    assert.equal(shNo.evaluations, 1);
+
     const badJsonScript = makeScript("bad-json.mjs", `process.stdout.write("not-json");`);
     await assert.rejects(
-      () =>
-        explore(["true"], {
-          binary: badJsonScript,
-          upstream: "postgres://postgres@127.0.0.1:5432/db",
-        }),
+      () => explore(["true"], { binary: badJsonScript, upstream: upstreamStr }),
       (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
     );
 
@@ -1165,34 +1703,134 @@ process.stdout.write(JSON.stringify({
 process.exitCode = 2;`,
     );
     await assert.rejects(
-      () =>
-        sweep(["true"], {
-          binary: errEnvScript,
-          upstream: "postgres://postgres@127.0.0.1:5432/db",
-        }),
+      () => sweep(["true"], { binary: errEnvScript, upstream: upstreamStr }),
       (err: unknown) =>
         err instanceof SidecarError && err.code === "PROCESS_EXITED" && err.errorCode === "invalid_arg",
     );
 
     await assert.rejects(
-      () =>
-        explore(["true"], {
-          binary: path.join(tmpDir, "does-not-exist"),
-          upstream: "postgres://postgres@127.0.0.1:5432/db",
-        }),
+      () => explore(["true"], { binary: path.join(tmpDir, "does-not-exist"), upstream: upstreamStr }),
       (err: unknown) => err instanceof SidecarError && err.code === "STARTUP_FAILED",
     );
 
     const hangScript = makeScript("hang.mjs", `setTimeout(() => {}, 30000);`);
     await assert.rejects(
-      () =>
-        sweep(["true"], {
-          binary: hangScript,
-          upstream: "postgres://postgres@127.0.0.1:5432/db",
-          timeoutMs: 80,
-        }),
+      () => sweep(["true"], { binary: hangScript, upstream: upstreamStr, timeoutMs: 80 }),
       (err: unknown) => err instanceof SidecarError && err.code === "PROCESS_EXITED",
     );
+
+    // Stage 3 regressions: empty traceOut, whitespace fingerprint, shrink outcome mismatch, explore/sweep/fuzz outcome!=status.
+    await assert.rejects(
+      () => explore(["true"], { binary: badJsonScript, upstream: upstreamStr, traceOut: "" }),
+      ParseError,
+    );
+    await assert.rejects(
+      () => sweep(["true"], { binary: badJsonScript, upstream: upstreamStr, traceOut: "   " }),
+      ParseError,
+    );
+    await assert.rejects(
+      () => sweep(["true"], { binary: badJsonScript, upstream: upstreamStr, fingerprints: ["   "] }),
+      ParseError,
+    );
+    const sweepCliOkScript = makeScript(
+      "sweep-cli-ok.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1, command: "sweep", outcome: "all_passed", duration_ms: 1,
+  status: "all_passed", faults_tested: 0, observed_site_count: 0,
+  faults_fired: [], deadlocks: [], coverage_features: 0
+}));`,
+    );
+    const cliSweepRes = await sweep(["true"], {
+      binary: sweepCliOkScript,
+      upstream: upstreamStr,
+      workers: ["w1", "2", 3],
+      fingerprints: ["0123456789ABCDEF", "0xdeadbeef", "00000000000000001"],
+    });
+    assert.equal(cliSweepRes.ok, true);
+    await assert.rejects(
+      () =>
+        sweep(["true"], {
+          binary: badJsonScript,
+          upstream: upstreamStr,
+          fingerprints: ["not-hex"],
+        }),
+      ParseError,
+    );
+    await assert.rejects(
+      () =>
+        sweep(["true"], {
+          binary: badJsonScript,
+          upstream: upstreamStr,
+          fingerprints: ["10000000000000000"],
+        }),
+      ParseError,
+    );
+    for (const badWorker of ["01", "w01", " 1", "1 ", "abc", "-1", "4294967296"]) {
+      await assert.rejects(
+        () =>
+          sweep(["true"], {
+            binary: badJsonScript,
+            upstream: upstreamStr,
+            workers: [badWorker],
+          }),
+        ParseError,
+        `expected ParseError for workers=[${badWorker}]`,
+      );
+    }
+    const oobChoiceScript = makeScript(
+      "oob-choice.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1, command: "explore", outcome: "failure_found", status: "failure_found",
+  duration_ms: 1, runs_executed: 1, run_index: 0, reason: "boom",
+  choices: [{ index: 0, worker: 1, domain: 2, value: 2 }],
+  observed_site_count: 0, deadlocks: [], coverage_features: 0
+}));`,
+    );
+    await assert.rejects(
+      () => explore(["true"], { binary: oobChoiceScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+    const shrinkBadOutcomeScript = makeScript(
+      "shrink-bad-outcome.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1, command: "shrink", outcome: "banana", duration_ms: 1,
+  reproduced: true, initial_size: 1, final_size: 1, evaluations: 1,
+  workers: [], faults: [], preemptions: [], choices: []
+}));`,
+    );
+    await assert.rejects(
+      () => shrink("/tmp/fail.trace", ["true"], { binary: shrinkBadOutcomeScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+    const shrinkMismatchScript = makeScript(
+      "shrink-mismatch.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1, command: "shrink", outcome: "reproduced", duration_ms: 1,
+  reproduced: false, initial_size: 1, final_size: 1, evaluations: 1,
+  workers: [], faults: [], preemptions: [], choices: []
+}));`,
+    );
+    await assert.rejects(
+      () => shrink("/tmp/fail.trace", ["true"], { binary: shrinkMismatchScript, upstream: upstreamStr }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+    for (const [cmdName, extraFields] of [
+      ["explore", `runs_executed: 0, choices: [], observed_site_count: 0, deadlocks: [], coverage_features: 0`],
+      ["sweep", `faults_tested: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], coverage_features: 0`],
+      ["fuzz", `runs_executed: 0, runs_attempted: 0, total_features: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], choices: []`],
+    ] as const) {
+      const mismatchScript = makeScript(
+        `${cmdName}-mismatch.mjs`,
+        `process.stdout.write(JSON.stringify({
+  schema_version: 1, command: "${cmdName}", outcome: "failure_found", status: "all_passed", duration_ms: 1, ${extraFields}
+}));`,
+      );
+      const runFn = cmdName === "explore" ? explore : cmdName === "sweep" ? sweep : fuzz;
+      await assert.rejects(
+        () => runFn(["true"], { binary: mismatchScript, upstream: upstreamStr }),
+        (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+      );
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1203,6 +1841,7 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
   const proxyArgs = buildSidecarArgs({
     kind: "proxy",
     upstream,
+    listen: parseListenAddress("127.0.0.1:0"),
     seed: 7,
     faultPolicy: "strict",
     resetSql: "TRUNCATE t;",
@@ -1224,7 +1863,60 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
   assert(replayArgs.includes("--divergence"));
   assert(replayArgs.includes("fallback"));
 
+  assert.throws(() => parseHostPort("127.0.0.1:05432"), ParseError);
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "proxy",
+        upstream,
+        traceOut: "   ",
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "proxy",
+        upstream,
+        extraArgs: ["--"],
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "proxy",
+        upstream,
+        faults: ["not-a-fault"],
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "proxy",
+        upstream,
+        faults: [""],
+      }),
+    ParseError,
+  );
   await assert.rejects(() => ProxySidecar.start("http://bad-url"), ParseError);
+  await assert.rejects(
+    () =>
+      ProxySidecar.start({
+        scheme: "http",
+        userinfo: null,
+        hostPort: { host: "127.0.0.1", port: 5432 },
+        path: "/db",
+        queryParams: [],
+        fragment: null,
+      } as never),
+    ParseError,
+  );
+  await assert.rejects(
+    () => ProxySidecar.replay("/tmp/a.trace", { upstream: "http://bad-url" }),
+    ParseError,
+  );
   await assert.rejects(
     () => ProxySidecar.start("postgres://postgres@127.0.0.1:5432/db", { binary: "  " }),
     ParseError,
@@ -1258,6 +1950,10 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
   );
   await assert.rejects(
     () => ProxySidecar.replay("", { upstream: "postgres://postgres@127.0.0.1:5432/db" }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => ProxySidecar.replay("   ", { upstream: "postgres://postgres@127.0.0.1:5432/db" }),
     ParseError,
   );
 
@@ -1347,7 +2043,7 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
         `exec sleep 30\n`,
       { mode: 0o755 },
     );
-    const sidecar = await ProxySidecar.start("postgres://postgres@127.0.0.1:5432/db", {
+    const sidecar = await ProxySidecar.start(upstream, {
       binary: slowCloseScript,
       startupTimeoutMs: 2_000,
       shutdownTimeoutMs: 200,
@@ -1371,6 +2067,17 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
       () => sidecar.worker(1),
       (err: unknown) => err instanceof SidecarError && err.code === "INVALID_STATE",
     );
+
+    // 3b. ProxySidecar.replay accepts PostgresEndpoint upstream directly.
+    const replaySidecar = await ProxySidecar.replay("/tmp/sample.trace", {
+      upstream,
+      binary: slowCloseScript,
+      startupTimeoutMs: 2_000,
+      shutdownTimeoutMs: 200,
+    });
+    const replayCompleted = await replaySidecar.close();
+    assert(replayCompleted !== null);
+    assert.equal(replayCompleted.coverageFeatures, 5);
 
     // 4. protocol_version mismatch fails fast with SidecarError.PROTOCOL_MISMATCH.
     const badProto = path.join(tmpDir, "badproto.sh");

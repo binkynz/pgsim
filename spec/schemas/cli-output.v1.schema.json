@@ -30,22 +30,26 @@
     },
     "isolationLevel": {
       "type": "string",
-      "enum": ["ReadUncommitted", "ReadCommitted", "RepeatableRead", "Serializable"]
+      "enum": ["read_uncommitted", "read_committed", "repeatable_read", "serializable"]
     },
     "siteKind": {
       "type": "string",
-      "enum": ["ExecutableQuery", "CommitBoundary", "AutocommitDml"]
+      "enum": ["executable_query", "commit_boundary", "autocommit_dml"]
+    },
+    "txControlSite": {
+      "type": "string",
+      "enum": ["regular", "tx_control"]
     },
     "faultKind": {
       "type": "string",
       "enum": [
-        "AmbiguousCommit",
-        "SerializationFailure",
-        "DeadlockDetected",
-        "LockNotAvailable",
-        "StatementTimeout",
-        "ReadOnlyTransaction",
-        "Disconnect"
+        "ambiguous_commit",
+        "serialization_failure",
+        "deadlock_detected",
+        "lock_not_available",
+        "statement_timeout",
+        "read_only_transaction",
+        "disconnect"
       ]
     },
     "scheduledFault": {
@@ -66,8 +70,9 @@
         "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
         "index": { "type": "integer", "minimum": 0 },
         "kind": { "$ref": "#/$defs/siteKind" },
-        "sql_fingerprint": { "type": "integer", "minimum": 0 },
-        "isolation": { "$ref": "#/$defs/isolationLevel" }
+        "sql_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "isolation": { "$ref": "#/$defs/isolationLevel" },
+        "tx_control": { "$ref": "#/$defs/txControlSite" }
       }
     },
     "triggeredFault": {
@@ -79,7 +84,7 @@
         "site_index": { "type": "integer", "minimum": 0 },
         "kind": { "$ref": "#/$defs/faultKind" },
         "site_kind": { "$ref": "#/$defs/siteKind" },
-        "sql_fingerprint": { "type": "integer", "minimum": 0 },
+        "sql_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
         "isolation": { "$ref": "#/$defs/isolationLevel" }
       }
     },
@@ -104,9 +109,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["Modified"],
+          "required": ["modified"],
           "properties": {
-            "Modified": {
+            "modified": {
               "type": "object",
               "additionalProperties": false,
               "required": ["index", "left", "right"],
@@ -121,9 +126,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["LeftExtra"],
+          "required": ["left_extra"],
           "properties": {
-            "LeftExtra": {
+            "left_extra": {
               "type": "object",
               "additionalProperties": false,
               "required": ["index", "event"],
@@ -137,9 +142,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["RightExtra"],
+          "required": ["right_extra"],
           "properties": {
-            "RightExtra": {
+            "right_extra": {
               "type": "object",
               "additionalProperties": false,
               "required": ["index", "event"],
@@ -157,9 +162,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["Identical"],
+          "required": ["identical"],
           "properties": {
-            "Identical": {
+            "identical": {
               "type": "object",
               "additionalProperties": false,
               "required": ["event_count"],
@@ -172,9 +177,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["Different"],
+          "required": ["different"],
           "properties": {
-            "Different": {
+            "different": {
               "type": "object",
               "additionalProperties": false,
               "required": [
@@ -191,13 +196,10 @@
                   "oneOf": [
                     { "type": "null" },
                     {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["left", "right"],
-                      "properties": {
-                        "left": { "type": "integer", "minimum": 0 },
-                        "right": { "type": "integer", "minimum": 0 }
-                      }
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": { "type": "integer", "minimum": 0 }
                     }
                   ]
                 },
@@ -205,13 +207,10 @@
                   "oneOf": [
                     { "type": "null" },
                     {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["left", "right"],
-                      "properties": {
-                        "left": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" },
-                        "right": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" }
-                      }
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" }
                     }
                   ]
                 },
@@ -219,18 +218,12 @@
                   "oneOf": [
                     { "type": "null" },
                     {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["left", "right"],
-                      "properties": {
-                        "left": {
-                          "type": "array",
-                          "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-                        },
-                        "right": {
-                          "type": "array",
-                          "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-                        }
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
                       }
                     }
                   ]
@@ -239,13 +232,10 @@
                   "oneOf": [
                     { "type": "null" },
                     {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["left", "right"],
-                      "properties": {
-                        "left": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-                        "right": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } }
-                      }
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } }
                     }
                   ]
                 },
@@ -265,6 +255,7 @@
     },
     "evolutionInput": {
       "type": "object",
+      "additionalProperties": false,
       "required": [
         "seed",
         "max_preemptions",
@@ -288,6 +279,7 @@
     },
     "commandEnvelope": {
       "type": "object",
+      "unevaluatedProperties": false,
       "required": ["schema_version", "command", "outcome", "duration_ms"],
       "properties": {
         "schema_version": { "const": 1 },

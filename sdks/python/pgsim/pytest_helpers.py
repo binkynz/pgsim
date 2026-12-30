@@ -11,12 +11,10 @@ from typing import Literal, Protocol, TypeAlias, cast
 from ._protocol import (
     DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
-    DivergenceMode,
-    FaultPolicy,
 )
 from .harness import Harness
 from .sidecar import ProxySidecar
-from .types import PostgresEndpoint
+from .types import DivergenceModeInput, FaultPolicyInput, PostgresEndpoint
 
 PytestScope: TypeAlias = Literal["session", "package", "module", "class", "function"]
 
@@ -50,11 +48,11 @@ def pgsim_sidecar(
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     faults: Sequence[str] = (),
-    fault_policy: FaultPolicy | None = None,
+    fault_policy: FaultPolicyInput | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
     replay_trace: str | os.PathLike[str] | None = None,
-    divergence: DivergenceMode | None = None,
+    divergence: DivergenceModeInput | None = None,
     extra_args: Sequence[str] = (),
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
     shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
@@ -92,11 +90,11 @@ def make_sidecar_fixture(
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     faults: Sequence[str] = (),
-    fault_policy: FaultPolicy | None = None,
+    fault_policy: FaultPolicyInput | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
     replay_trace: str | os.PathLike[str] | None = None,
-    divergence: DivergenceMode | None = None,
+    divergence: DivergenceModeInput | None = None,
     extra_args: Sequence[str] = (),
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
     shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,

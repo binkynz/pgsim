@@ -1,6 +1,6 @@
 //! Scenario 03: Duplicate writes after a TCP RST following `COMMIT`.
 
-use pgsim::{error as sim_error, prelude::*};
+use pgsim::prelude::*;
 
 use super::{ScenarioError, ScenarioKind, ScenarioOutcome, sweep_outcome};
 
@@ -56,7 +56,7 @@ async fn sweep_insert(
             client.simple_query(insert_sql).await?;
 
             match client.simple_query("COMMIT").await {
-                Ok(_) => Ok::<_, sim_error::SimError>(()),
+                Ok(_) => Ok::<_, SimError>(()),
                 Err(err) if is_connection_reset(&err) => {
                     drop(client);
                     let retry = worker.connect().await?;
@@ -76,11 +76,11 @@ async fn sweep_insert(
                 .await?;
 
             if rows == EXPECTED_LEDGER_ROWS {
-                Ok::<_, sim_error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "ambiguous commit duplicate: expected {EXPECTED_LEDGER_ROWS} row, got {rows}"
-                )))
+                ))
             }
         })
         .await?;

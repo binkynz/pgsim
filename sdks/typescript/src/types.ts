@@ -1,4 +1,5 @@
 import { ParseError } from "./errors.ts";
+import { CANONICAL_DECIMAL_KEY } from "./json.ts";
 import { parseHostPort, parsePostgresEndpoint } from "./url.ts";
 import type { HostPort, PostgresEndpoint } from "./url.ts";
 
@@ -6,19 +7,23 @@ export {
   DEFAULT_POSTGRES_PORT,
   MAX_TCP_PORT,
   formatHostPort,
+  formatListenAddress,
   formatPostgresEndpoint,
   parseHostPort,
+  parseListenAddress,
   parsePostgresEndpoint,
   rewritePostgresEndpoint,
 } from "./url.ts";
-export type { HostPort, PostgresEndpoint } from "./url.ts";
+export type { HostPort, HostPortInput, ListenAddress, PostgresEndpoint } from "./url.ts";
 
 export const APP_NAME_PREFIX = "pgsim:";
 export const MAX_CHECKPOINT_LABEL_BYTES = 128;
 export const MAX_WORKER_ID = 0xffff_ffff;
 
 const ASCII_WHITESPACE_EDGE = /^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g;
-const DECIMAL_DIGITS = /^(0|[1-9][0-9]*)$/;
+const SQL_FINGERPRINT_HEX = /^[0-9a-f]{16}$/;
+const ASCII_HEX = /^[0-9a-fA-F]+$/;
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const utf8Encoder = new TextEncoder();
 
 declare const workerIdBrand: unique symbol;
@@ -32,6 +37,78 @@ export type CheckpointLabel = string & { readonly [checkpointLabelBrand]: true }
 
 declare const stepIndexBrand: unique symbol;
 export type StepIndex = number & { readonly [stepIndexBrand]: true };
+
+declare const sqlFingerprintBrand: unique symbol;
+/**
+ * Validated 16-character lowercase hexadecimal SQL statement fingerprint.
+ */
+export type SqlFingerprint = string & { readonly [sqlFingerprintBrand]: true };
+
+declare const nonEmptyCommandBrand: unique symbol;
+/**
+ * Validated non-empty CLI command argv tuple whose entries are all non-empty strings.
+ */
+export type NonEmptyCommand = readonly [string, ...string[]] & {
+  readonly [nonEmptyCommandBrand]: true;
+};
+
+export type FaultKind =
+  | "ambiguous_commit"
+  | "serialization_failure"
+  | "deadlock_detected"
+  | "lock_not_available"
+  | "statement_timeout"
+  | "read_only_transaction"
+  | "disconnect";
+
+export type SiteKind = "executable_query" | "commit_boundary" | "autocommit_dml";
+
+export type IsolationLevel =
+  | "read_uncommitted"
+  | "read_committed"
+  | "repeatable_read"
+  | "serializable";
+
+export type SamplingStrategy = "uniform" | "prefix";
+export type ExploreDivergence = "fail_fast" | "skip_and_continue";
+export type FaultPolicy = "strict" | "permissive";
+export type ReplayDivergence = "strict" | "fallback";
+
+const FAULT_KINDS: ReadonlySet<string> = new Set<FaultKind>([
+  "ambiguous_commit",
+  "serialization_failure",
+  "deadlock_detected",
+  "lock_not_available",
+  "statement_timeout",
+  "read_only_transaction",
+  "disconnect",
+]);
+
+const SITE_KINDS: ReadonlySet<string> = new Set<SiteKind>([
+  "executable_query",
+  "commit_boundary",
+  "autocommit_dml",
+]);
+
+const ISOLATION_LEVELS: ReadonlySet<string> = new Set<IsolationLevel>([
+  "read_uncommitted",
+  "read_committed",
+  "repeatable_read",
+  "serializable",
+]);
+
+const SAMPLING_STRATEGIES: ReadonlySet<string> = new Set<SamplingStrategy>([
+  "uniform",
+  "prefix",
+]);
+
+const EXPLORE_DIVERGENCES: ReadonlySet<string> = new Set<ExploreDivergence>([
+  "fail_fast",
+  "skip_and_continue",
+]);
+
+const FAULT_POLICIES: ReadonlySet<string> = new Set<FaultPolicy>(["strict", "permissive"]);
+const REPLAY_DIVERGENCES: ReadonlySet<string> = new Set<ReplayDivergence>(["strict", "fallback"]);
 
 export type ActiveWorkers =
   | { readonly kind: "all" }
@@ -65,7 +142,7 @@ export function parseWorkerId(raw: number | string): WorkerId {
     }
     value = raw === 0 ? 0 : raw;
   } else if (typeof raw === "string") {
-    if (!DECIMAL_DIGITS.test(raw)) {
+    if (!CANONICAL_DECIMAL_KEY.test(raw)) {
       throw new ParseError(`invalid workerId '${raw}'`, "workerId");
     }
     const parsed = Number.parseInt(raw, 10);
@@ -81,6 +158,35 @@ export function parseWorkerId(raw: number | string): WorkerId {
   }
 
   return value as WorkerId;
+}
+
+/**
+ * Parse and validate a CLI `--worker` identifier (`<u32>` or `w<u32>`).
+ *
+ * Rejects leading zeros, signs, whitespace, and values outside `0..=4294967295`.
+ */
+export function parseWorkerIdCli(raw: WorkerId | number | string, field = "worker"): WorkerId {
+  if (typeof raw === "number") {
+    return parseWorkerId(raw);
+  }
+  if (typeof raw !== "string") {
+    throw new ParseError(
+      `${field} must be a number or decimal string, got ${typeof raw}`,
+      field,
+    );
+  }
+
+  const digits = raw.startsWith("w") ? raw.slice(1) : raw;
+  if (!CANONICAL_DECIMAL_KEY.test(digits)) {
+    throw new ParseError(`invalid ${field} '${raw}': expected non-negative integer or 'w<id>'`, field);
+  }
+
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_WORKER_ID) {
+    throw new ParseError(`${field} out of range (${raw})`, field);
+  }
+
+  return parsed as WorkerId;
 }
 
 /**
@@ -169,6 +275,230 @@ export function parseStepIndex(raw: unknown): StepIndex {
 }
 
 /**
+ * Parse and validate a 16-character lowercase hexadecimal SQL fingerprint.
+ */
+export function parseSqlFingerprint(raw: unknown, field = "sql_fingerprint"): SqlFingerprint {
+  if (typeof raw !== "string" || !SQL_FINGERPRINT_HEX.test(raw)) {
+    throw new ParseError(
+      `${field} must be a 16-char lowercase hex string, got ${String(raw)}`,
+      field,
+    );
+  }
+
+  return raw as SqlFingerprint;
+}
+
+/**
+ * Parse a CLI `--fingerprint` filter accepting an optional `0x`/`0X` prefix and
+ * one or more ASCII hex digits fitting in `u64`, normalized to 16 lowercase hex chars.
+ */
+export function parseSqlFingerprintCli(
+  raw: unknown,
+  field = "sql_fingerprint",
+): SqlFingerprint {
+  if (typeof raw !== "string") {
+    throw new ParseError(`${field} must be a hexadecimal string, got ${String(raw)}`, field);
+  }
+
+  const trimmed = raw.startsWith("0x") || raw.startsWith("0X") ? raw.slice(2) : raw;
+  if (trimmed.length === 0 || !ASCII_HEX.test(trimmed)) {
+    throw new ParseError(
+      `invalid ${field} '${raw}': expected hexadecimal u64 fingerprint`,
+      field,
+    );
+  }
+
+  const numeric = BigInt(`0x${trimmed}`);
+  if (numeric > MAX_U64) {
+    throw new ParseError(
+      `invalid ${field} '${raw}': hexadecimal fingerprint overflows u64`,
+      field,
+    );
+  }
+
+  return numeric.toString(16).padStart(16, "0") as SqlFingerprint;
+}
+
+/**
+ * Validate a proxy `--fault` specification in `<worker:site:kind>` format.
+ */
+export function parseFaultSpec(raw: unknown, field = "faults"): string {
+  if (typeof raw !== "string") {
+    throw new ParseError(`${field} entries must be strings, got ${typeof raw}`, field);
+  }
+
+  const parts = raw.split(":");
+  if (parts.length !== 3) {
+    throw new ParseError(
+      `invalid fault spec '${raw}': expected <worker:site:kind>`,
+      field,
+    );
+  }
+
+  const [workerPart, sitePart, kindPart] = parts as [string, string, string];
+  parseWorkerIdCli(workerPart, field);
+  if (!CANONICAL_DECIMAL_KEY.test(sitePart)) {
+    throw new ParseError(
+      `invalid fault spec '${raw}': site index must be a canonical unsigned integer`,
+      field,
+    );
+  }
+  const siteIndex = Number.parseInt(sitePart, 10);
+  if (!Number.isSafeInteger(siteIndex) || siteIndex < 0) {
+    throw new ParseError(`invalid fault spec '${raw}': invalid site index '${sitePart}'`, field);
+  }
+  parseFaultKind(kindPart, field);
+
+  return raw;
+}
+
+/**
+ * Validate an `extraArgs` array of strings, rejecting bare `"--"` separators.
+ */
+export function parseExtraArgs(raw: unknown, field = "extraArgs"): readonly string[] {
+  if (!Array.isArray(raw) || !raw.every((a) => typeof a === "string")) {
+    throw new ParseError(`${field} must be an array of strings`, field);
+  }
+  if (raw.some((a) => a === "--")) {
+    throw new ParseError(`${field} must not contain '--'`, field);
+  }
+
+  return raw;
+}
+
+/**
+ * Parse and validate a snake_case {@link FaultKind}.
+ */
+export function parseFaultKind(raw: unknown, field = "faultKind"): FaultKind {
+  if (typeof raw !== "string" || !FAULT_KINDS.has(raw)) {
+    throw new ParseError(`invalid ${field} '${String(raw)}'`, field);
+  }
+
+  return raw as FaultKind;
+}
+
+/**
+ * Parse and validate a snake_case {@link SiteKind}.
+ */
+export function parseSiteKind(raw: unknown, field = "siteKind"): SiteKind {
+  if (typeof raw !== "string" || !SITE_KINDS.has(raw)) {
+    throw new ParseError(`invalid ${field} '${String(raw)}'`, field);
+  }
+
+  return raw as SiteKind;
+}
+
+/**
+ * Parse and validate a snake_case {@link IsolationLevel}.
+ */
+export function parseIsolationLevel(raw: unknown, field = "isolation"): IsolationLevel {
+  if (typeof raw !== "string" || !ISOLATION_LEVELS.has(raw)) {
+    throw new ParseError(`invalid ${field} '${String(raw)}'`, field);
+  }
+
+  return raw as IsolationLevel;
+}
+
+/**
+ * Parse and validate a sweep {@link SamplingStrategy}.
+ */
+export function parseSamplingStrategy(raw: unknown, field = "sampling"): SamplingStrategy {
+  if (typeof raw !== "string" || !SAMPLING_STRATEGIES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'uniform' or 'prefix'`,
+      field,
+    );
+  }
+
+  return raw as SamplingStrategy;
+}
+
+/**
+ * Parse and validate an explore {@link ExploreDivergence} mode.
+ */
+export function parseExploreDivergence(raw: unknown, field = "divergence"): ExploreDivergence {
+  if (typeof raw !== "string" || !EXPLORE_DIVERGENCES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'fail_fast' or 'skip_and_continue'`,
+      field,
+    );
+  }
+
+  return raw as ExploreDivergence;
+}
+
+/**
+ * Parse and validate a {@link FaultPolicy}.
+ */
+export function parseFaultPolicy(raw: unknown, field = "faultPolicy"): FaultPolicy {
+  if (typeof raw !== "string" || !FAULT_POLICIES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'strict' or 'permissive'`,
+      field,
+    );
+  }
+
+  return raw as FaultPolicy;
+}
+
+/**
+ * Parse and validate a {@link ReplayDivergence} mode.
+ */
+export function parseReplayDivergence(raw: unknown, field = "divergence"): ReplayDivergence {
+  if (typeof raw !== "string" || !REPLAY_DIVERGENCES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'strict' or 'fallback'`,
+      field,
+    );
+  }
+
+  return raw as ReplayDivergence;
+}
+
+/**
+ * Parse and validate a non-empty command argv array whose entries are all non-empty strings.
+ *
+ * Returns a frozen shallow copy so subsequent caller mutation cannot violate the guarantee.
+ */
+export function parseNonEmptyCommand(raw: readonly string[], field = "command"): NonEmptyCommand {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ParseError(`${field} must be a non-empty array of strings`, field);
+  }
+
+  const copy: string[] = [];
+  for (const part of raw) {
+    if (typeof part !== "string" || part.length === 0) {
+      throw new ParseError(`${field} entries must be non-empty strings`, field);
+    }
+    copy.push(part);
+  }
+
+  return Object.freeze(copy) as unknown as NonEmptyCommand;
+}
+
+/**
+ * Validate a non-empty, non-whitespace-only file path string.
+ */
+export function parseNonEmptyPath(raw: unknown, field: string): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new ParseError(`${field} must be a non-empty string`, field);
+  }
+
+  return raw;
+}
+
+/**
+ * Validate that a timeout in milliseconds is a finite positive number.
+ */
+export function validatePositiveTimeout(value: number, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new ParseError(`${field} must be a finite number > 0, got ${String(value)}`, field);
+  }
+
+  return value;
+}
+
+/**
  * Parse `PGSIM_WORKERS` matching `spec/vectors/env-parse.json`.
  *
  * Returns `{ kind: "all" }` when unset, or `{ kind: "subset", ids }` containing
@@ -190,7 +520,7 @@ export function parseActiveWorkers(raw: string | undefined): ActiveWorkers {
   const ids = new Set<WorkerId>();
   for (const part of raw.split(",")) {
     const token = part.replace(ASCII_WHITESPACE_EDGE, "");
-    if (!DECIMAL_DIGITS.test(token)) {
+    if (!CANONICAL_DECIMAL_KEY.test(token)) {
       throw new ParseError(`invalid worker id '${part}' in PGSIM_WORKERS='${raw}'`, "PGSIM_WORKERS");
     }
     ids.add(parseWorkerId(token));
@@ -219,7 +549,7 @@ function parseRunIndex(raw: string | undefined): number {
   if (raw === undefined) {
     return 0;
   }
-  if (typeof raw !== "string" || !DECIMAL_DIGITS.test(raw)) {
+  if (typeof raw !== "string" || !CANONICAL_DECIMAL_KEY.test(raw)) {
     throw new ParseError(`invalid PGSIM_RUN_INDEX='${String(raw)}'`, "PGSIM_RUN_INDEX");
   }
 

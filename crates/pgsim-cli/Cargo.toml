@@ -35,5 +35,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-pgsim-testdb = { path = "../pgsim-testdb" }
+pgsim-testdb.workspace = true
 tokio-postgres.workspace = true

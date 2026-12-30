@@ -1,0 +1,934 @@
+package pgsim
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+var (
+	scheduledFaultKeys  = map[string]struct{}{"worker": {}, "site_index": {}, "kind": {}}
+	triggeredFaultKeys  = map[string]struct{}{"worker": {}, "site_index": {}, "kind": {}, "site_kind": {}, "sql_fingerprint": {}, "isolation": {}}
+	choiceDecisionKeys  = map[string]struct{}{"index": {}, "worker": {}, "domain": {}, "value": {}}
+	preemptionPointKeys = map[string]struct{}{"step": {}, "next_worker": {}}
+	nextCommandsKeys    = map[string]struct{}{"inspect": {}, "replay": {}, "shrink": {}}
+	evolutionInputKeys  = map[string]struct{}{"seed": {}, "max_preemptions": {}, "yield_budget": {}, "faults": {}, "choice_prefix": {}, "preemption_overrides": {}}
+)
+
+func checkCLIEnvelope(subcommand string, stdout, stderr []byte, exitCode int) (map[string]json.RawMessage, []byte, string, uint64, error) {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		detail := strings.TrimSpace(string(stderr))
+		if detail != "" {
+			return nil, nil, "", 0, fmt.Errorf("pgsim %s: empty JSON stdout (exit %d): %s", subcommand, exitCode, detail)
+		}
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: empty JSON stdout (exit %d)", subcommand, exitCode)
+	}
+
+	fields, err := parseStrictObjectMap(trimmed, "pgsim "+subcommand)
+	if err != nil {
+		detail := strings.TrimSpace(string(stderr))
+		if detail != "" {
+			return nil, nil, "", 0, fmt.Errorf("pgsim %s: invalid JSON stdout (exit %d): %w: %s", subcommand, exitCode, err, detail)
+		}
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: invalid JSON stdout (exit %d): %w", subcommand, exitCode, err)
+	}
+
+	schemaVersion, err := reqUint32(fields, "schema_version", "pgsim "+subcommand)
+	if err != nil || schemaVersion != CLISchemaVersion {
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: missing or unsupported schema_version (expected %d)", subcommand, CLISchemaVersion)
+	}
+	command, err := reqString(fields, "command", "pgsim "+subcommand, true)
+	if err != nil || command != subcommand {
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: unexpected command field in JSON output", subcommand)
+	}
+	outcome, err := reqString(fields, "outcome", "pgsim "+subcommand, true)
+	if err != nil {
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: missing outcome field in JSON output", subcommand)
+	}
+	if outcome == "error" {
+		var errBody struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if rawErr, ok := fields["error"]; ok && json.Unmarshal(rawErr, &errBody) == nil && errBody.Code != "" {
+			if errBody.Message != "" {
+				return nil, nil, "", 0, fmt.Errorf("pgsim %s error (%s): %s", subcommand, errBody.Code, errBody.Message)
+			}
+			return nil, nil, "", 0, fmt.Errorf("pgsim %s error (%s)", subcommand, errBody.Code)
+		}
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s returned error envelope (exit %d)", subcommand, exitCode)
+	}
+	durationMS, err := reqUint64(fields, "duration_ms", "pgsim "+subcommand)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+
+	return fields, trimmed, outcome, durationMS, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func parseStrictObjectMap(raw json.RawMessage, context string) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%s: expected JSON object", context)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON object: %w", context, err)
+	}
+	return fields, nil
+}
+
+func reqField(fields map[string]json.RawMessage, key, context string) (json.RawMessage, error) {
+	raw, ok := fields[key]
+	if !ok {
+		return nil, fmt.Errorf("%s: missing required field %q", context, key)
+	}
+	if isJSONNull(raw) {
+		return nil, fmt.Errorf("%s: field %q must not be null", context, key)
+	}
+	return raw, nil
+}
+
+func reqUint64(fields map[string]json.RawMessage, key, context string) (uint64, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return 0, err
+	}
+	var v uint64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, fmt.Errorf("%s: field %q must be a non-negative integer", context, key)
+	}
+	return v, nil
+}
+
+func reqUint32(fields map[string]json.RawMessage, key, context string) (uint32, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return 0, err
+	}
+	var v uint32
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, fmt.Errorf("%s: field %q must be a u32 integer", context, key)
+	}
+	return v, nil
+}
+
+func reqMinInt(fields map[string]json.RawMessage, key, context string, minimum int) (int, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return 0, err
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil || v < minimum {
+		return 0, fmt.Errorf("%s: field %q must be an integer >= %d", context, key, minimum)
+	}
+	return v, nil
+}
+
+func optMinInt(fields map[string]json.RawMessage, key, context string, minimum int) (*int, error) {
+	raw, ok := fields[key]
+	if !ok {
+		return nil, nil
+	}
+	if isJSONNull(raw) {
+		return nil, fmt.Errorf("%s: field %q must not be null", context, key)
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil || v < minimum {
+		return nil, fmt.Errorf("%s: field %q must be an integer >= %d", context, key, minimum)
+	}
+	return &v, nil
+}
+
+func optInt(fields map[string]json.RawMessage, key, context string) (*int, error) {
+	raw, ok := fields[key]
+	if !ok {
+		return nil, nil
+	}
+	if isJSONNull(raw) {
+		return nil, fmt.Errorf("%s: field %q must not be null", context, key)
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("%s: field %q must be an integer", context, key)
+	}
+	return &v, nil
+}
+
+func reqString(fields map[string]json.RawMessage, key, context string, nonEmpty bool) (string, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return "", err
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil || (nonEmpty && v == "") {
+		if nonEmpty {
+			return "", fmt.Errorf("%s: field %q must be a non-empty string", context, key)
+		}
+		return "", fmt.Errorf("%s: field %q must be a string", context, key)
+	}
+	return v, nil
+}
+
+func optString(fields map[string]json.RawMessage, key, context string) (string, bool, error) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", false, nil
+	}
+	if isJSONNull(raw) {
+		return "", false, fmt.Errorf("%s: field %q must not be null", context, key)
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", false, fmt.Errorf("%s: field %q must be a string", context, key)
+	}
+	return v, true, nil
+}
+
+func reqParsed[T any](fields map[string]json.RawMessage, key, context string, parse func(string) (T, error)) (T, error) {
+	var zero T
+	raw, err := reqString(fields, key, context, true)
+	if err != nil {
+		return zero, err
+	}
+	parsed, err := parse(raw)
+	if err != nil {
+		return zero, fmt.Errorf("%s: %w", context, err)
+	}
+	return parsed, nil
+}
+
+func optParsed[T any](fields map[string]json.RawMessage, key, context string, parse func(string) (T, error)) (T, bool, error) {
+	var zero T
+	raw, ok, err := optString(fields, key, context)
+	if err != nil || !ok {
+		return zero, false, err
+	}
+	parsed, err := parse(raw)
+	if err != nil {
+		return zero, false, fmt.Errorf("%s: %w", context, err)
+	}
+	return parsed, true, nil
+}
+
+func reqBool(fields map[string]json.RawMessage, key, context string) (bool, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return false, err
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false, fmt.Errorf("%s: field %q must be a boolean", context, key)
+	}
+	return v, nil
+}
+
+func parseStrictArray(raw json.RawMessage, context string) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, fmt.Errorf("%s: expected JSON array", context)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON array: %w", context, err)
+	}
+	return items, nil
+}
+
+func parseScheduledFault(raw json.RawMessage, context string) (ScheduledFault, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return ScheduledFault{}, err
+	}
+	if err := validateAllowedMapKeys(fields, scheduledFaultKeys, context); err != nil {
+		return ScheduledFault{}, err
+	}
+	worker, err := reqUint32(fields, "worker", context)
+	if err != nil {
+		return ScheduledFault{}, err
+	}
+	siteIndex, err := reqMinInt(fields, "site_index", context, 0)
+	if err != nil {
+		return ScheduledFault{}, err
+	}
+	kind, err := reqParsed(fields, "kind", context, ParseFaultKind)
+	if err != nil {
+		return ScheduledFault{}, err
+	}
+	return ScheduledFault{Worker: WorkerID(worker), SiteIndex: siteIndex, Kind: kind}, nil
+}
+
+func parseScheduledFaultArray(fields map[string]json.RawMessage, key, context string) ([]ScheduledFault, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseStrictArray(raw, context+"."+key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ScheduledFault, 0, len(items))
+	for i, item := range items {
+		f, err := parseScheduledFault(item, fmt.Sprintf("%s.%s[%d]", context, key, i))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+func parseTriggeredFault(raw json.RawMessage, context string) (*TriggeredFault, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAllowedMapKeys(fields, triggeredFaultKeys, context); err != nil {
+		return nil, err
+	}
+	worker, err := reqUint32(fields, "worker", context)
+	if err != nil {
+		return nil, err
+	}
+	siteIndex, err := reqMinInt(fields, "site_index", context, 0)
+	if err != nil {
+		return nil, err
+	}
+	kind, err := reqParsed(fields, "kind", context, ParseFaultKind)
+	if err != nil {
+		return nil, err
+	}
+	siteKind, _, err := optParsed(fields, "site_kind", context, ParseSiteKind)
+	if err != nil {
+		return nil, err
+	}
+	var sqlFP *SQLFingerprint
+	if fp, ok, err := optParsed(fields, "sql_fingerprint", context, ParseSQLFingerprint); err != nil {
+		return nil, err
+	} else if ok {
+		fpCopy := fp
+		sqlFP = &fpCopy
+	}
+	isolation, _, err := optParsed(fields, "isolation", context, ParseIsolationLevel)
+	if err != nil {
+		return nil, err
+	}
+	return &TriggeredFault{
+		Worker:         WorkerID(worker),
+		SiteIndex:      siteIndex,
+		Kind:           kind,
+		SiteKind:       siteKind,
+		SQLFingerprint: sqlFP,
+		Isolation:      isolation,
+	}, nil
+}
+
+func parseChoiceDecisionArray(fields map[string]json.RawMessage, key, context string) ([]ChoiceDecision, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseStrictArray(raw, context+"."+key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChoiceDecision, 0, len(items))
+	for i, item := range items {
+		itemCtx := fmt.Sprintf("%s.%s[%d]", context, key, i)
+		itemFields, err := parseStrictObjectMap(item, itemCtx)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateAllowedMapKeys(itemFields, choiceDecisionKeys, itemCtx); err != nil {
+			return nil, err
+		}
+		idx, err := reqMinInt(itemFields, "index", itemCtx, 0)
+		if err != nil {
+			return nil, err
+		}
+		worker, err := reqUint32(itemFields, "worker", itemCtx)
+		if err != nil {
+			return nil, err
+		}
+		domain, err := reqMinInt(itemFields, "domain", itemCtx, 1)
+		if err != nil {
+			return nil, err
+		}
+		value, err := reqMinInt(itemFields, "value", itemCtx, 0)
+		if err != nil {
+			return nil, err
+		}
+		if value >= domain {
+			return nil, fmt.Errorf("%s: value (%d) must be < domain (%d)", itemCtx, value, domain)
+		}
+		out = append(out, ChoiceDecision{Index: idx, Worker: WorkerID(worker), Domain: domain, Value: value})
+	}
+	return out, nil
+}
+
+func parsePreemptionPointArray(fields map[string]json.RawMessage, key, context string) ([]PreemptionPoint, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseStrictArray(raw, context+"."+key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PreemptionPoint, 0, len(items))
+	for i, item := range items {
+		itemCtx := fmt.Sprintf("%s.%s[%d]", context, key, i)
+		itemFields, err := parseStrictObjectMap(item, itemCtx)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateAllowedMapKeys(itemFields, preemptionPointKeys, itemCtx); err != nil {
+			return nil, err
+		}
+		step, err := reqMinInt(itemFields, "step", itemCtx, 0)
+		if err != nil {
+			return nil, err
+		}
+		nextWorker, err := reqUint32(itemFields, "next_worker", itemCtx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, PreemptionPoint{Step: step, NextWorker: WorkerID(nextWorker)})
+	}
+	return out, nil
+}
+
+func parseWorkerIDArray(fields map[string]json.RawMessage, key, context string) ([]WorkerID, error) {
+	raw, err := reqField(fields, key, context)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseStrictArray(raw, context+"."+key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WorkerID, 0, len(items))
+	for i, item := range items {
+		var w uint32
+		if err := json.Unmarshal(item, &w); err != nil {
+			return nil, fmt.Errorf("%s.%s[%d]: expected u32 worker ID", context, key, i)
+		}
+		out = append(out, WorkerID(w))
+	}
+	return out, nil
+}
+
+func parseDeadlocks(fields map[string]json.RawMessage, context string) ([][]WorkerID, error) {
+	raw, err := reqField(fields, "deadlocks", context)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseStrictArray(raw, context+".deadlocks")
+	if err != nil {
+		return nil, err
+	}
+	cycles := make([][]WorkerID, 0, len(items))
+	for i, item := range items {
+		cycleCtx := fmt.Sprintf("%s.deadlocks[%d]", context, i)
+		cycleItems, err := parseStrictArray(item, cycleCtx)
+		if err != nil {
+			return nil, err
+		}
+		if len(cycleItems) == 0 {
+			return nil, fmt.Errorf("%s: deadlock cycle must not be empty", cycleCtx)
+		}
+		cycle := make([]WorkerID, 0, len(cycleItems))
+		for j, entry := range cycleItems {
+			var w uint32
+			if err := json.Unmarshal(entry, &w); err != nil {
+				return nil, fmt.Errorf("%s[%d]: expected u32 worker ID", cycleCtx, j)
+			}
+			cycle = append(cycle, WorkerID(w))
+		}
+		cycles = append(cycles, cycle)
+	}
+	return cycles, nil
+}
+
+func parseNextCommands(raw json.RawMessage, context string) (*NextCommands, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAllowedMapKeys(fields, nextCommandsKeys, context); err != nil {
+		return nil, err
+	}
+	inspectCmd, err := reqString(fields, "inspect", context, false)
+	if err != nil {
+		return nil, err
+	}
+	replayCmd, err := reqString(fields, "replay", context, false)
+	if err != nil {
+		return nil, err
+	}
+	shrinkCmd, err := reqString(fields, "shrink", context, false)
+	if err != nil {
+		return nil, err
+	}
+	return &NextCommands{Inspect: inspectCmd, Replay: replayCmd, Shrink: shrinkCmd}, nil
+}
+
+func parseEvolutionInput(raw json.RawMessage, context string) (*EvolutionInput, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAllowedMapKeys(fields, evolutionInputKeys, context); err != nil {
+		return nil, err
+	}
+	seed, err := reqUint64(fields, "seed", context)
+	if err != nil {
+		return nil, err
+	}
+	maxPreemptions, err := reqUint32(fields, "max_preemptions", context)
+	if err != nil {
+		return nil, err
+	}
+	yieldBudget, err := reqMinInt(fields, "yield_budget", context, 1)
+	if err != nil {
+		return nil, err
+	}
+	faults, err := parseScheduledFaultArray(fields, "faults", context)
+	if err != nil {
+		return nil, err
+	}
+	rawChoicePrefix, err := reqField(fields, "choice_prefix", context)
+	if err != nil {
+		return nil, err
+	}
+	choiceItems, err := parseStrictArray(rawChoicePrefix, context+".choice_prefix")
+	if err != nil {
+		return nil, err
+	}
+	choicePrefix := make([]int, 0, len(choiceItems))
+	for i, item := range choiceItems {
+		var v int
+		if err := json.Unmarshal(item, &v); err != nil || v < 0 {
+			return nil, fmt.Errorf("%s.choice_prefix[%d]: expected non-negative integer", context, i)
+		}
+		choicePrefix = append(choicePrefix, v)
+	}
+	rawOverrides, err := reqField(fields, "preemption_overrides", context)
+	if err != nil {
+		return nil, err
+	}
+	overrideFields, err := parseStrictObjectMap(rawOverrides, context+".preemption_overrides")
+	if err != nil {
+		return nil, err
+	}
+	overrides := make(map[StepIndex]WorkerID, len(overrideFields))
+	for k, v := range overrideFields {
+		step, err := ParseStepIndex(k)
+		if err != nil {
+			return nil, fmt.Errorf("%s.preemption_overrides: %w", context, err)
+		}
+		var w uint32
+		if err := json.Unmarshal(v, &w); err != nil {
+			return nil, fmt.Errorf("%s.preemption_overrides[%q]: expected u32 worker ID", context, k)
+		}
+		overrides[step] = WorkerID(w)
+	}
+	return &EvolutionInput{
+		Seed:                seed,
+		MaxPreemptions:      maxPreemptions,
+		YieldBudget:         yieldBudget,
+		Faults:              faults,
+		ChoicePrefix:        choicePrefix,
+		PreemptionOverrides: overrides,
+	}, nil
+}
+
+func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, *NextCommands, error) {
+	stdoutTail, _, err := optString(fields, "harness_stdout_tail", context)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	stderrTail, _, err := optString(fields, "harness_stderr_tail", context)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	exitCode, err := optInt(fields, "harness_exit_code", context)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	var nextCmds *NextCommands
+	if rawNext, ok := fields["next_commands"]; ok {
+		if isJSONNull(rawNext) {
+			return "", "", nil, nil, fmt.Errorf("%s: field \"next_commands\" must not be null", context)
+		}
+		nextCmds, err = parseNextCommands(rawNext, context+".next_commands")
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+	}
+	return stdoutTail, stderrTail, exitCode, nextCmds, nil
+}
+
+func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, error) {
+	const ctx = "pgsim explore"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("explore", stdout, stderr, exitCode)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	status, err := reqString(fields, "status", ctx, true)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	if status != "all_passed" && status != "failure_found" {
+		return ExploreResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
+	}
+	if outcome != status {
+		return ExploreResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	}
+	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	prunedBranches, err := optMinInt(fields, "pruned_branches", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	divergedBranches, err := optMinInt(fields, "diverged_branches", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	runIndex, err := optMinInt(fields, "run_index", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	reason, _, err := optString(fields, "reason", ctx)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", ctx)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	traceOut, _, err := optString(fields, "trace_out", ctx)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	observedSiteCount, err := reqMinInt(fields, "observed_site_count", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	deadlocks, err := parseDeadlocks(fields, ctx)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	coverageFeatures, err := reqMinInt(fields, "coverage_features", ctx, 0)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	if err != nil {
+		return ExploreResult{}, err
+	}
+	return ExploreResult{
+		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		ExitCode:          exitCode,
+		SchemaVersion:     CLISchemaVersion,
+		Command:           "explore",
+		Outcome:           outcome,
+		Status:            status,
+		DurationMS:        durationMS,
+		RunsExecuted:      runsExecuted,
+		PrunedBranches:    prunedBranches,
+		DivergedBranches:  divergedBranches,
+		RunIndex:          runIndex,
+		Reason:            reason,
+		Choices:           choices,
+		TraceOut:          traceOut,
+		ObservedSiteCount: observedSiteCount,
+		Deadlocks:         deadlocks,
+		CoverageFeatures:  coverageFeatures,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+		NextCommands:      nextCmds,
+		Raw:               bytes.Clone(trimmed),
+	}, nil
+}
+
+func parseSweepResult(stdout, stderr []byte, exitCode int) (SweepResult, error) {
+	const ctx = "pgsim sweep"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("sweep", stdout, stderr, exitCode)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	status, err := reqString(fields, "status", ctx, true)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	if status != "all_passed" && status != "baseline_failed" && status != "failure_found" {
+		return SweepResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
+	}
+	if outcome != status {
+		return SweepResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	}
+	faultsTested, err := reqMinInt(fields, "faults_tested", ctx, 0)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	reason, _, err := optString(fields, "reason", ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	var fault *ScheduledFault
+	if rawFault, ok := fields["fault"]; ok {
+		if isJSONNull(rawFault) {
+			return SweepResult{}, fmt.Errorf("%s: field \"fault\" must not be null", ctx)
+		}
+		f, err := parseScheduledFault(rawFault, ctx+".fault")
+		if err != nil {
+			return SweepResult{}, err
+		}
+		fault = &f
+	}
+	var triggered *TriggeredFault
+	if rawTriggered, ok := fields["triggered_fault"]; ok {
+		if isJSONNull(rawTriggered) {
+			return SweepResult{}, fmt.Errorf("%s: field \"triggered_fault\" must not be null", ctx)
+		}
+		triggered, err = parseTriggeredFault(rawTriggered, ctx+".triggered_fault")
+		if err != nil {
+			return SweepResult{}, err
+		}
+	}
+	traceOut, _, err := optString(fields, "trace_out", ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	observedSiteCount, err := reqMinInt(fields, "observed_site_count", ctx, 0)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	faultsFired, err := parseScheduledFaultArray(fields, "faults_fired", ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	deadlocks, err := parseDeadlocks(fields, ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	coverageFeatures, err := reqMinInt(fields, "coverage_features", ctx, 0)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	return SweepResult{
+		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		ExitCode:          exitCode,
+		SchemaVersion:     CLISchemaVersion,
+		Command:           "sweep",
+		Outcome:           outcome,
+		Status:            status,
+		DurationMS:        durationMS,
+		FaultsTested:      faultsTested,
+		Reason:            reason,
+		Fault:             fault,
+		TriggeredFault:    triggered,
+		TraceOut:          traceOut,
+		ObservedSiteCount: observedSiteCount,
+		FaultsFired:       faultsFired,
+		Deadlocks:         deadlocks,
+		CoverageFeatures:  coverageFeatures,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+		NextCommands:      nextCmds,
+		Raw:               bytes.Clone(trimmed),
+	}, nil
+}
+
+func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
+	const ctx = "pgsim fuzz"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("fuzz", stdout, stderr, exitCode)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	status, err := reqString(fields, "status", ctx, true)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	if status != "all_passed" && status != "failure_found" {
+		return FuzzResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
+	}
+	if outcome != status {
+		return FuzzResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	}
+	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	runsAttempted, err := reqMinInt(fields, "runs_attempted", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	corpusSize, err := optMinInt(fields, "corpus_size", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	totalFeatures, err := reqMinInt(fields, "total_features", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	runIndex, err := optMinInt(fields, "run_index", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	reason, _, err := optString(fields, "reason", ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	var input *EvolutionInput
+	if rawInput, ok := fields["input"]; ok {
+		if isJSONNull(rawInput) {
+			return FuzzResult{}, fmt.Errorf("%s: field \"input\" must not be null", ctx)
+		}
+		input, err = parseEvolutionInput(rawInput, ctx+".input")
+		if err != nil {
+			return FuzzResult{}, err
+		}
+	}
+	traceOut, _, err := optString(fields, "trace_out", ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	observedSiteCount, err := reqMinInt(fields, "observed_site_count", ctx, 0)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	faultsFired, err := parseScheduledFaultArray(fields, "faults_fired", ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	deadlocks, err := parseDeadlocks(fields, ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	if err != nil {
+		return FuzzResult{}, err
+	}
+	return FuzzResult{
+		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		ExitCode:          exitCode,
+		SchemaVersion:     CLISchemaVersion,
+		Command:           "fuzz",
+		Outcome:           outcome,
+		Status:            status,
+		DurationMS:        durationMS,
+		RunsExecuted:      runsExecuted,
+		RunsAttempted:     runsAttempted,
+		CorpusSize:        corpusSize,
+		TotalFeatures:     totalFeatures,
+		RunIndex:          runIndex,
+		Reason:            reason,
+		Input:             input,
+		TraceOut:          traceOut,
+		ObservedSiteCount: observedSiteCount,
+		FaultsFired:       faultsFired,
+		Deadlocks:         deadlocks,
+		Choices:           choices,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+		NextCommands:      nextCmds,
+		Raw:               bytes.Clone(trimmed),
+	}, nil
+}
+
+func parseShrinkResult(stdout, stderr []byte, exitCode int) (ShrinkResult, error) {
+	const ctx = "pgsim shrink"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("shrink", stdout, stderr, exitCode)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	if outcome != "reproduced" && outcome != "not_reproduced" {
+		return ShrinkResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	reproduced, err := reqBool(fields, "reproduced", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	if (outcome == "reproduced") != reproduced {
+		return ShrinkResult{}, fmt.Errorf("%s: outcome %q contradicts reproduced=%t", ctx, outcome, reproduced)
+	}
+	initialSize, err := reqMinInt(fields, "initial_size", ctx, 0)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	finalSize, err := reqMinInt(fields, "final_size", ctx, 0)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	evaluations, err := reqMinInt(fields, "evaluations", ctx, 0)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	workers, err := parseWorkerIDArray(fields, "workers", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	faults, err := parseScheduledFaultArray(fields, "faults", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	preemptions, err := parsePreemptionPointArray(fields, "preemptions", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	traceOut, _, err := optString(fields, "trace_out", ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	return ShrinkResult{
+		OK:                exitCode == 0 && reproduced && outcome == "reproduced",
+		ExitCode:          exitCode,
+		SchemaVersion:     CLISchemaVersion,
+		Command:           "shrink",
+		Outcome:           outcome,
+		DurationMS:        durationMS,
+		Reproduced:        reproduced,
+		InitialSize:       initialSize,
+		FinalSize:         finalSize,
+		Evaluations:       evaluations,
+		Workers:           workers,
+		Faults:            faults,
+		Preemptions:       preemptions,
+		Choices:           choices,
+		TraceOut:          traceOut,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+		NextCommands:      nextCmds,
+		Raw:               bytes.Clone(trimmed),
+	}, nil
+}

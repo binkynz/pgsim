@@ -1,12 +1,12 @@
 //! Shared CLI argument types reused across `pgsim` subcommands.
 
-use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{borrow::Cow, net::SocketAddr, path::PathBuf, str::FromStr};
 
 use clap::{Args, ValueEnum};
 use pgsim::core::{fault, ids, policy::pct};
 use pgsim_proxy::config as proxy_config;
 
-use crate::error;
+use crate::{error, harness};
 
 /// CLI representation of a worker ID accepting both `1` and `w1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,6 +32,32 @@ impl FromStr for WorkerIdArg {
             })?;
 
         Ok(Self(ids::WorkerId(id)))
+    }
+}
+
+/// CLI representation of a single `--fault <worker:site:kind>` argument.
+///
+/// Accepts both bare numeric worker IDs (`1:0:disconnect`) and canonical `w`-prefixed IDs
+/// (`w1:0:disconnect`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FaultSpecArg(pub(crate) fault::ScheduledFault);
+
+impl FromStr for FaultSpecArg {
+    type Err = error::CliError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let normalized = if raw.starts_with(|c: char| c.is_ascii_digit()) {
+            Cow::Owned(format!("w{raw}"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+
+        fault::ScheduledFault::from_str(&normalized)
+            .map(Self)
+            .map_err(|err| error::CliError::InvalidFaultSpec {
+                raw: raw.to_owned(),
+                reason: err.to_string(),
+            })
     }
 }
 
@@ -101,8 +127,7 @@ impl FaultPolicyArg {
 /// CLI flag naming a fault class accepted by `pgsim sweep --fault-kind` and
 /// `pgsim fuzz --fault-kind`.
 ///
-/// Flag values use `snake_case` (matching `<worker:site:kind>` specs), whereas JSON output
-/// serializes [`fault::FaultKind`] variants in `PascalCase`.
+/// Flag values and JSON payloads both serialize [`fault::FaultKind`] variants in `snake_case`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub(crate) enum FaultKindArg {
@@ -204,6 +229,25 @@ pub(crate) struct ExternalHarnessArgs {
     /// External harness command executed after `--` against each fresh proxy instance.
     #[arg(last = true, required = true)]
     pub(crate) command: Vec<String>,
+}
+
+impl ExternalHarnessArgs {
+    /// Parses the raw command vector into a non-empty [`harness::HarnessCommand`].
+    pub(crate) fn parse_command(
+        self,
+    ) -> Result<
+        (
+            harness::HarnessCommand,
+            proxy_config::UpstreamEndpoint,
+            Option<String>,
+            Option<PathBuf>,
+        ),
+        error::CliError,
+    > {
+        let command = harness::HarnessCommand::try_from(self.command)?;
+
+        Ok((command, self.upstream, self.reset_sql, self.trace_out))
+    }
 }
 
 /// Shared listener, upstream, fault policy, and output flags for `proxy` and `replay`.

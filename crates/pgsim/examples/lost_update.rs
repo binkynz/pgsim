@@ -5,7 +5,7 @@
 //! cargo run -p pgsim --example lost_update
 //! ```
 
-use pgsim::{error, explore, prelude::*};
+use pgsim::prelude::*;
 
 const SEED: Seed = Seed(101);
 const EXPECTED_BALANCE: i64 = 20;
@@ -26,7 +26,7 @@ enum LockMode {
 async fn run_variant(
     db: &pgsim_testdb::TestDb,
     lock_mode: LockMode,
-) -> Result<explore::BoundedExhaustiveOutcome, error::SimError> {
+) -> Result<BoundedExhaustiveOutcome, SimError> {
     let lock_clause = match lock_mode {
         LockMode::Unlocked => "",
         LockMode::ForUpdate => " FOR UPDATE",
@@ -49,7 +49,7 @@ async fn run_variant(
                 .await?;
             client.simple_query("COMMIT").await?;
 
-            Ok::<_, error::SimError>(())
+            Ok::<_, SimError>(())
         })
         .explore()
         .max_runs(16)
@@ -59,11 +59,11 @@ async fn run_variant(
                 .await?;
 
             if balance == EXPECTED_BALANCE {
-                Ok::<_, error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "lost update: expected balance {EXPECTED_BALANCE}, got {balance}"
-                )))
+                ))
             }
         })
         .await?;
@@ -79,14 +79,14 @@ async fn main() -> BoxResult<()> {
         drop(init);
 
         match run_variant(&db, LockMode::Unlocked).await? {
-            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+            BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
                 println!("buggy (READ COMMITTED, unlocked): caught -> {reason}");
             }
             other => return Err(format!("expected lost update failure, got {other:?}").into()),
         }
 
         match run_variant(&db, LockMode::ForUpdate).await? {
-            explore::BoundedExhaustiveOutcome::AllPassed { runs_executed, .. } => {
+            BoundedExhaustiveOutcome::AllPassed { runs_executed, .. } => {
                 println!("fixed (SELECT ... FOR UPDATE): passed ({runs_executed} runs)");
             }
             other => return Err(format!("expected FOR UPDATE to pass, got {other:?}").into()),

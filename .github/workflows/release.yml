@@ -200,7 +200,7 @@ jobs:
             echo "Timed out waiting for ${crate} ${version} in crates.io index" >&2
             return 1
           }
-          crates=(pgwire-core pgsim-core pgsim-proxy pgsim pgsim-cli pgsim-testdb)
+          crates=(pgwire-core pgsim-core pgsim-proxy pgsim-testdb pgsim pgsim-cli)
           last_idx=$(( ${#crates[@]} - 1 ))
           for i in "${!crates[@]}"; do
             crate="${crates[$i]}"

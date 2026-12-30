@@ -12,152 +12,164 @@ use crate::error;
 /// Waiter channel resolving when the broker grants a connection its next DB step turn.
 pub(super) type StepGrantReply = oneshot::Sender<Result<(), error::ProxyError>>;
 
-/// Lifecycle state of a single managed PostgreSQL connection.
-enum ConnState {
-    /// Connected and not currently waiting for or holding a scheduled step turn.
-    Idle,
-    /// Queued in its owning worker's FIFO waiter queue awaiting a step grant.
-    Waiting(StepGrantReply),
-    /// Holding the broker's active step token for `step`, optionally with a pipelined waiter.
-    Active {
-        step: ids::StepIndex,
-        next_waiter: Option<StepGrantReply>,
-    },
-    /// Blocked in PostgreSQL while executing `step`, retaining any pipelined waiter.
-    Blocked {
-        step: ids::StepIndex,
-        next_waiter: Option<StepGrantReply>,
-    },
+/// Execution phase of a connection currently holding a broker-granted step token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePhase {
+    /// Actively executing a scheduled step in PostgreSQL.
+    Active,
+    /// Blocked in PostgreSQL while executing `step`.
+    Blocked,
     /// PostgreSQL finished `step`; `pg_locks` relation/advisory snapshot capture is in flight.
-    CapturingLocks {
+    CapturingLocks,
+}
+
+/// Step-token state of a live connection (FIFO waiters live exclusively in `WorkerSlot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnTurn {
+    /// Connected and not currently holding a scheduled step turn.
+    Idle,
+    /// Holding the broker's step token for `step` in `phase`.
+    HoldingStep {
         step: ids::StepIndex,
-        next_waiter: Option<StepGrantReply>,
+        phase: ActivePhase,
+    },
+}
+
+impl ConnTurn {
+    fn clear_active(&mut self) -> Option<ids::StepIndex> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::HoldingStep { step, .. } => Some(step),
+            Self::Idle => None,
+        }
+    }
+
+    const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::HoldingStep {
+                phase: ActivePhase::Active,
+                ..
+            }
+        )
+    }
+
+    const fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::HoldingStep {
+                phase: ActivePhase::Blocked,
+                ..
+            }
+        )
+    }
+
+    const fn is_active_or_capturing(self) -> bool {
+        matches!(
+            self,
+            Self::HoldingStep {
+                phase: ActivePhase::Active | ActivePhase::CapturingLocks,
+                ..
+            }
+        )
+    }
+
+    const fn holds_step(self) -> bool {
+        matches!(self, Self::HoldingStep { .. })
+    }
+
+    const fn dispatch_step(self) -> Option<ids::StepIndex> {
+        match self {
+            Self::HoldingStep {
+                step,
+                phase: ActivePhase::Active | ActivePhase::Blocked,
+            } => Some(step),
+            Self::Idle
+            | Self::HoldingStep {
+                phase: ActivePhase::CapturingLocks,
+                ..
+            } => None,
+        }
+    }
+}
+
+/// Lifecycle state of a single managed PostgreSQL connection.
+///
+/// Backend PID and open-transaction lock footprints exist only while [`ConnState::Live`],
+/// making stale metadata on terminating connections unrepresentable.
+enum ConnState {
+    /// Live connection owning an optional backend PID, lock footprint, and step turn.
+    Live {
+        pid: Option<cancel::BackendPid>,
+        tx_locks: Option<dependence::AccessFootprint>,
+        turn: ConnTurn,
     },
     /// Undergoing asynchronous `pg_terminate_backend` + `pg_stat_activity` teardown.
     Terminating,
 }
 
 impl ConnState {
-    fn set_waiter(&mut self, reply: StepGrantReply) -> Option<StepGrantReply> {
+    const fn live(pid: Option<cancel::BackendPid>) -> Self {
+        Self::Live {
+            pid,
+            tx_locks: None,
+            turn: ConnTurn::Idle,
+        }
+    }
+
+    const fn live_pid(&self) -> Option<cancel::BackendPid> {
         match self {
-            Self::Idle => {
-                *self = Self::Waiting(reply);
-                None
-            }
-            Self::Waiting(existing) => Some(std::mem::replace(existing, reply)),
-            Self::Active { next_waiter, .. }
-            | Self::Blocked { next_waiter, .. }
-            | Self::CapturingLocks { next_waiter, .. } => next_waiter.replace(reply),
-            Self::Terminating => Some(reply),
+            Self::Live { pid, .. } => *pid,
+            Self::Terminating => None,
         }
     }
 
-    fn take_waiter(&mut self) -> Option<StepGrantReply> {
-        match self {
-            Self::Waiting(_) => match std::mem::replace(self, Self::Idle) {
-                Self::Waiting(reply) => Some(reply),
-                _ => None,
-            },
-            Self::Active { next_waiter, .. }
-            | Self::Blocked { next_waiter, .. }
-            | Self::CapturingLocks { next_waiter, .. } => next_waiter.take(),
-            Self::Idle | Self::Terminating => None,
-        }
-    }
-
-    fn waiter_is_closed(&self) -> bool {
-        match self {
-            Self::Waiting(reply) => reply.is_closed(),
-            Self::Active {
-                next_waiter: Some(reply),
-                ..
-            }
-            | Self::Blocked {
-                next_waiter: Some(reply),
-                ..
-            }
-            | Self::CapturingLocks {
-                next_waiter: Some(reply),
-                ..
-            } => reply.is_closed(),
-            Self::Idle
-            | Self::Active {
-                next_waiter: None, ..
-            }
-            | Self::Blocked {
-                next_waiter: None, ..
-            }
-            | Self::CapturingLocks {
-                next_waiter: None, ..
-            }
-            | Self::Terminating => true,
-        }
-    }
-
-    fn clear_active(&mut self) -> Option<ids::StepIndex> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Active { step, next_waiter }
-            | Self::Blocked { step, next_waiter }
-            | Self::CapturingLocks { step, next_waiter } => {
-                if let Some(reply) = next_waiter {
-                    *self = Self::Waiting(reply);
-                }
-                Some(step)
-            }
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    const fn is_waiting(&self) -> bool {
-        matches!(
-            self,
-            Self::Waiting(_)
-                | Self::Active {
-                    next_waiter: Some(_),
-                    ..
-                }
-                | Self::Blocked {
-                    next_waiter: Some(_),
-                    ..
-                }
-                | Self::CapturingLocks {
-                    next_waiter: Some(_),
-                    ..
-                }
-        )
-    }
-
-    const fn is_active(&self) -> bool {
-        matches!(self, Self::Active { .. })
-    }
-
-    const fn is_blocked(&self) -> bool {
-        matches!(self, Self::Blocked { .. })
-    }
-
-    const fn is_active_or_capturing(&self) -> bool {
-        matches!(self, Self::Active { .. } | Self::CapturingLocks { .. })
-    }
-
-    const fn holds_step(&self) -> bool {
-        matches!(
-            self,
-            Self::Active { .. } | Self::Blocked { .. } | Self::CapturingLocks { .. }
-        )
+    const fn is_live(&self) -> bool {
+        matches!(self, Self::Live { .. })
     }
 
     const fn is_terminating(&self) -> bool {
         matches!(self, Self::Terminating)
     }
 
+    const fn is_active(&self) -> bool {
+        match self {
+            Self::Live { turn, .. } => turn.is_active(),
+            Self::Terminating => false,
+        }
+    }
+
+    const fn is_blocked(&self) -> bool {
+        match self {
+            Self::Live { turn, .. } => turn.is_blocked(),
+            Self::Terminating => false,
+        }
+    }
+
+    const fn is_active_or_capturing(&self) -> bool {
+        match self {
+            Self::Live { turn, .. } => turn.is_active_or_capturing(),
+            Self::Terminating => false,
+        }
+    }
+
+    const fn holds_step(&self) -> bool {
+        match self {
+            Self::Live { turn, .. } => turn.holds_step(),
+            Self::Terminating => false,
+        }
+    }
+
     const fn dispatch_step(&self) -> Option<ids::StepIndex> {
         match self {
-            Self::Active { step, .. } | Self::Blocked { step, .. } => Some(*step),
-            Self::Idle | Self::Waiting(_) | Self::CapturingLocks { .. } | Self::Terminating => None,
+            Self::Live { turn, .. } => turn.dispatch_step(),
+            Self::Terminating => None,
+        }
+    }
+
+    fn clear_active(&mut self) -> Option<ids::StepIndex> {
+        match self {
+            Self::Live { turn, .. } => turn.clear_active(),
+            Self::Terminating => None,
         }
     }
 }
@@ -165,20 +177,33 @@ impl ConnState {
 /// Live state owned by one attached PostgreSQL connection.
 struct ConnectionSlot {
     worker: ids::WorkerId,
-    pid: Option<cancel::BackendPid>,
-    tx_locks: Option<dependence::AccessFootprint>,
     state: ConnState,
 }
 
-/// Per-worker index of live connections, FIFO step waiters, deferred `done`, drain state, and
-/// explicit park markers.
+/// Scheduling intent for a worker, making `DonePending && ExplicitlyParked` unrepresentable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum WorkerIntent {
+    #[default]
+    Active,
+    ExplicitlyParked,
+    DonePending,
+}
+
+/// Whether a cascade-drain poll is currently in flight for a worker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DrainStatus {
+    #[default]
+    Idle,
+    InFlight,
+}
+
+/// Per-worker index of live connections, FIFO step waiters, scheduling intent, and drain status.
 #[derive(Default)]
 struct WorkerSlot {
     connections: BTreeSet<ids::ConnectionId>,
-    waiter_queue: VecDeque<ids::ConnectionId>,
-    done_pending: bool,
-    drain_in_flight: bool,
-    explicitly_parked: bool,
+    waiter_queue: VecDeque<(ids::ConnectionId, StepGrantReply)>,
+    intent: WorkerIntent,
+    drain: DrainStatus,
 }
 
 /// Owns all live `(WorkerId, ConnectionId)` slots and enforces consistent PID/waiter indices.
@@ -216,15 +241,14 @@ impl ConnectionRegistry {
         if let Some(backend_pid) = pid
             && let Some(prev_conn) = self.pid_index.insert(backend_pid, conn_id)
             && let Some(prev_slot) = self.conns.get_mut(&prev_conn)
+            && let ConnState::Live { pid: prev_pid, .. } = &mut prev_slot.state
         {
-            prev_slot.pid = None;
+            *prev_pid = None;
         }
 
         let slot = ConnectionSlot {
             worker,
-            pid,
-            tx_locks: None,
-            state: ConnState::Idle,
+            state: ConnState::live(pid),
         };
 
         self.conns.insert(conn_id, slot);
@@ -248,34 +272,44 @@ impl ConnectionRegistry {
     pub(super) fn drain_in_flight_workers(&self) -> Vec<ids::WorkerId> {
         self.workers
             .iter()
-            .filter_map(|(&worker, slot)| slot.drain_in_flight.then_some(worker))
+            .filter_map(|(&worker, slot)| {
+                matches!(slot.drain, DrainStatus::InFlight).then_some(worker)
+            })
             .collect()
     }
 
     pub(super) fn is_drain_in_flight(&self, worker: ids::WorkerId) -> bool {
         self.workers
             .get(&worker)
-            .is_some_and(|slot| slot.drain_in_flight)
+            .is_some_and(|slot| matches!(slot.drain, DrainStatus::InFlight))
     }
 
     pub(super) fn mark_drain_in_flight(&mut self, worker: ids::WorkerId) {
-        self.workers.entry(worker).or_default().drain_in_flight = true;
+        self.workers.entry(worker).or_default().drain = DrainStatus::InFlight;
     }
 
     pub(super) fn clear_drain_in_flight(&mut self, worker: ids::WorkerId) {
         if let Some(slot) = self.workers.get_mut(&worker) {
-            slot.drain_in_flight = false;
+            slot.drain = DrainStatus::Idle;
         }
     }
 
     pub(super) fn set_explicitly_parked(&mut self, worker: ids::WorkerId, parked: bool) {
-        self.workers.entry(worker).or_default().explicitly_parked = parked;
+        let slot = self.workers.entry(worker).or_default();
+
+        if parked {
+            if !matches!(slot.intent, WorkerIntent::DonePending) {
+                slot.intent = WorkerIntent::ExplicitlyParked;
+            }
+        } else if matches!(slot.intent, WorkerIntent::ExplicitlyParked) {
+            slot.intent = WorkerIntent::Active;
+        }
     }
 
     pub(super) fn is_explicitly_parked(&self, worker: ids::WorkerId) -> bool {
         self.workers
             .get(&worker)
-            .is_some_and(|slot| slot.explicitly_parked)
+            .is_some_and(|slot| matches!(slot.intent, WorkerIntent::ExplicitlyParked))
     }
 
     pub(super) fn worker_for_pid(&self, pid: cancel::BackendPid) -> Option<ids::WorkerId> {
@@ -296,11 +330,9 @@ impl ConnectionRegistry {
             return false;
         };
 
-        slot.connections.iter().any(|conn| {
-            self.conns
-                .get(conn)
-                .is_some_and(|c| !c.state.is_terminating())
-        })
+        slot.connections
+            .iter()
+            .any(|conn| self.conns.get(conn).is_some_and(|c| c.state.is_live()))
     }
 
     /// Returns all `(ConnectionId, BackendPid)` pairs belonging to `worker` that currently have a
@@ -317,10 +349,7 @@ impl ConnectionRegistry {
             .iter()
             .filter_map(|&conn| {
                 let c = self.conns.get(&conn)?;
-                (!c.state.is_terminating())
-                    .then_some(c.pid)
-                    .flatten()
-                    .map(|pid| (conn, pid))
+                c.state.live_pid().map(|pid| (conn, pid))
             })
             .collect()
     }
@@ -349,7 +378,7 @@ impl ConnectionRegistry {
     ) -> bool {
         self.conns
             .get(&conn)
-            .is_some_and(|c| c.worker == worker && !c.state.is_terminating() && c.pid == Some(pid))
+            .is_some_and(|c| c.worker == worker && c.state.live_pid() == Some(pid))
     }
 
     /// Returns `true` when an in-flight `BlockingPidsPolled` event still matches the connection's
@@ -363,8 +392,7 @@ impl ConnectionRegistry {
     ) -> bool {
         self.conns.get(&conn).is_some_and(|c| {
             c.worker == worker
-                && !c.state.is_terminating()
-                && c.pid == Some(pid)
+                && c.state.live_pid() == Some(pid)
                 && c.state.dispatch_step() == Some(dispatch_step)
         })
     }
@@ -403,7 +431,10 @@ impl ConnectionRegistry {
         &mut self,
         conn: ids::ConnectionId,
     ) -> Option<dependence::AccessFootprint> {
-        self.conns.get_mut(&conn)?.tx_locks.take()
+        match &mut self.conns.get_mut(&conn)?.state {
+            ConnState::Live { tx_locks, .. } => tx_locks.take(),
+            ConnState::Terminating => None,
+        }
     }
 
     pub(super) fn set_tx_locks(
@@ -411,25 +442,34 @@ impl ConnectionRegistry {
         conn: ids::ConnectionId,
         locks: Option<dependence::AccessFootprint>,
     ) {
-        if let Some(slot) = self.conns.get_mut(&conn) {
-            slot.tx_locks = locks;
+        if let Some(slot) = self.conns.get_mut(&conn)
+            && let ConnState::Live { tx_locks, .. } = &mut slot.state
+        {
+            *tx_locks = locks;
         }
     }
 
     pub(super) fn mark_done_pending(&mut self, worker: ids::WorkerId) {
-        self.workers.entry(worker).or_default().done_pending = true;
+        self.workers.entry(worker).or_default().intent = WorkerIntent::DonePending;
     }
 
     pub(super) fn is_done_pending(&self, worker: ids::WorkerId) -> bool {
         self.workers
             .get(&worker)
-            .is_some_and(|slot| slot.done_pending)
+            .is_some_and(|slot| matches!(slot.intent, WorkerIntent::DonePending))
     }
 
     pub(super) fn take_done_pending(&mut self, worker: ids::WorkerId) -> bool {
-        self.workers
-            .get_mut(&worker)
-            .is_some_and(|slot| std::mem::take(&mut slot.done_pending))
+        let Some(slot) = self.workers.get_mut(&worker) else {
+            return false;
+        };
+
+        if matches!(slot.intent, WorkerIntent::DonePending) {
+            slot.intent = WorkerIntent::Active;
+            return true;
+        }
+
+        false
     }
 
     pub(super) fn enqueue_waiter(
@@ -444,44 +484,44 @@ impl ConnectionRegistry {
                 return Err(reply);
             };
 
-            if slot.worker != worker || slot.state.is_terminating() {
+            let ConnState::Live { pid: existing, .. } = &slot.state else {
+                return Err(reply);
+            };
+
+            if slot.worker != worker {
                 return Err(reply);
             }
 
-            pid.filter(|_| slot.pid.is_none())
+            pid.filter(|_| existing.is_none())
         };
 
         if let Some(backend_pid) = needs_pid_update {
             if let Some(prev_conn) = self.pid_index.insert(backend_pid, conn)
                 && prev_conn != conn
                 && let Some(prev_slot) = self.conns.get_mut(&prev_conn)
+                && let ConnState::Live { pid: prev_pid, .. } = &mut prev_slot.state
             {
-                prev_slot.pid = None;
+                *prev_pid = None;
             }
-            if let Some(slot) = self.conns.get_mut(&conn) {
-                slot.pid = Some(backend_pid);
+            if let Some(slot) = self.conns.get_mut(&conn)
+                && let ConnState::Live { pid: slot_pid, .. } = &mut slot.state
+            {
+                *slot_pid = Some(backend_pid);
             }
         }
 
-        let old_reply = self
-            .conns
-            .get_mut(&conn)
-            .and_then(|slot| slot.state.set_waiter(reply));
-
+        let queue = &mut self.workers.entry(worker).or_default().waiter_queue;
         // If the connection was somehow already waiting, fail the previous reply rather than
         // leaking a duplicate queue entry.
-        if let Some(old_reply) = old_reply {
+        if let Some(pos) = queue.iter().position(|(queued, _)| *queued == conn)
+            && let Some((_old_conn, old_reply)) = queue.remove(pos)
+        {
             let _ = old_reply.send(Err(error::ProxyError::SessionClosed {
                 detail: "replaced by newer step request on same connection",
             }));
-            self.remove_from_waiter_queue(worker, conn);
         }
 
-        self.workers
-            .entry(worker)
-            .or_default()
-            .waiter_queue
-            .push_back(conn);
+        queue.push_back((conn, reply));
 
         Ok(())
     }
@@ -492,12 +532,8 @@ impl ConnectionRegistry {
     ) -> Option<(ids::ConnectionId, StepGrantReply)> {
         let queue = &mut self.workers.get_mut(&worker)?.waiter_queue;
 
-        while let Some(conn) = queue.pop_front() {
-            let Some(slot) = self.conns.get_mut(&conn) else {
-                continue;
-            };
-
-            if let Some(reply) = slot.state.take_waiter() {
+        while let Some((conn, reply)) = queue.pop_front() {
+            if self.conns.get(&conn).is_some_and(|c| c.state.is_live()) {
                 return Some((conn, reply));
             }
         }
@@ -506,32 +542,35 @@ impl ConnectionRegistry {
     }
 
     pub(super) fn mark_active(&mut self, conn: ids::ConnectionId, step: ids::StepIndex) {
-        if let Some(slot) = self.conns.get_mut(&conn) {
+        if let Some(slot) = self.conns.get_mut(&conn)
+            && let ConnState::Live { turn, .. } = &mut slot.state
+        {
             debug_assert!(
-                !slot.state.holds_step(),
+                !turn.holds_step(),
                 "cannot grant new step {step} on connection {conn} already holding a step"
             );
-            if slot.state.holds_step() {
+            if turn.holds_step() {
                 return;
             }
-            let next_waiter = slot.state.take_waiter();
-            slot.state = ConnState::Active { step, next_waiter };
+            *turn = ConnTurn::HoldingStep {
+                step,
+                phase: ActivePhase::Active,
+            };
         }
     }
 
     pub(super) fn mark_capturing_locks(&mut self, conn: ids::ConnectionId) {
         if let Some(slot) = self.conns.get_mut(&conn)
-            && matches!(
-                slot.state,
-                ConnState::Active { .. } | ConnState::Blocked { .. }
-            )
+            && let ConnState::Live {
+                turn:
+                    ConnTurn::HoldingStep {
+                        phase: phase @ (ActivePhase::Active | ActivePhase::Blocked),
+                        ..
+                    },
+                ..
+            } = &mut slot.state
         {
-            let old = std::mem::replace(&mut slot.state, ConnState::Idle);
-            if let ConnState::Active { step, next_waiter }
-            | ConnState::Blocked { step, next_waiter } = old
-            {
-                slot.state = ConnState::CapturingLocks { step, next_waiter };
-            }
+            *phase = ActivePhase::CapturingLocks;
         }
     }
 
@@ -542,12 +581,16 @@ impl ConnectionRegistry {
 
         for &conn in &slot.connections {
             if let Some(c) = self.conns.get_mut(&conn)
-                && matches!(c.state, ConnState::Active { .. })
+                && let ConnState::Live {
+                    turn:
+                        ConnTurn::HoldingStep {
+                            phase: phase @ ActivePhase::Active,
+                            ..
+                        },
+                    ..
+                } = &mut c.state
             {
-                let old = std::mem::replace(&mut c.state, ConnState::Idle);
-                if let ConnState::Active { step, next_waiter } = old {
-                    c.state = ConnState::Blocked { step, next_waiter };
-                }
+                *phase = ActivePhase::Blocked;
             }
         }
     }
@@ -559,12 +602,16 @@ impl ConnectionRegistry {
 
         for &conn in &slot.connections {
             if let Some(c) = self.conns.get_mut(&conn)
-                && matches!(c.state, ConnState::Blocked { .. })
+                && let ConnState::Live {
+                    turn:
+                        ConnTurn::HoldingStep {
+                            phase: phase @ ActivePhase::Blocked,
+                            ..
+                        },
+                    ..
+                } = &mut c.state
             {
-                let old = std::mem::replace(&mut c.state, ConnState::Idle);
-                if let ConnState::Blocked { step, next_waiter } = old {
-                    c.state = ConnState::Active { step, next_waiter };
-                }
+                *phase = ActivePhase::Active;
             }
         }
     }
@@ -598,25 +645,20 @@ impl ConnectionRegistry {
             return (false, self.has_live_connections(worker));
         };
 
-        let was_active = slot.state.holds_step();
-        if let Some(old_reply) = slot.state.take_waiter() {
-            let _ = old_reply.send(Err(error::ProxyError::BrokerClosed));
-            self.remove_from_waiter_queue(worker, conn);
-        }
-
-        if let Some(pid) = self.conns.get(&conn).and_then(|c| c.pid)
-            && self.pid_index.get(&pid) == Some(&conn)
-        {
-            self.pid_index.remove(&pid);
-        }
-
-        if let Some(slot) = self.conns.get_mut(&conn) {
-            if !slot.state.is_terminating() {
-                slot.state = ConnState::Terminating;
+        let was_active = match std::mem::replace(&mut slot.state, ConnState::Terminating) {
+            ConnState::Live { pid, turn, .. } => {
                 self.active_teardowns = self.active_teardowns.saturating_add(1);
+                if let Some(backend_pid) = pid
+                    && self.pid_index.get(&backend_pid) == Some(&conn)
+                {
+                    self.pid_index.remove(&backend_pid);
+                }
+                turn.holds_step()
             }
-            slot.tx_locks = None;
-        }
+            ConnState::Terminating => false,
+        };
+
+        self.fail_queued_waiters_for_conn(worker, conn, || error::ProxyError::BrokerClosed);
 
         let has_live_siblings = self.has_live_connections(worker);
 
@@ -655,50 +697,31 @@ impl ConnectionRegistry {
     ) -> Option<ConnectionSlot> {
         let removed = self.conns.remove(&conn)?;
 
-        if removed.state.is_terminating() {
-            self.active_teardowns = self.active_teardowns.saturating_sub(1);
-        }
-
-        if let Some(pid) = removed.pid
-            && self.pid_index.get(&pid) == Some(&conn)
-        {
-            self.pid_index.remove(&pid);
+        match &removed.state {
+            ConnState::Live { pid, .. } => {
+                if let Some(backend_pid) = pid
+                    && self.pid_index.get(backend_pid) == Some(&conn)
+                {
+                    self.pid_index.remove(backend_pid);
+                }
+            }
+            ConnState::Terminating => {
+                self.active_teardowns = self.active_teardowns.saturating_sub(1);
+            }
         }
 
         if let Some(w_slot) = self.workers.get_mut(&worker) {
             w_slot.connections.remove(&conn);
-            w_slot.waiter_queue.retain(|&c| c != conn);
+            w_slot.waiter_queue.retain(|(c, _)| *c != conn);
         }
 
         Some(removed)
     }
 
     pub(super) fn prune_closed_waiters(&mut self) {
-        let mut dropped = Vec::new();
-
-        for (&worker, slot) in &mut self.workers {
-            let mut idx = 0;
-
-            while idx < slot.waiter_queue.len() {
-                let conn = slot.waiter_queue[idx];
-                let is_closed = self
-                    .conns
-                    .get(&conn)
-                    .is_none_or(|c| c.state.waiter_is_closed());
-
-                if is_closed {
-                    slot.waiter_queue.remove(idx);
-                    dropped.push((worker, conn));
-                } else {
-                    idx += 1;
-                }
-            }
-        }
-
-        for (_worker, conn) in dropped {
-            if let Some(c) = self.conns.get_mut(&conn) {
-                let _ = c.state.take_waiter();
-            }
+        for slot in self.workers.values_mut() {
+            slot.waiter_queue
+                .retain(|(conn, reply)| !reply.is_closed() && self.conns.contains_key(conn));
         }
     }
 
@@ -757,9 +780,25 @@ impl ConnectionRegistry {
         }
     }
 
-    fn remove_from_waiter_queue(&mut self, worker: ids::WorkerId, conn: ids::ConnectionId) {
-        if let Some(slot) = self.workers.get_mut(&worker) {
-            slot.waiter_queue.retain(|&c| c != conn);
+    fn fail_queued_waiters_for_conn(
+        &mut self,
+        worker: ids::WorkerId,
+        conn: ids::ConnectionId,
+        mut make_err: impl FnMut() -> error::ProxyError,
+    ) {
+        let Some(slot) = self.workers.get_mut(&worker) else {
+            return;
+        };
+
+        let mut idx = 0;
+        while idx < slot.waiter_queue.len() {
+            if slot.waiter_queue[idx].0 == conn
+                && let Some((_c, reply)) = slot.waiter_queue.remove(idx)
+            {
+                let _ = reply.send(Err(make_err()));
+            } else {
+                idx += 1;
+            }
         }
     }
 
@@ -776,9 +815,7 @@ impl ConnectionRegistry {
                 slot.worker
             );
 
-            if !slot.state.is_terminating()
-                && let Some(pid) = slot.pid
-            {
+            if let Some(pid) = slot.state.live_pid() {
                 debug_assert_eq!(
                     self.pid_index.get(&pid),
                     Some(&conn),
@@ -793,13 +830,13 @@ impl ConnectionRegistry {
                 continue;
             };
             debug_assert_eq!(
-                slot.pid,
+                slot.state.live_pid(),
                 Some(pid),
-                "pid_index entry {pid} -> {conn} disagrees with slot.pid {:?}",
-                slot.pid
+                "pid_index entry {pid} -> {conn} disagrees with live_pid {:?}",
+                slot.state.live_pid()
             );
             debug_assert!(
-                !slot.state.is_terminating(),
+                slot.state.is_live(),
                 "terminating connection {conn} must not remain in pid_index"
             );
         }
@@ -814,19 +851,19 @@ impl ConnectionRegistry {
             }
 
             let mut seen_queued = BTreeSet::new();
-            for &conn in &w_slot.waiter_queue {
+            for (conn, _reply) in &w_slot.waiter_queue {
                 debug_assert!(
-                    seen_queued.insert(conn),
+                    seen_queued.insert(*conn),
                     "duplicate waiter {conn} in worker {worker} queue"
                 );
-                let Some(slot) = self.conns.get(&conn) else {
+                let Some(slot) = self.conns.get(conn) else {
                     debug_assert!(false, "waiter queue must reference existing slot");
                     continue;
                 };
                 debug_assert_eq!(slot.worker, worker);
                 debug_assert!(
-                    slot.state.is_waiting(),
-                    "queued connection {conn} must be in Waiting state"
+                    slot.state.is_live(),
+                    "queued connection {conn} must be in Live state"
                 );
             }
         }

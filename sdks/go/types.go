@@ -14,6 +14,9 @@ func parsePortNumber(raw string, allowZero bool, sentinel error, context string)
 	if raw == "" {
 		return 0, fmt.Errorf("%w: invalid TCP port %q in %q", sentinel, raw, context)
 	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, fmt.Errorf("%w: invalid TCP port %q in %q (leading zeros not allowed)", sentinel, raw, context)
+	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < '0' || raw[i] > '9' {
 			return 0, fmt.Errorf("%w: invalid TCP port %q in %q", sentinel, raw, context)
@@ -82,6 +85,32 @@ func parseHostPortInternal(raw string, defaultPort uint16, hasDefault, allowZero
 		return HostPort{}, fmt.Errorf("%w: invalid IPv6 brackets in %q", sentinel, context)
 	}
 	return HostPort{host: host, port: port}, nil
+}
+
+// listenAddr is an immutable validated TCP listen address allowing port 0 for OS assignment.
+type listenAddr struct {
+	host string
+	port uint16
+}
+
+func parseListenAddr(raw string) (listenAddr, error) {
+	hp, err := parseHostPortInternal(raw, 0, false, true, ErrInvalidHostPort, raw)
+	if err != nil {
+		return listenAddr{}, err
+	}
+	return listenAddr{host: hp.host, port: hp.port}, nil
+}
+
+func (a listenAddr) isZero() bool { return a.host == "" }
+
+func (a listenAddr) String() string {
+	if a.isZero() {
+		return ""
+	}
+	if strings.ContainsRune(a.host, ':') {
+		return fmt.Sprintf("[%s]:%d", a.host, a.port)
+	}
+	return fmt.Sprintf("%s:%d", a.host, a.port)
 }
 
 // HostPort is an immutable validated TCP host and port pair (port 1..=65535).
@@ -287,6 +316,9 @@ func ParseWorkerID(raw string) (WorkerID, error) {
 	if raw == "" {
 		return 0, fmt.Errorf("%w: worker ID must not be empty", ErrInvalidWorkerID)
 	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, fmt.Errorf("%w: %q must not have leading zeros", ErrInvalidWorkerID, raw)
+	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < '0' || raw[i] > '9' {
 			return 0, fmt.Errorf("%w: %q must contain only ASCII digits", ErrInvalidWorkerID, raw)
@@ -366,10 +398,9 @@ func NewChoiceRange(start, stop int) (int, ChoiceDomain, error) {
 }
 
 // WorkerFilter represents the active worker subset parsed from PGSIM_WORKERS.
-// The zero value allows all workers.
+// The zero value (allowed == nil) permits all workers; a non-nil allowed map is always non-empty.
 type WorkerFilter struct {
-	restricted bool
-	allowed    map[WorkerID]struct{}
+	allowed map[WorkerID]struct{}
 }
 
 // ParseWorkerFilter parses a set PGSIM_WORKERS string matching spec/vectors/env-parse.json.
@@ -390,7 +421,7 @@ func ParseWorkerFilter(raw string) (WorkerFilter, error) {
 		}
 		allowed[id] = struct{}{}
 	}
-	return WorkerFilter{restricted: true, allowed: allowed}, nil
+	return WorkerFilter{allowed: allowed}, nil
 }
 
 // ParseWorkerFilterEnv distinguishes an unset PGSIM_WORKERS (allows all workers) from set values.
@@ -404,7 +435,7 @@ func ParseWorkerFilterEnv(lookup func(string) (string, bool)) (WorkerFilter, err
 
 // Allows reports whether id is included in this filter.
 func (f WorkerFilter) Allows(id WorkerID) bool {
-	if !f.restricted {
+	if f.allowed == nil {
 		return true
 	}
 	_, ok := f.allowed[id]
@@ -412,11 +443,11 @@ func (f WorkerFilter) Allows(id WorkerID) bool {
 }
 
 // IsAll reports whether the filter permits all workers (PGSIM_WORKERS was unset).
-func (f WorkerFilter) IsAll() bool { return !f.restricted }
+func (f WorkerFilter) IsAll() bool { return f.allowed == nil }
 
 // IDs returns a sorted defensive copy of allowed worker IDs, or nil when IsAll is true.
 func (f WorkerFilter) IDs() []WorkerID {
-	if !f.restricted {
+	if f.allowed == nil {
 		return nil
 	}
 	ids := make([]WorkerID, 0, len(f.allowed))

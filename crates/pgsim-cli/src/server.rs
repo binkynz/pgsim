@@ -80,6 +80,7 @@ impl ServerRunConfig {
         self,
         sched_policy: P,
         fault_injector: F,
+        choice_oracle: Option<Box<dyn choice::ChoiceOracle + Send>>,
     ) -> Result<ExitCode, error::CliError>
     where
         P: policy::Policy + Send + 'static,
@@ -87,7 +88,7 @@ impl ServerRunConfig {
     {
         let started = Instant::now();
         let (mut running, rpc_addr) =
-            start_proxy_runtime(&self.start, sched_policy, fault_injector, None).await?;
+            start_proxy_runtime(&self.start, sched_policy, fault_injector, choice_oracle).await?;
         let ready = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Ready {
             protocol_version: rpc::PROTOCOL_VERSION,
             pgsim_version: env!("CARGO_PKG_VERSION").to_owned(),

@@ -2,13 +2,34 @@
 
 use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use pgsim::{
     core::{choice, ids, policy::dpor},
     explore,
 };
 
 use crate::{args, error, harness, output, trace_io};
+
+/// CLI flag selecting how `pgsim explore` handles `ScheduleDiverged` during DPOR exploration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum ExploreDivergenceArg {
+    /// Abort exploration immediately on the first schedule divergence.
+    #[default]
+    FailFast,
+    /// Record the branch as diverged and continue exploring remaining DPOR branches.
+    SkipAndContinue,
+}
+
+impl ExploreDivergenceArg {
+    /// Converts this CLI flag value into an [`explore::DivergencePolicy`].
+    pub(crate) const fn to_divergence_policy(self) -> explore::DivergencePolicy {
+        match self {
+            Self::FailFast => explore::DivergencePolicy::FailFast,
+            Self::SkipAndContinue => explore::DivergencePolicy::SkipAndContinue,
+        }
+    }
+}
 
 /// Arguments for `pgsim explore`.
 #[derive(Debug, Args)]
@@ -28,6 +49,9 @@ pub(crate) struct ExploreCmd {
     /// Maximum scheduling steps permitted per DPOR execution (must be >= 1).
     #[arg(long, default_value_t = dpor::DEFAULT_MAX_DPOR_STEPS)]
     pub(crate) max_steps: NonZeroUsize,
+    /// Behavior when a DPOR execution diverges from its forced prefix.
+    #[arg(long, value_enum, default_value_t = ExploreDivergenceArg::FailFast)]
+    pub(crate) divergence: ExploreDivergenceArg,
     /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--json`, `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
@@ -42,17 +66,18 @@ impl ExploreCmd {
     ) -> Result<ExitCode, error::CliError> {
         let _ = self.harness.json;
         let started = Instant::now();
-        let upstream = self.harness.upstream.clone();
+        let (command, upstream_ep, reset_sql, trace_out) = self.harness.parse_command()?;
+        let upstream = upstream_ep.clone();
         let choice_bounds = choice::ChoiceBounds::new(self.max_choice_depth, self.max_choice_runs);
         let dpor_cfg = dpor::DporConfig::new(self.max_dpor_runs)
             .with_max_preemptions(self.max_preemptions.map(ids::PreemptionBound))
             .with_max_steps(self.max_steps);
         let ext_harness =
-            harness::ExternalHarness::new(self.harness.command, self.harness.upstream)?
-                .with_reset_sql(self.harness.reset_sql);
+            harness::ExternalHarness::new(command, upstream_ep).with_reset_sql(reset_sql);
         let session = harness::HarnessSession::new(ext_harness);
         let explorer = explore::BoundedExhaustiveRunner::new(
-            explore::BoundedExhaustiveConfig::new(choice_bounds, dpor_cfg),
+            explore::BoundedExhaustiveConfig::new(choice_bounds, dpor_cfg)
+                .with_divergence_policy(self.divergence.to_divergence_policy()),
         );
 
         let result = explorer
@@ -73,7 +98,7 @@ impl ExploreCmd {
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            self.harness.trace_out.as_deref(),
+            trace_out.as_deref(),
             &upstream,
             &explore_outcome,
             failure_diag,
@@ -86,91 +111,127 @@ impl ExploreCmd {
         trace_out: Option<&Path>,
         upstream: &pgsim_proxy::config::UpstreamEndpoint,
         explore_outcome: &explore::BoundedExhaustiveOutcome,
-        failure_diag: output::HarnessDiagnosticsJson,
-    ) -> Result<ExitCode, error::CliError> {
-        let (written_trace, exit_code) = match explore_outcome {
-            explore::BoundedExhaustiveOutcome::FailureFound { outcome, .. } => (
-                trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?,
-                ExitCode::from(error::EXIT_DOMAIN_FAILURE),
-            ),
-            explore::BoundedExhaustiveOutcome::AllPassed { .. } => (None, ExitCode::SUCCESS),
-            _ => return Err(error::CliError::UnexpectedOutcome { command: "explore" }),
-        };
-
-        let next_commands = written_trace
-            .as_deref()
-            .map(|path| output::NextCommandsJson::for_trace(path, upstream));
-        let payload =
-            Self::build_json_dto(explore_outcome, written_trace, failure_diag, next_commands);
-        let outcome_label = payload.status.clone();
-        let envelope = output::CommandEnvelope::new("explore", outcome_label, elapsed, payload);
-
-        formatting.write(&envelope)?;
-
-        Ok(exit_code)
-    }
-
-    fn build_json_dto(
-        explore_outcome: &explore::BoundedExhaustiveOutcome,
-        trace_out: Option<String>,
         harness: output::HarnessDiagnosticsJson,
-        next_commands: Option<output::NextCommandsJson>,
-    ) -> output::ExploreOutputJson {
-        match explore_outcome {
+    ) -> Result<ExitCode, error::CliError> {
+        let (payload, exit_code) = match explore_outcome {
             explore::BoundedExhaustiveOutcome::AllPassed {
                 runs_executed,
                 pruned_branches,
                 diverged_branches,
-            } => output::ExploreOutputJson {
-                status: "all_passed".to_owned(),
-                runs_executed: *runs_executed,
-                pruned_branches: Some(*pruned_branches),
-                diverged_branches: Some(*diverged_branches),
-                run_index: None,
-                reason: None,
-                choices: Vec::new(),
-                trace_out,
-                observed_site_count: 0,
-                deadlocks: Vec::new(),
-                coverage_features: 0,
-                harness: output::HarnessDiagnosticsJson::default(),
-                next_commands: None,
-            },
+            } => (
+                output::ExploreOutputJson::AllPassed {
+                    runs_executed: *runs_executed,
+                    pruned_branches: *pruned_branches,
+                    diverged_branches: *diverged_branches,
+                    choices: Vec::new(),
+                    observed_site_count: 0,
+                    deadlocks: Vec::new(),
+                    coverage_features: 0,
+                },
+                ExitCode::SUCCESS,
+            ),
             explore::BoundedExhaustiveOutcome::FailureFound {
                 run_index,
                 choices,
                 outcome,
                 reason,
-            } => output::ExploreOutputJson {
-                status: "failure_found".to_owned(),
-                runs_executed: run_index.saturating_add(1),
-                pruned_branches: None,
-                diverged_branches: None,
-                run_index: Some(*run_index),
-                reason: Some(reason.clone()),
-                choices: choices.clone(),
-                trace_out,
-                observed_site_count: outcome.broker.observed_sites.len(),
-                deadlocks: outcome.broker.deadlocks.clone(),
-                coverage_features: outcome.broker.coverage.len(),
-                harness,
-                next_commands,
-            },
-            _ => output::ExploreOutputJson {
-                status: "unknown".to_owned(),
-                runs_executed: 0,
-                pruned_branches: None,
-                diverged_branches: None,
-                run_index: None,
-                reason: None,
-                choices: Vec::new(),
-                trace_out,
-                observed_site_count: 0,
-                deadlocks: Vec::new(),
-                coverage_features: 0,
-                harness,
-                next_commands,
-            },
+            } => {
+                let saved_trace = output::SavedTraceJson::from_optional(
+                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?,
+                    upstream,
+                );
+
+                (
+                    output::ExploreOutputJson::FailureFound {
+                        runs_executed: run_index.saturating_add(1),
+                        run_index: *run_index,
+                        reason: reason.clone(),
+                        choices: choices.clone(),
+                        observed_site_count: outcome.broker.observed_sites.len(),
+                        deadlocks: outcome.broker.deadlocks.clone(),
+                        coverage_features: outcome.broker.coverage.len(),
+                        harness,
+                        saved_trace,
+                    },
+                    ExitCode::from(error::EXIT_DOMAIN_FAILURE),
+                )
+            }
+            _ => return Err(error::CliError::UnexpectedOutcome { command: "explore" }),
+        };
+
+        let envelope =
+            output::CommandEnvelope::new("explore", payload.status_label(), elapsed, payload);
+
+        formatting.write(&envelope)?;
+
+        Ok(exit_code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Command};
+
+    const UPSTREAM: &str = "postgres://postgres@127.0.0.1:1/postgres";
+
+    fn parse_explore(extra: &[&str]) -> ExploreCmd {
+        let mut argv = vec!["pgsim", "explore", "--upstream", UPSTREAM];
+        argv.extend_from_slice(extra);
+        argv.extend_from_slice(&["--", "true"]);
+
+        let cli = Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            Command::Explore(cmd) => cmd,
+            other => panic!("expected Explore command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn divergence_flag_defaults_and_maps_all_variants() {
+        let default_cmd = parse_explore(&[]);
+        assert_eq!(default_cmd.divergence, ExploreDivergenceArg::FailFast);
+        assert_eq!(
+            default_cmd.divergence.to_divergence_policy(),
+            explore::DivergencePolicy::FailFast
+        );
+
+        let fail_fast = parse_explore(&["--divergence", "fail_fast"]);
+        assert_eq!(fail_fast.divergence, ExploreDivergenceArg::FailFast);
+        assert_eq!(
+            fail_fast.divergence.to_divergence_policy(),
+            explore::DivergencePolicy::FailFast
+        );
+
+        let skip = parse_explore(&["--divergence", "skip_and_continue"]);
+        assert_eq!(skip.divergence, ExploreDivergenceArg::SkipAndContinue);
+        assert_eq!(
+            skip.divergence.to_divergence_policy(),
+            explore::DivergencePolicy::SkipAndContinue
+        );
+    }
+
+    #[test]
+    fn divergence_flag_rejects_unknown_value() {
+        let err = Cli::try_parse_from([
+            "pgsim",
+            "explore",
+            "--upstream",
+            UPSTREAM,
+            "--divergence",
+            "ignore",
+            "--",
+            "true",
+        ])
+        .unwrap_err()
+        .to_string()
+        .to_ascii_lowercase();
+
+        assert!(
+            err.contains("divergence") && err.contains("ignore"),
+            "unexpected parse error:\n{err}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     str::FromStr,
     time::Duration,
 };
@@ -143,15 +143,264 @@ impl ProxyConfig {
     }
 }
 
+/// Whether credential passwords are emitted verbatim or replaced with `***`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactMode {
+    Verbatim,
+    Redact,
+}
+
+/// Parsed authority userinfo (`user[:password]`) stored once at parse time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserInfo {
+    user: String,
+    password: Option<String>,
+}
+
+impl UserInfo {
+    fn parse(raw: &str) -> Self {
+        match raw.split_once(':') {
+            Some((user, password)) => Self {
+                user: user.to_owned(),
+                password: Some(password.to_owned()),
+            },
+            None => Self {
+                user: raw.to_owned(),
+                password: None,
+            },
+        }
+    }
+
+    fn user(&self) -> Option<&str> {
+        (!self.user.is_empty()).then_some(self.user.as_str())
+    }
+
+    fn fmt_with_mode(&self, f: &mut fmt::Formatter<'_>, mode: RedactMode) -> fmt::Result {
+        f.write_str(&self.user)?;
+
+        if let Some(password) = self.password.as_deref() {
+            match mode {
+                RedactMode::Verbatim => write!(f, ":{password}")?,
+                RedactMode::Redact => f.write_str(":***")?,
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Parsed TCP host preserving bracket semantics for IPv6 literals without re-scanning for `:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TcpHost {
+    /// Host originally wrapped in `[...]` or produced from [`IpAddr::V6`].
+    BracketedIpv6(String),
+    /// Hostname or IPv4 literal rendered without brackets.
+    Plain(String),
+}
+
+impl TcpHost {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::Plain(v4.to_string()),
+            IpAddr::V6(v6) => Self::BracketedIpv6(v6.to_string()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::BracketedIpv6(host) | Self::Plain(host) => host.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for TcpHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BracketedIpv6(host) => write!(f, "[{host}]"),
+            Self::Plain(host) => f.write_str(host),
+        }
+    }
+}
+
+/// Discriminated endpoint target eliminating the empty-string Unix-socket sentinel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndpointTarget {
+    Tcp { host: TcpHost, port: u16 },
+    UnixSocket,
+}
+
+impl EndpointTarget {
+    fn from_socket_addr(addr: SocketAddr) -> Self {
+        Self::Tcp {
+            host: TcpHost::from_ip(addr.ip()),
+            port: addr.port(),
+        }
+    }
+
+    fn host(&self) -> &str {
+        match self {
+            Self::Tcp { host, .. } => host.as_str(),
+            Self::UnixSocket => "",
+        }
+    }
+
+    const fn port(&self) -> u16 {
+        match self {
+            Self::Tcp { port, .. } => *port,
+            Self::UnixSocket => DEFAULT_POSTGRES_PORT,
+        }
+    }
+}
+
+/// Single parsed `key` or `key=value` query pair retaining percent-encoded wire form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryParam {
+    key: String,
+    value: Option<String>,
+}
+
+impl QueryParam {
+    fn parse(pair: &str) -> Self {
+        match pair.split_once('=') {
+            Some((k, v)) => Self {
+                key: k.to_owned(),
+                value: Some(v.to_owned()),
+            },
+            None => Self {
+                key: pair.to_owned(),
+                value: None,
+            },
+        }
+    }
+}
+
+impl fmt::Display for QueryParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.key)?;
+
+        if let Some(value) = self.value.as_deref() {
+            write!(f, "={value}")?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Parsed query string maintaining insertion order across mutations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct QueryParams(Vec<QueryParam>);
+
+impl QueryParams {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(q) = raw else {
+            return Self::default();
+        };
+
+        let params = q
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(QueryParam::parse)
+            .collect();
+
+        Self(params)
+    }
+
+    fn has_non_empty_host(&self) -> bool {
+        self.0
+            .iter()
+            .any(|p| p.key == "host" && p.value.as_deref().is_some_and(|val| !val.is_empty()))
+    }
+
+    fn set(&mut self, key: String, value: String) {
+        self.0.retain(|p| p.key != key);
+        self.0.push(QueryParam {
+            key,
+            value: Some(value),
+        });
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.0.retain(|p| p.key != key);
+    }
+
+    fn append_option(&mut self, option: &str) {
+        let mut kept = Vec::with_capacity(self.0.len());
+        let mut options: Vec<String> = Vec::new();
+        let mut options_pos = None;
+
+        for param in self.0.drain(..) {
+            if param.key == "options" {
+                if options_pos.is_none() {
+                    options_pos = Some(kept.len());
+                }
+
+                if let Some(val) = param.value
+                    && !val.is_empty()
+                {
+                    options.push(val);
+                }
+
+                continue;
+            }
+
+            kept.push(param);
+        }
+
+        if !option.is_empty() {
+            options.push(percent_encode_option_value(option));
+        }
+
+        if !options.is_empty() {
+            let merged = QueryParam {
+                key: "options".to_owned(),
+                value: Some(options.join("%20")),
+            };
+
+            match options_pos {
+                Some(pos) => kept.insert(pos, merged),
+                None => kept.push(merged),
+            }
+        }
+
+        self.0 = kept;
+    }
+}
+
+impl fmt::Display for QueryParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+
+        f.write_str("?")?;
+
+        for (idx, param) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str("&")?;
+            }
+            write!(f, "{param}")?;
+        }
+
+        Ok(())
+    }
+}
+
+struct RedactedEndpoint<'a>(&'a UpstreamEndpoint);
+
+impl fmt::Display for RedactedEndpoint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt_with_mode(f, RedactMode::Redact)
+    }
+}
+
 /// Parsed upstream PostgreSQL connection endpoint preserving structured URL components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamEndpoint {
     scheme: PgScheme,
-    userinfo: Option<String>,
-    host: String,
-    port: u16,
+    userinfo: Option<UserInfo>,
+    target: EndpointTarget,
     path: String,
-    query: Option<String>,
+    query: QueryParams,
 }
 
 impl UpstreamEndpoint {
@@ -177,10 +426,11 @@ impl UpstreamEndpoint {
             None => (rest, None),
         };
 
-        let (before_query, query) = match before_fragment.split_once('?') {
-            Some((b, q)) => (b, Some(q.to_owned())),
+        let (before_query, raw_query) = match before_fragment.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
             None => (before_fragment, None),
         };
+        let query = QueryParams::parse(raw_query);
 
         let (authority, path) = match before_query.split_once('/') {
             Some((a, p)) => (a, format!("/{p}")),
@@ -188,18 +438,16 @@ impl UpstreamEndpoint {
         };
 
         let (userinfo, host_port) = match authority.rsplit_once('@') {
-            Some((u, hp)) => (Some(u.to_owned()), hp),
+            Some((u, hp)) => (Some(UserInfo::parse(u)), hp),
             None => (None, authority),
         };
 
-        let has_unix_host = query.as_deref().is_some_and(has_non_empty_host_param);
-        let (host, port) = Self::parse_host_port(host_port, url, has_unix_host)?;
+        let target = Self::parse_target(host_port, url, query.has_non_empty_host())?;
 
         Ok(Self {
             scheme,
             userinfo,
-            host,
-            port,
+            target,
             path,
             query,
         })
@@ -211,25 +459,22 @@ impl UpstreamEndpoint {
         self.scheme
     }
 
-    /// Returns the parsed host string (without IPv6 brackets).
+    /// Returns the parsed host string (without IPv6 brackets), or `""` for Unix-socket URLs.
     #[must_use]
     pub fn host(&self) -> &str {
-        &self.host
+        self.target.host()
     }
 
     /// Returns the TCP port (defaults to [`DEFAULT_POSTGRES_PORT`]).
     #[must_use]
     pub const fn port(&self) -> u16 {
-        self.port
+        self.target.port()
     }
 
     /// Returns the user component from the URL authority, if present.
     #[must_use]
     pub fn user(&self) -> Option<&str> {
-        let userinfo = self.userinfo.as_deref()?;
-        let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
-
-        (!user.is_empty()).then_some(user)
+        self.userinfo.as_ref().and_then(UserInfo::user)
     }
 
     /// Returns the raw (still percent-encoded) database path segment from the URL with any
@@ -244,7 +489,7 @@ impl UpstreamEndpoint {
     /// Formats this endpoint with any password component in `userinfo` replaced by `***`.
     #[must_use]
     pub fn redacted_url(&self) -> String {
-        redact_url_credentials(&self.to_string())
+        RedactedEndpoint(self).to_string()
     }
 
     /// Resolves the parsed host and port to a [`SocketAddr`].
@@ -254,14 +499,14 @@ impl UpstreamEndpoint {
     /// Returns [`error::ProxyError::Io`] or [`error::ProxyError::InvalidUpstreamUrl`] if the URL
     /// targets a Unix socket without a TCP host or DNS resolution fails / yields no addresses.
     pub fn tcp_addr(&self) -> Result<SocketAddr, error::ProxyError> {
-        if self.host.is_empty() {
+        let EndpointTarget::Tcp { host, port } = &self.target else {
             return Err(error::ProxyError::InvalidUpstreamUrl {
                 url: self.redacted_url(),
                 reason: "Unix socket URL has no TCP host",
             });
-        }
+        };
 
-        (self.host.as_str(), self.port)
+        (host.as_str(), *port)
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| error::ProxyError::InvalidUpstreamUrl {
@@ -277,14 +522,14 @@ impl UpstreamEndpoint {
     /// Returns [`error::ProxyError::Io`] or [`error::ProxyError::InvalidUpstreamUrl`] if the URL
     /// targets a Unix socket without a TCP host or DNS resolution fails / yields no addresses.
     pub async fn resolve_tcp_addr(&self) -> Result<SocketAddr, error::ProxyError> {
-        if self.host.is_empty() {
+        let EndpointTarget::Tcp { host, port } = &self.target else {
             return Err(error::ProxyError::InvalidUpstreamUrl {
                 url: self.redacted_url(),
                 reason: "Unix socket URL has no TCP host",
             });
-        }
+        };
 
-        tokio::net::lookup_host((self.host.as_str(), self.port))
+        tokio::net::lookup_host((host.as_str(), *port))
             .await?
             .next()
             .ok_or_else(|| error::ProxyError::InvalidUpstreamUrl {
@@ -306,79 +551,21 @@ impl UpstreamEndpoint {
     /// Returns a copy with query parameter `key=value` set or replaced.
     #[must_use]
     pub fn with_query_param(&self, key: &str, value: &str) -> Self {
-        let encoded_key = percent_encode_query_key(key);
-        let encoded_value = percent_encode_query_value(value);
-        let mut params = Vec::new();
-
-        if let Some(q) = self.query.as_deref() {
-            for pair in q.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-
-                let existing_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-                if existing_key == encoded_key {
-                    continue;
-                }
-
-                params.push(pair.to_owned());
-            }
-        }
-
-        params.push(format!("{encoded_key}={encoded_value}"));
-
         let mut copy = self.clone();
 
-        copy.query = Some(params.join("&"));
+        copy.query.set(
+            percent_encode_query_key(key),
+            percent_encode_query_value(value),
+        );
         copy
     }
 
     /// Returns a copy with a PostgreSQL `options` flag appended, preserving existing options.
     #[must_use]
     pub fn append_option(&self, option: &str) -> Self {
-        let mut params = Vec::new();
-        let mut options: Vec<String> = Vec::new();
-        let mut options_pos = None;
-
-        if let Some(q) = self.query.as_deref() {
-            for pair in q.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-
-                let (existing_key, existing_val) = pair.split_once('=').unwrap_or((pair, ""));
-                if existing_key == "options" {
-                    if options_pos.is_none() {
-                        options_pos = Some(params.len());
-                    }
-
-                    if !existing_val.is_empty() {
-                        options.push(existing_val.to_owned());
-                    }
-
-                    continue;
-                }
-
-                params.push(pair.to_owned());
-            }
-        }
-
-        if !option.is_empty() {
-            options.push(percent_encode_option_value(option));
-        }
-
-        if !options.is_empty() {
-            let merged = format!("options={}", options.join("%20"));
-
-            match options_pos {
-                Some(pos) => params.insert(pos, merged),
-                None => params.push(merged),
-            }
-        }
-
         let mut copy = self.clone();
 
-        copy.query = (!params.is_empty()).then(|| params.join("&"));
+        copy.query.append_option(option);
         copy
     }
 
@@ -388,13 +575,14 @@ impl UpstreamEndpoint {
         self.with_query_param("application_name", app_name)
     }
 
-    /// Returns a copy whose host and port are rewritten to `endpoint`.
+    /// Returns a copy whose host and port are rewritten to `endpoint`, stripping any conflicting
+    /// Unix-socket `host` query parameter.
     #[must_use]
     pub fn rewrite_endpoint(&self, endpoint: SocketAddr) -> Self {
         let mut copy = self.clone();
 
-        copy.host = endpoint.ip().to_string();
-        copy.port = endpoint.port();
+        copy.target = EndpointTarget::from_socket_addr(endpoint);
+        copy.query.remove("host");
         copy
     }
 
@@ -405,11 +593,27 @@ impl UpstreamEndpoint {
             .with_application_name(app_name)
     }
 
-    fn parse_host_port(
+    fn fmt_with_mode(&self, f: &mut fmt::Formatter<'_>, mode: RedactMode) -> fmt::Result {
+        write!(f, "{}://", self.scheme)?;
+
+        if let Some(userinfo) = self.userinfo.as_ref() {
+            userinfo.fmt_with_mode(f, mode)?;
+            f.write_str("@")?;
+        }
+
+        if let EndpointTarget::Tcp { host, port } = &self.target {
+            write!(f, "{host}:{port}")?;
+        }
+
+        f.write_str(&self.path)?;
+        write!(f, "{}", self.query)
+    }
+
+    fn parse_target(
         host_port: &str,
         url: &str,
         has_unix_host: bool,
-    ) -> Result<(String, u16), error::ProxyError> {
+    ) -> Result<EndpointTarget, error::ProxyError> {
         let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
             let (ipv6, after) =
                 bracketed
@@ -420,7 +624,7 @@ impl UpstreamEndpoint {
                     })?;
             let port = Self::parse_bracketed_port(after, url)?;
 
-            (ipv6.to_owned(), port)
+            (TcpHost::BracketedIpv6(ipv6.to_owned()), port)
         } else if let Some((h, p)) = host_port.rsplit_once(':') {
             if h.contains(':') {
                 return Err(error::ProxyError::InvalidUpstreamUrl {
@@ -431,19 +635,23 @@ impl UpstreamEndpoint {
 
             let port = Self::parse_port(p, url)?;
 
-            (h.to_owned(), port)
+            (TcpHost::Plain(h.to_owned()), port)
         } else {
-            (host_port.to_owned(), DEFAULT_POSTGRES_PORT)
+            (TcpHost::Plain(host_port.to_owned()), DEFAULT_POSTGRES_PORT)
         };
 
-        if host.is_empty() && !has_unix_host {
+        if host.as_str().is_empty() {
+            if has_unix_host {
+                return Ok(EndpointTarget::UnixSocket);
+            }
+
             return Err(error::ProxyError::InvalidUpstreamUrl {
                 url: redact_url_credentials(url),
                 reason: "missing host",
             });
         }
 
-        Ok((host, port))
+        Ok(EndpointTarget::Tcp { host, port })
     }
 
     fn parse_bracketed_port(after: &str, url: &str) -> Result<u16, error::ProxyError> {
@@ -469,13 +677,6 @@ impl UpstreamEndpoint {
                 reason: "invalid TCP port",
             })
     }
-}
-
-fn has_non_empty_host_param(query: &str) -> bool {
-    query.split('&').any(|pair| {
-        pair.strip_prefix("host=")
-            .is_some_and(|val| !val.is_empty())
-    })
 }
 
 /// Redacts any password in `scheme://user:password@host...` for safe error reporting.
@@ -544,29 +745,7 @@ impl FromStr for UpstreamEndpoint {
 
 impl fmt::Display for UpstreamEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://", self.scheme)?;
-
-        if let Some(u) = self.userinfo.as_deref() {
-            write!(f, "{u}@")?;
-        }
-
-        if !self.host.is_empty() {
-            if self.host.contains(':') {
-                write!(f, "[{}]:{}", self.host, self.port)?;
-            } else {
-                write!(f, "{}:{}", self.host, self.port)?;
-            }
-        }
-
-        f.write_str(&self.path)?;
-
-        if let Some(q) = self.query.as_deref()
-            && !q.is_empty()
-        {
-            write!(f, "?{q}")?;
-        }
-
-        Ok(())
+        self.fmt_with_mode(f, RedactMode::Verbatim)
     }
 }
 
@@ -727,5 +906,45 @@ mod tests {
             unix.tcp_addr(),
             Err(error::ProxyError::InvalidUpstreamUrl { .. })
         ));
+
+        let tcp_from_unix = unix.rewrite_endpoint("127.0.0.1:6432".parse().unwrap());
+        assert_eq!(tcp_from_unix.to_string(), "postgres://127.0.0.1:6432/app");
+        assert_eq!(
+            tcp_from_unix.tcp_addr().unwrap(),
+            "127.0.0.1:6432".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn upstream_endpoint_redacts_parsed_userinfo_variants() {
+        let with_pw =
+            UpstreamEndpoint::parse("postgres://alice:p:a:s:s@127.0.0.1:5432/db").unwrap();
+        assert_eq!(with_pw.user(), Some("alice"));
+        assert_eq!(
+            with_pw.redacted_url(),
+            "postgres://alice:***@127.0.0.1:5432/db"
+        );
+        assert_eq!(
+            with_pw.to_string(),
+            "postgres://alice:p:a:s:s@127.0.0.1:5432/db"
+        );
+
+        let empty_pw = UpstreamEndpoint::parse("postgres://alice:@127.0.0.1:5432/db").unwrap();
+        assert_eq!(empty_pw.user(), Some("alice"));
+        assert_eq!(
+            empty_pw.redacted_url(),
+            "postgres://alice:***@127.0.0.1:5432/db"
+        );
+
+        let no_pw = UpstreamEndpoint::parse("postgres://alice@127.0.0.1:5432/db").unwrap();
+        assert_eq!(no_pw.user(), Some("alice"));
+        assert_eq!(no_pw.redacted_url(), "postgres://alice@127.0.0.1:5432/db");
+
+        let empty_user = UpstreamEndpoint::parse("postgres://:secret@127.0.0.1:5432/db").unwrap();
+        assert_eq!(empty_user.user(), None);
+        assert_eq!(
+            empty_user.redacted_url(),
+            "postgres://:***@127.0.0.1:5432/db"
+        );
     }
 }

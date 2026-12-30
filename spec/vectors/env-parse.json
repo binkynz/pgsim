@@ -72,6 +72,11 @@
       "ok": false
     },
     {
+      "name": "leading_zero_worker",
+      "raw": "01",
+      "ok": false
+    },
+    {
       "name": "u32_overflow",
       "raw": "4294967296",
       "ok": false

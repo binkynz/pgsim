@@ -133,8 +133,6 @@ func TestLiveConformance(t *testing.T) {
 		t.Fatalf("failed to build harness binary: %v\n%s", err, out)
 	}
 
-	intPtr := func(v int) *int { return &v }
-
 	for _, scenario := range expectedScenarios {
 		for _, mode := range examples.Modes {
 			t.Run(scenario+"/"+mode, func(t *testing.T) {
@@ -175,28 +173,28 @@ func TestLiveConformance(t *testing.T) {
 						Upstream:      scopedURL,
 						Binary:        pgsimBin,
 						ResetSQL:      resetSQL,
-						MaxChoiceRuns: intPtr(1),
-						MaxDporRuns:   intPtr(16),
+						MaxChoiceRuns: pgsim.Ptr(1),
+						MaxDporRuns:   pgsim.Ptr(16),
 					})
 					if err != nil {
 						t.Fatalf("pgsim.Explore failed: %v", err)
 					}
 					ok, outcome, reason, raw = res.OK, res.Outcome, res.Reason, string(res.Raw)
 				} else {
-					faultKind := "read_only_transaction"
-					var siteKinds []string
+					faultKind := pgsim.FaultKindReadOnlyTransaction
+					var siteKinds []pgsim.SiteKind
 					switch scenario {
 					case "03-ambiguous-commit":
-						faultKind = "ambiguous_commit"
-						siteKinds = []string{"commit_boundary"}
+						faultKind = pgsim.FaultKindAmbiguousCommit
+						siteKinds = []pgsim.SiteKind{pgsim.SiteKindCommitBoundary}
 					case "04-timeout-recovery":
-						faultKind = "statement_timeout"
+						faultKind = pgsim.FaultKindStatementTimeout
 					}
 					res, err := pgsim.Sweep(ctx, harnessCmd, pgsim.SweepOptions{
 						Upstream:   scopedURL,
 						Binary:     pgsimBin,
 						ResetSQL:   resetSQL,
-						FaultKinds: []string{faultKind},
+						FaultKinds: []pgsim.FaultKind{faultKind},
 						SiteKinds:  siteKinds,
 					})
 					if err != nil {

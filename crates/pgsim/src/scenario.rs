@@ -2,27 +2,37 @@
 //! fuzzing, shrinking, and trace replay from one worker definition.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt,
     future::Future,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use pgsim_core::{
     choice, fault, ids,
-    policy::{coverage, pct, scripted},
-    shrink as core_shrink, trace,
+    policy::{pct, scripted},
+    trace,
 };
 use pgsim_proxy::config as proxy_config;
 
-use crate::{check, config, error, explore, fuzz, shrink, sim, sweep, worker};
+use crate::{check, config, error, sim, worker};
+
+mod explore;
+mod fuzz;
+mod shrink;
+mod sweep;
+mod trace_io;
+
+pub use self::{
+    explore::{ScenarioExplore, ScenarioExploreOutcome},
+    fuzz::{ScenarioFuzz, ScenarioFuzzOutcome},
+    shrink::ScenarioShrinkOutcome,
+    sweep::{ScenarioSweep, ScenarioSweepOutcome},
+};
 
 /// Boxed future returned by a repeatable [`Scenario`] worker factory.
 type WorkerFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
@@ -36,6 +46,8 @@ type SharedWorkerFactory = Arc<dyn Fn(worker::WorkerHandle) -> WorkerFuture + Se
 pub struct Scenario {
     config: config::SimConfig,
     fault_policy: fault::FaultPolicy,
+    max_preemptions: Option<ids::PreemptionBound>,
+    yield_budget: Option<ids::YieldBudget>,
     workers: Vec<(ids::WorkerId, SharedWorkerFactory)>,
 }
 
@@ -45,6 +57,8 @@ impl fmt::Debug for Scenario {
         f.debug_struct("Scenario")
             .field("config", &self.config)
             .field("fault_policy", &self.fault_policy)
+            .field("max_preemptions", &self.max_preemptions)
+            .field("yield_budget", &self.yield_budget)
             .field("workers", &worker_ids)
             .finish()
     }
@@ -54,9 +68,17 @@ impl Scenario {
     /// Creates a reusable scenario targeting a parsed upstream PostgreSQL endpoint.
     #[must_use]
     pub fn new(upstream: proxy_config::UpstreamEndpoint) -> Self {
+        Self::from_config(config::SimConfig::new(upstream))
+    }
+
+    /// Creates a reusable scenario initialized from an explicit [`config::SimConfig`].
+    #[must_use]
+    pub fn from_config(config: config::SimConfig) -> Self {
         Self {
-            config: config::SimConfig::new(upstream),
+            config,
             fault_policy: fault::FaultPolicy::strict(),
+            max_preemptions: None,
+            yield_budget: None,
             workers: Vec::new(),
         }
     }
@@ -69,17 +91,29 @@ impl Scenario {
     pub fn try_new(upstream_url: &str) -> Result<Self, error::SimError> {
         let cfg = config::SimConfig::try_new(upstream_url)?;
 
-        Ok(Self {
-            config: cfg,
-            fault_policy: fault::FaultPolicy::strict(),
-            workers: Vec::new(),
-        })
+        Ok(Self::from_config(cfg))
     }
 
     /// Sets the deterministic seed used for scheduling and trace recording.
     #[must_use]
     pub const fn seed(mut self, seed: ids::Seed) -> Self {
         self.config.seed = seed;
+        self
+    }
+
+    /// Sets the PCT preemption bound applied by [`Self::run`], [`Self::run_unchecked`],
+    /// [`Self::run_with_rules`], [`Self::run_with_rules_unchecked`], and [`Self::sweep`].
+    #[must_use]
+    pub const fn max_preemptions(mut self, n: u32) -> Self {
+        self.max_preemptions = Some(ids::PreemptionBound(n));
+        self
+    }
+
+    /// Sets the PCT spin-poller yield budget applied by [`Self::run`], [`Self::run_unchecked`],
+    /// [`Self::run_with_rules`], [`Self::run_with_rules_unchecked`], and [`Self::sweep`].
+    #[must_use]
+    pub const fn yield_budget(mut self, budget: ids::YieldBudget) -> Self {
+        self.yield_budget = Some(budget);
         self
     }
 
@@ -101,6 +135,28 @@ impl Scenario {
     #[must_use]
     pub const fn lock_observation(mut self, mode: proxy_config::LockObservationMode) -> Self {
         self.config.proxy.lock_observation = mode;
+        self
+    }
+
+    /// Configures the maximum wait for terminated backends to leave `pg_stat_activity`.
+    #[must_use]
+    pub const fn teardown_timeout(mut self, timeout: Duration) -> Self {
+        self.config.proxy.teardown_timeout = timeout;
+        self
+    }
+
+    /// Configures the delay before querying `pg_blocking_pids()` for an active unit.
+    #[must_use]
+    pub const fn wait_observation_delay(mut self, delay: Duration) -> Self {
+        self.config.proxy.wait_observation_delay = delay;
+        self
+    }
+
+    /// Configures the grace period waiting for an expected forced-prefix or strict scripted
+    /// worker to arrive before emitting `ScheduleDiverged`.
+    #[must_use]
+    pub const fn prefix_arrival_timeout(mut self, timeout: Duration) -> Self {
+        self.config.proxy.prefix_arrival_timeout = timeout;
         self
     }
 
@@ -226,47 +282,25 @@ impl Scenario {
     /// Creates a configurable single-fault sweep builder bound to this scenario.
     #[must_use]
     pub fn sweep(&self) -> ScenarioSweep<'_> {
-        ScenarioSweep {
-            scenario: self,
-            fault_kinds: fault::FaultKind::ALL.to_vec(),
-            fault_policy: self.fault_policy,
-            filter: fault::SweepFilter::new(),
-            auto_shrink: AutoShrink::Disabled,
-            trace_path: None,
-            worker_errors: None,
-        }
+        ScenarioSweep::new(self)
     }
 
     /// Creates a bounded exhaustive exploration builder initialized with
-    /// [`explore::BoundedExhaustiveConfig::default`] that automatically enables
+    /// [`crate::explore::BoundedExhaustiveConfig::default`] that automatically enables
     /// [`proxy_config::LockObservationMode::WaitAndRelationLocks`].
     #[must_use]
     pub fn explore(&self) -> ScenarioExplore<'_> {
-        ScenarioExplore {
-            scenario: self,
-            config: explore::BoundedExhaustiveConfig::default(),
-            zero_bounds: ExploreZeroBounds::default(),
-            auto_shrink: AutoShrink::Disabled,
-            trace_path: None,
-            worker_errors: None,
-        }
+        ScenarioExplore::new(self)
     }
 
     /// Creates a coverage-guided fuzzing builder initialized with
-    /// [`coverage::CoverageGuidedConfig::new`] using this scenario's seed.
+    /// [`pgsim_core::policy::coverage::CoverageGuidedConfig::new`] using this scenario's seed.
     #[must_use]
     pub fn fuzz(&self) -> ScenarioFuzz<'_> {
-        ScenarioFuzz {
-            scenario: self,
-            config: coverage::CoverageGuidedConfig::new(self.config.seed),
-            max_iterations_zero: false,
-            auto_shrink: AutoShrink::Disabled,
-            trace_path: None,
-            worker_errors: None,
-        }
+        ScenarioFuzz::new(self)
     }
 
-    /// Minimizes a failing trace against `invariant` using 4-stage delta debugging.
+    /// Minimizes a failing trace against an infallible `invariant` using 4-stage delta debugging.
     ///
     /// # Errors
     ///
@@ -275,93 +309,68 @@ impl Scenario {
         &self,
         recorded: &trace::Trace,
         invariant: Inv,
-    ) -> Result<core_shrink::ShrinkReport, error::SimError>
+    ) -> Result<ScenarioShrinkOutcome, error::SimError>
     where
         Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
+        InvFut: Future<Output = crate::sweep::InvariantStatus> + Send,
     {
-        self.shrink_with_lock_observation(recorded, self.config.proxy.lock_observation, invariant)
-            .await
+        let fallible = move |outcome: sim::SimOutcome| {
+            let fut = invariant(outcome);
+            async move { Ok(fut.await) }
+        };
+
+        shrink::shrink_with_lock_observation(
+            self,
+            recorded,
+            self.config.proxy.lock_observation,
+            fallible,
+        )
+        .await
     }
 
-    /// Minimizes a failing trace using an explicit [`proxy_config::LockObservationMode`] so
-    /// runs discovered under `WaitAndRelationLocks` (such as [`ScenarioExplore`]) shrink under
-    /// the same observation and `step_arrival_timeout` quiescence semantics.
-    async fn shrink_with_lock_observation<Inv, InvFut>(
+    /// Minimizes a failing trace against a high-level [`check::CheckContext`] invariant using
+    /// 4-stage delta debugging.
+    ///
+    /// Worker errors default to [`check::WorkerErrorHandling::Fail`]. Infrastructure, SQL, or
+    /// decoding errors returned from `invariant` abort shrinking immediately with
+    /// [`error::SimError`] instead of being treated as reproducing failures.
+    ///
+    /// # Errors
+    ///
+    /// Propagates proxy, scheduler, check-closure, or shrinking errors.
+    pub async fn shrink_check<Inv, InvFut, Ret>(
         &self,
         recorded: &trace::Trace,
-        lock_observation: proxy_config::LockObservationMode,
         invariant: Inv,
-    ) -> Result<core_shrink::ShrinkReport, error::SimError>
+    ) -> Result<ScenarioShrinkOutcome, error::SimError>
     where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
+        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
+        InvFut: Future<Output = Ret> + Send,
+        Ret: check::IntoInvariant,
     {
-        let initial = core_shrink::ShrinkCandidate::from_trace(recorded);
-        let seed = recorded.seed();
-        let fault_policy = self.fault_policy;
-
-        shrink::run(initial, |candidate| {
-            let invariant = &invariant;
+        let upstream = self.config.proxy.upstream.clone();
+        let invariant = Arc::new(invariant);
+        let fallible = move |outcome: sim::SimOutcome| {
+            let upstream = upstream.clone();
+            let invariant = Arc::clone(&invariant);
             async move {
-                if candidate.workers().is_empty() {
-                    return Ok(core_shrink::TestOutcome::PassedOrIrrelevant);
-                }
-
-                let preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId> = candidate
-                    .preemptions()
-                    .iter()
-                    .map(|pt| (pt.step, pt.next_worker))
-                    .collect();
-                let max_preemptions = ids::PreemptionBound(
-                    u32::try_from(candidate.preemptions().len()).unwrap_or(u32::MAX),
-                );
-                let choice_prefix: Vec<choice::ChoiceValue> =
-                    candidate.choices().iter().map(|c| c.value()).collect();
-                let input = coverage::EvolutionInput::new(
-                    seed,
-                    max_preemptions,
-                    ids::YieldBudget::DEFAULT,
-                    candidate.faults().to_vec(),
-                    choice_prefix,
-                    preemption_overrides,
-                );
-                let sched_policy =
-                    coverage::CoveragePolicy::new(&input, ids::EstimatedSteps::DEFAULT);
-                let fault_plan = fault::FaultPlan::new(candidate.faults().to_vec(), fault_policy);
-                let oracle = choice::SparseChoices::new(candidate.choices());
-                let workers: Vec<ids::WorkerId> = candidate.workers().iter().copied().collect();
-
-                let outcome = match self
-                    .builder_for_workers(seed, lock_observation, Some(&workers))
-                    .policy(seed, sched_policy)
-                    .fault_injector(fault_plan)
-                    .choice_oracle(oracle)
-                    .run()
-                    .await
-                {
-                    Ok(out) => out,
-                    Err(err) if err.is_choice_diverged() || err.is_schedule_diverged() => {
-                        return Ok(core_shrink::TestOutcome::PassedOrIrrelevant);
-                    }
-                    Err(err) => return Err(err),
-                };
-
-                let status = invariant(outcome).await;
-                if status.is_held() {
-                    Ok(core_shrink::TestOutcome::PassedOrIrrelevant)
-                } else {
-                    Ok(core_shrink::TestOutcome::ReproducesFailure)
-                }
+                check::evaluate_check(
+                    outcome,
+                    upstream,
+                    check::WorkerErrorHandling::Fail,
+                    &*invariant,
+                )
+                .await
             }
-        })
+        };
+
+        shrink::shrink_with_lock_observation(
+            self,
+            recorded,
+            self.config.proxy.lock_observation,
+            fallible,
+        )
         .await
-        .map_err(|err| match err {
-            error::ShrinkError::Eval(sim_err) => sim_err,
-            error::ShrinkError::UnexpectedShrinkStep => error::SimError::Core(
-                pgsim_core::error::CoreError::TraceCodec("unexpected shrink step".to_owned()),
-            ),
-        })
     }
 
     /// Replays a validated `.trace` v1 record using `Scripted` scheduling, `SparseChoices`, and
@@ -391,6 +400,22 @@ impl Scenario {
         .await
     }
 
+    /// Replays a validated `.trace` v1 record and returns [`error::SimError::WorkerFailed`] if
+    /// any worker returned an application error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::WorkerFailed`] if a worker failed, or propagates proxy,
+    /// schedule-divergence, or choice-divergence errors.
+    pub async fn replay_trace_checked(
+        &self,
+        recorded: &trace::Trace,
+    ) -> Result<sim::SimOutcome, error::SimError> {
+        let outcome = self.replay_trace(recorded).await?;
+
+        Self::check_workers(outcome)
+    }
+
     /// Loads a `.trace` v1 file from `path` and replays it via [`Self::replay_trace`].
     ///
     /// # Errors
@@ -407,6 +432,21 @@ impl Scenario {
         let recorded = trace::Trace::from_json(&raw)?;
 
         self.replay_trace(&recorded).await
+    }
+
+    /// Loads a `.trace` v1 file from `path` and replays it via [`Self::replay_trace_checked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Io`], [`error::SimError::Core`],
+    /// [`error::SimError::WorkerFailed`], or replay errors.
+    pub async fn replay_file_checked(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<sim::SimOutcome, error::SimError> {
+        let outcome = self.replay_file(path).await?;
+
+        Self::check_workers(outcome)
     }
 
     fn next_worker_id(&self) -> ids::WorkerId {
@@ -442,6 +482,17 @@ impl Scenario {
 
         let mut builder = sim::SimBuilder::from_config(cfg);
 
+        if self.max_preemptions.is_some() || self.yield_budget.is_some() {
+            let mut pct_cfg = pct::PctConfig::new(seed);
+            if let Some(bound) = self.max_preemptions {
+                pct_cfg.max_preemptions = bound;
+            }
+            if let Some(budget) = self.yield_budget {
+                pct_cfg.yield_budget = budget;
+            }
+            builder = builder.policy(seed, pct::Pct::new(pct_cfg));
+        }
+
         for (id, factory) in &self.workers {
             if let Some(allowed) = only_workers
                 && !allowed.contains(id)
@@ -468,876 +519,123 @@ impl Scenario {
     }
 }
 
+/// Proof-carrying positive bound ensuring valid `NonZeroUsize` and zero-bound error states cannot
+/// coexist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositiveBound {
+    Valid(NonZeroUsize),
+    InvalidZero { parameter: &'static str },
+}
+
+impl PositiveBound {
+    const fn from_usize(parameter: &'static str, value: usize) -> Self {
+        match NonZeroUsize::new(value) {
+            Some(nz) => Self::Valid(nz),
+            None => Self::InvalidZero { parameter },
+        }
+    }
+
+    const fn resolve(self) -> Result<NonZeroUsize, error::SimError> {
+        match self {
+            Self::Valid(nz) => Ok(nz),
+            Self::InvalidZero { parameter } => Err(error::SimError::InvalidConfig {
+                parameter,
+                detail: "must be >= 1",
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_valid(self) -> bool {
+        matches!(self, Self::Valid(_))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoShrink {
     Disabled,
     Enabled,
 }
 
-/// Outcome returned by [`ScenarioSweep::run`] and [`ScenarioSweep::check`], pairing the sweep
-/// verdict with an optional delta-debugged report when auto-shrinking is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ScenarioSweepOutcome {
-    /// Result of the baseline and single-fault sweep.
-    pub sweep: sweep::SweepOutcome,
-    /// Minimized candidate report when `auto_shrink()` ran after a failure.
-    pub shrunk: Option<core_shrink::ShrinkReport>,
-}
-
-/// Builder configuring a single-fault sweep for a [`Scenario`].
-pub struct ScenarioSweep<'a> {
-    scenario: &'a Scenario,
-    fault_kinds: Vec<fault::FaultKind>,
-    fault_policy: fault::FaultPolicy,
-    filter: fault::SweepFilter,
+#[derive(Debug, Clone)]
+struct RunOptions {
     auto_shrink: AutoShrink,
     trace_path: Option<PathBuf>,
     worker_errors: Option<check::WorkerErrorHandling>,
 }
 
-impl ScenarioSweep<'_> {
-    /// Restricts generated single-fault runs to `fault_kinds`.
-    #[must_use]
-    pub fn faults(mut self, fault_kinds: impl IntoIterator<Item = fault::FaultKind>) -> Self {
-        self.fault_kinds = fault_kinds.into_iter().collect();
-        self
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            auto_shrink: AutoShrink::Disabled,
+            trace_path: None,
+            worker_errors: None,
+        }
     }
+}
 
-    /// Overrides the [`fault::FaultPolicy`] used for this sweep.
-    #[must_use]
-    pub const fn policy(mut self, fault_policy: fault::FaultPolicy) -> Self {
-        self.fault_policy = fault_policy;
-        self
-    }
+async fn finalize_failing_run<Inv, InvFut>(
+    scenario: &Scenario,
+    lock_observation: proxy_config::LockObservationMode,
+    options: &RunOptions,
+    failing_trace: Option<&trace::Trace>,
+    eval_fallible: &Inv,
+) -> Result<Option<ScenarioShrinkOutcome>, error::SimError>
+where
+    Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
+    InvFut: Future<Output = Result<crate::sweep::InvariantStatus, error::SimError>> + Send,
+{
+    let trace_path = options.trace_path.as_deref();
+    trace_io::save_trace_if_set(trace_path, failing_trace).await?;
 
-    /// Sets the [`fault::SweepFilter`] restricting candidate sites and fault budget.
-    #[must_use]
-    pub fn filter(mut self, filter: fault::SweepFilter) -> Self {
-        self.filter = filter;
-        self
-    }
-
-    /// Adds the redacted fingerprint of `sql` to the sweep filter.
-    #[must_use]
-    pub fn sql(mut self, sql: &str) -> Self {
-        self.filter = self.filter.with_sql(sql);
-        self
-    }
-
-    /// Excludes pure transaction-control executable queries from this sweep (default).
-    #[must_use]
-    pub fn skip_tx_control(mut self) -> Self {
-        self.filter = self.filter.skip_tx_control();
-        self
-    }
-
-    /// Includes pure transaction-control executable queries in this sweep.
-    #[must_use]
-    pub fn include_tx_control(mut self) -> Self {
-        self.filter = self.filter.include_tx_control();
-        self
-    }
-
-    /// Configures how [`Self::check`] and [`Self::run`] handle worker errors.
-    ///
-    /// [`Self::check`] defaults to [`check::WorkerErrorHandling::Fail`], while [`Self::run`]
-    /// defaults to [`check::WorkerErrorHandling::Ignore`] so callers can inspect
-    /// [`sim::SimOutcome::failed_workers`] unless overridden here.
-    #[must_use]
-    pub const fn worker_errors(mut self, handling: check::WorkerErrorHandling) -> Self {
-        self.worker_errors = Some(handling);
-        self
-    }
-
-    /// Allows worker errors to reach the [`Self::check`] or [`Self::run`] closure instead of
-    /// failing immediately.
-    #[must_use]
-    pub const fn allow_worker_errors(mut self) -> Self {
-        self.worker_errors = Some(check::WorkerErrorHandling::Ignore);
-        self
-    }
-
-    /// Automatically runs [`Scenario::shrink`] if the sweep discovers a failing run.
-    #[must_use]
-    pub const fn auto_shrink(mut self) -> Self {
-        self.auto_shrink = AutoShrink::Enabled;
-        self
-    }
-
-    /// Saves the initial failing `.trace` v1 JSON file to `path` when the sweep stops on a
-    /// failure (before any `auto_shrink()` pass runs).
-    #[must_use]
-    pub fn save_trace(mut self, path: impl Into<PathBuf>) -> Self {
-        self.trace_path = Some(path.into());
-        self
-    }
-
-    /// Executes the sweep against a high-level [`check::CheckContext`] invariant returning any
-    /// [`check::IntoInvariant`].
-    ///
-    /// By default, worker errors fail the run immediately without invoking `invariant`; call
-    /// [`Self::allow_worker_errors`] to inspect worker errors inside the closure.
-    ///
-    /// # Errors
-    ///
-    /// Propagates proxy, scheduler, or trace file I/O errors.
-    pub async fn check<Inv, InvFut, Ret>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
-    where
-        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
-        InvFut: Future<Output = Ret> + Send,
-        Ret: check::IntoInvariant,
-    {
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Fail);
-        let invariant = Arc::new(invariant);
-        let check_err: Arc<Mutex<Option<error::SimError>>> = Arc::new(Mutex::new(None));
-        let check_err_slot = Arc::clone(&check_err);
-
-        let res = self
-            .run_inner(
-                move |outcome| {
-                    let upstream = upstream.clone();
-                    let invariant = Arc::clone(&invariant);
-                    let check_err_slot = Arc::clone(&check_err_slot);
-                    async move {
-                        match check::evaluate_check(outcome, upstream, worker_errors, &*invariant)
-                            .await
-                        {
-                            Ok(status) => status,
-                            Err(err) => {
-                                let mut guard = check_err_slot
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                if guard.is_none() {
-                                    *guard = Some(err);
-                                }
-                                sweep::InvariantStatus::Violated(String::new())
-                            }
-                        }
-                    }
-                },
-                check::WorkerErrorHandling::Ignore,
-                Some(check_err),
+    let shrunk = match (options.auto_shrink, failing_trace) {
+        (AutoShrink::Enabled, Some(recorded)) => {
+            let outcome = shrink::shrink_with_lock_observation(
+                scenario,
+                recorded,
+                lock_observation,
+                eval_fallible,
             )
             .await?;
-
-        Ok(res)
-    }
-
-    /// Executes the sweep against `invariant`.
-    ///
-    /// By default, worker outcomes are passed to `invariant` via [`sim::SimOutcome`]
-    /// (`all_workers_ok()` / `failed_workers()`) so callers decide whether a worker error under
-    /// fault injection violates the invariant. Call
-    /// [`Self::worker_errors`]`(`[`check::WorkerErrorHandling::Fail`]`)` to short-circuit on
-    /// worker errors without invoking `invariant`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates proxy, scheduler, or trace file I/O errors.
-    pub async fn run<Inv, InvFut>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Ignore);
-
-        self.run_inner(invariant, worker_errors, None).await
-    }
-
-    async fn run_inner<Inv, InvFut>(
-        self,
-        invariant: Inv,
-        worker_errors: check::WorkerErrorHandling,
-        check_err: Option<Arc<Mutex<Option<error::SimError>>>>,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        let runner =
-            sweep::SweepRunner::new(self.fault_kinds, self.fault_policy).with_filter(self.filter);
-        let eval_inv =
-            |outcome: sim::SimOutcome| eval_run_invariant(&invariant, worker_errors, outcome);
-        let sweep_outcome = runner
-            .run_async(
-                |maybe_plan| {
-                    let fault_plan = maybe_plan
-                        .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), self.fault_policy));
-                    let seed = self.scenario.config.seed;
-                    let lock_obs = self.scenario.config.proxy.lock_observation;
-                    let builder = self
-                        .scenario
-                        .builder(seed, lock_obs)
-                        .fault_injector(fault_plan);
-
-                    async move { builder.run().await }
-                },
-                |outcome| eval_inv(outcome.clone()),
-            )
-            .await?;
-
-        if let Some(err) = take_check_error(check_err.as_ref()) {
-            return Err(err);
+            trace_io::save_trace_if_set(trace_path, outcome.trace.as_ref()).await?;
+            Some(outcome)
         }
+        _ => None,
+    };
 
-        let failing_trace = match &sweep_outcome {
-            sweep::SweepOutcome::BaselineFailed { outcome, .. }
-            | sweep::SweepOutcome::FailureFound { outcome, .. } => {
-                Some(outcome.broker.trace.clone())
-            }
-            sweep::SweepOutcome::AllPassed { .. } => None,
-        };
-
-        save_trace_if_set(self.trace_path.as_deref(), failing_trace.as_ref()).await?;
-
-        let shrunk = match (&self.auto_shrink, &failing_trace) {
-            (AutoShrink::Enabled, Some(recorded)) => {
-                Some(self.scenario.shrink(recorded, eval_inv).await?)
-            }
-            _ => None,
-        };
-
-        Ok(ScenarioSweepOutcome {
-            sweep: sweep_outcome,
-            shrunk,
-        })
-    }
-}
-
-/// Outcome returned by [`ScenarioExplore::run`] and [`ScenarioExplore::check`], pairing the
-/// exploration verdict with an optional delta-debugged report when auto-shrinking is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ScenarioExploreOutcome {
-    /// Result of the bounded choice-tree and DPOR exploration.
-    pub explore: explore::BoundedExhaustiveOutcome,
-    /// Minimized candidate report when `auto_shrink()` ran after a failure.
-    pub shrunk: Option<core_shrink::ShrinkReport>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ExploreZeroBounds {
-    max_runs: bool,
-    max_steps: bool,
-    max_choice_runs: bool,
-}
-
-impl ExploreZeroBounds {
-    const fn validate(self) -> Result<(), error::SimError> {
-        if self.max_runs {
-            return Err(error::SimError::InvalidConfig {
-                parameter: "max_runs",
-                detail: "must be >= 1",
-            });
-        }
-
-        if self.max_steps {
-            return Err(error::SimError::InvalidConfig {
-                parameter: "max_steps",
-                detail: "must be >= 1",
-            });
-        }
-
-        if self.max_choice_runs {
-            return Err(error::SimError::InvalidConfig {
-                parameter: "max_choice_runs",
-                detail: "must be >= 1",
-            });
-        }
-
-        Ok(())
-    }
-}
-
-/// Builder configuring bounded exhaustive exploration for a [`Scenario`].
-///
-/// Automatically enables [`proxy_config::LockObservationMode::WaitAndRelationLocks`].
-pub struct ScenarioExplore<'a> {
-    scenario: &'a Scenario,
-    config: explore::BoundedExhaustiveConfig,
-    zero_bounds: ExploreZeroBounds,
-    auto_shrink: AutoShrink,
-    trace_path: Option<PathBuf>,
-    worker_errors: Option<check::WorkerErrorHandling>,
-}
-
-impl ScenarioExplore<'_> {
-    /// Replaces the full [`explore::BoundedExhaustiveConfig`], clearing any prior invalid bound
-    /// recorded by `max_*` setters.
-    #[must_use]
-    pub const fn config(mut self, config: explore::BoundedExhaustiveConfig) -> Self {
-        self.config = config;
-        self.zero_bounds = ExploreZeroBounds {
-            max_runs: false,
-            max_steps: false,
-            max_choice_runs: false,
-        };
-        self
-    }
-
-    /// Sets the maximum number of DPOR runs per choice tape.
-    ///
-    /// Passing `0` records an invalid configuration and returns [`error::SimError::InvalidConfig`]
-    /// when [`Self::check`] or [`Self::run`] is invoked.
-    #[must_use]
-    pub const fn max_runs(mut self, n: usize) -> Self {
-        match NonZeroUsize::new(n) {
-            Some(nz) => {
-                self.config.dpor.max_runs = nz;
-                self.zero_bounds.max_runs = false;
-            }
-            None => self.zero_bounds.max_runs = true,
-        }
-        self
-    }
-
-    /// Sets the maximum number of steps allowed per run.
-    ///
-    /// Passing `0` records an invalid configuration and returns [`error::SimError::InvalidConfig`]
-    /// when [`Self::check`] or [`Self::run`] is invoked.
-    #[must_use]
-    pub const fn max_steps(mut self, n: usize) -> Self {
-        match NonZeroUsize::new(n) {
-            Some(nz) => {
-                self.config.dpor.max_steps = nz;
-                self.zero_bounds.max_steps = false;
-            }
-            None => self.zero_bounds.max_steps = true,
-        }
-        self
-    }
-
-    /// Sets the maximum decision depth expanded in the outer `any()` choice tree.
-    #[must_use]
-    pub const fn max_choice_depth(mut self, depth: usize) -> Self {
-        self.config.choice_bounds.max_depth = depth;
-        self
-    }
-
-    /// Sets the maximum number of outer `any()` choice-tree runs.
-    ///
-    /// Passing `0` records an invalid configuration and returns [`error::SimError::InvalidConfig`]
-    /// when [`Self::check`] or [`Self::run`] is invoked.
-    #[must_use]
-    pub const fn max_choice_runs(mut self, n: usize) -> Self {
-        match NonZeroUsize::new(n) {
-            Some(nz) => {
-                self.config.choice_bounds.max_runs = nz;
-                self.zero_bounds.max_choice_runs = false;
-            }
-            None => self.zero_bounds.max_choice_runs = true,
-        }
-        self
-    }
-
-    /// Sets an explicit preemption bound on DPOR backtracking.
-    #[must_use]
-    pub const fn max_preemptions(mut self, n: u32) -> Self {
-        self.config.dpor.max_preemptions = Some(ids::PreemptionBound(n));
-        self
-    }
-
-    /// Configures how exploration reacts when a DPOR branch diverges from its forced prefix.
-    #[must_use]
-    pub const fn divergence_policy(mut self, policy: explore::DivergencePolicy) -> Self {
-        self.config.divergence_policy = policy;
-        self
-    }
-
-    /// Automatically runs [`Scenario::shrink`] if exploration discovers a failing run.
-    #[must_use]
-    pub const fn auto_shrink(mut self) -> Self {
-        self.auto_shrink = AutoShrink::Enabled;
-        self
-    }
-
-    /// Saves the initial failing `.trace` v1 JSON file to `path` when exploration stops on a
-    /// failure (before any `auto_shrink()` pass runs).
-    #[must_use]
-    pub fn save_trace(mut self, path: impl Into<PathBuf>) -> Self {
-        self.trace_path = Some(path.into());
-        self
-    }
-
-    /// Configures how [`Self::check`] and [`Self::run`] handle worker errors.
-    ///
-    /// [`Self::check`] defaults to [`check::WorkerErrorHandling::Fail`], while [`Self::run`]
-    /// defaults to [`check::WorkerErrorHandling::Ignore`] so callers can inspect
-    /// [`sim::SimOutcome::failed_workers`] unless overridden here.
-    #[must_use]
-    pub const fn worker_errors(mut self, handling: check::WorkerErrorHandling) -> Self {
-        self.worker_errors = Some(handling);
-        self
-    }
-
-    /// Allows worker errors to reach the [`Self::check`] or [`Self::run`] closure instead of
-    /// failing immediately.
-    #[must_use]
-    pub const fn allow_worker_errors(mut self) -> Self {
-        self.worker_errors = Some(check::WorkerErrorHandling::Ignore);
-        self
-    }
-
-    /// Runs bounded choice-tree + lock-driven DPOR exploration against a high-level
-    /// [`check::CheckContext`] invariant returning any [`check::IntoInvariant`].
-    ///
-    /// By default, worker errors fail the run immediately without invoking `invariant`; call
-    /// [`Self::allow_worker_errors`] to inspect worker errors inside the closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`error::SimError::InvalidConfig`] if a `max_*` bound was set to `0`, or
-    /// propagates exploration, proxy, scheduler, check-closure, or trace file I/O errors.
-    pub async fn check<Inv, InvFut, Ret>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioExploreOutcome, error::SimError>
-    where
-        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
-        InvFut: Future<Output = Ret> + Send,
-        Ret: check::IntoInvariant,
-    {
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Fail);
-        let invariant = Arc::new(invariant);
-        let check_err: Arc<Mutex<Option<error::SimError>>> = Arc::new(Mutex::new(None));
-        let check_err_slot = Arc::clone(&check_err);
-
-        self.run_inner(
-            move |outcome| {
-                let upstream = upstream.clone();
-                let invariant = Arc::clone(&invariant);
-                let check_err_slot = Arc::clone(&check_err_slot);
-                async move {
-                    match check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await
-                    {
-                        Ok(status) => status,
-                        Err(err) => {
-                            let mut guard = check_err_slot
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            sweep::InvariantStatus::Violated(String::new())
-                        }
-                    }
-                }
-            },
-            check::WorkerErrorHandling::Ignore,
-            Some(check_err),
-        )
-        .await
-    }
-
-    /// Runs bounded choice-tree + lock-driven DPOR exploration against `invariant`.
-    ///
-    /// By default, worker outcomes are passed to `invariant` via [`sim::SimOutcome`]. Call
-    /// [`Self::worker_errors`]`(`[`check::WorkerErrorHandling::Fail`]`)` to short-circuit on
-    /// worker errors without invoking `invariant`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`error::SimError::InvalidConfig`] if a `max_*` bound was set to `0`, or
-    /// propagates exploration, proxy, scheduler, or trace file I/O errors.
-    pub async fn run<Inv, InvFut>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioExploreOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Ignore);
-
-        self.run_inner(invariant, worker_errors, None).await
-    }
-
-    async fn run_inner<Inv, InvFut>(
-        self,
-        invariant: Inv,
-        worker_errors: check::WorkerErrorHandling,
-        check_err: Option<Arc<Mutex<Option<error::SimError>>>>,
-    ) -> Result<ScenarioExploreOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        self.zero_bounds.validate()?;
-
-        let runner = explore::BoundedExhaustiveRunner::new(self.config);
-        let eval_inv =
-            |outcome: sim::SimOutcome| eval_run_invariant(&invariant, worker_errors, outcome);
-        let outcome = runner
-            .run_async(
-                |plan| {
-                    let (choice_tape, dpor_policy) = plan.into_parts();
-                    let builder = self
-                        .scenario
-                        .builder(
-                            self.scenario.config.seed,
-                            proxy_config::LockObservationMode::WaitAndRelationLocks,
-                        )
-                        .policy(self.scenario.config.seed, dpor_policy)
-                        .choice_oracle(choice_tape);
-
-                    async move { builder.run_with_policy().await.into_dpor_outcome() }
-                },
-                |outcome| eval_inv(outcome.clone()),
-            )
-            .await?;
-
-        if let Some(err) = take_check_error(check_err.as_ref()) {
-            return Err(err);
-        }
-
-        let failing_trace = match &outcome {
-            explore::BoundedExhaustiveOutcome::FailureFound { outcome, .. } => {
-                Some(&outcome.broker.trace)
-            }
-            explore::BoundedExhaustiveOutcome::AllPassed { .. } => None,
-        };
-
-        save_trace_if_set(self.trace_path.as_deref(), failing_trace).await?;
-
-        let shrunk = match (&self.auto_shrink, failing_trace) {
-            (AutoShrink::Enabled, Some(recorded)) => Some(
-                self.scenario
-                    .shrink_with_lock_observation(
-                        recorded,
-                        proxy_config::LockObservationMode::WaitAndRelationLocks,
-                        eval_inv,
-                    )
-                    .await?,
-            ),
-            _ => None,
-        };
-
-        Ok(ScenarioExploreOutcome {
-            explore: outcome,
-            shrunk,
-        })
-    }
-}
-
-/// Outcome returned by [`ScenarioFuzz::run`] and [`ScenarioFuzz::check`], pairing the fuzzing
-/// verdict with an optional delta-debugged report when auto-shrinking is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ScenarioFuzzOutcome {
-    /// Result of the coverage-guided fuzzing run.
-    pub fuzz: fuzz::CoverageGuidedOutcome,
-    /// Minimized candidate report when `auto_shrink()` ran after a failure.
-    pub shrunk: Option<core_shrink::ShrinkReport>,
-}
-
-/// Builder configuring coverage-guided fuzzing for a [`Scenario`].
-pub struct ScenarioFuzz<'a> {
-    scenario: &'a Scenario,
-    config: coverage::CoverageGuidedConfig,
-    max_iterations_zero: bool,
-    auto_shrink: AutoShrink,
-    trace_path: Option<PathBuf>,
-    worker_errors: Option<check::WorkerErrorHandling>,
-}
-
-impl ScenarioFuzz<'_> {
-    /// Replaces the full [`coverage::CoverageGuidedConfig`], clearing any prior invalid
-    /// `max_iterations(0)` marker.
-    #[must_use]
-    pub fn config(mut self, config: coverage::CoverageGuidedConfig) -> Self {
-        self.config = config;
-        self.max_iterations_zero = false;
-        self
-    }
-
-    /// Sets the maximum number of fuzzing iterations.
-    ///
-    /// Passing `0` records an invalid configuration and returns [`error::SimError::InvalidConfig`]
-    /// when [`Self::check`] or [`Self::run`] is invoked.
-    #[must_use]
-    pub const fn max_iterations(mut self, n: usize) -> Self {
-        match NonZeroUsize::new(n) {
-            Some(nz) => {
-                self.config.max_iterations = nz;
-                self.max_iterations_zero = false;
-            }
-            None => self.max_iterations_zero = true,
-        }
-        self
-    }
-
-    /// Automatically runs [`Scenario::shrink`] if fuzzing discovers a failing run.
-    #[must_use]
-    pub const fn auto_shrink(mut self) -> Self {
-        self.auto_shrink = AutoShrink::Enabled;
-        self
-    }
-
-    /// Saves the failing `.trace` v1 JSON file to `path` when fuzzing stops on a failure (before
-    /// any `auto_shrink()` pass runs).
-    #[must_use]
-    pub fn save_trace(mut self, path: impl Into<PathBuf>) -> Self {
-        self.trace_path = Some(path.into());
-        self
-    }
-
-    /// Configures how [`Self::check`] and [`Self::run`] handle worker errors.
-    ///
-    /// [`Self::check`] defaults to [`check::WorkerErrorHandling::Fail`], while [`Self::run`]
-    /// defaults to [`check::WorkerErrorHandling::Ignore`] so callers can inspect
-    /// [`sim::SimOutcome::failed_workers`] unless overridden here.
-    #[must_use]
-    pub const fn worker_errors(mut self, handling: check::WorkerErrorHandling) -> Self {
-        self.worker_errors = Some(handling);
-        self
-    }
-
-    /// Allows worker errors to reach the [`Self::check`] or [`Self::run`] closure instead of
-    /// failing immediately.
-    #[must_use]
-    pub const fn allow_worker_errors(mut self) -> Self {
-        self.worker_errors = Some(check::WorkerErrorHandling::Ignore);
-        self
-    }
-
-    /// Runs wire-coverage-guided evolutionary search against a high-level [`check::CheckContext`]
-    /// invariant returning any [`check::IntoInvariant`].
-    ///
-    /// By default, worker errors fail the run immediately without invoking `invariant`; call
-    /// [`Self::allow_worker_errors`] to inspect worker errors inside the closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`error::SimError::InvalidConfig`] if `max_iterations` was set to `0`, or
-    /// propagates proxy, scheduler, check-closure, or trace file I/O errors.
-    pub async fn check<Inv, InvFut, Ret>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioFuzzOutcome, error::SimError>
-    where
-        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
-        InvFut: Future<Output = Ret> + Send,
-        Ret: check::IntoInvariant,
-    {
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Fail);
-        let invariant = Arc::new(invariant);
-        let check_err: Arc<Mutex<Option<error::SimError>>> = Arc::new(Mutex::new(None));
-        let check_err_slot = Arc::clone(&check_err);
-
-        self.run_inner(
-            move |outcome| {
-                let upstream = upstream.clone();
-                let invariant = Arc::clone(&invariant);
-                let check_err_slot = Arc::clone(&check_err_slot);
-                async move {
-                    match check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await
-                    {
-                        Ok(status) => status,
-                        Err(err) => {
-                            let mut guard = check_err_slot
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            sweep::InvariantStatus::Violated(String::new())
-                        }
-                    }
-                }
-            },
-            check::WorkerErrorHandling::Ignore,
-            Some(check_err),
-        )
-        .await
-    }
-
-    /// Runs wire-coverage-guided evolutionary search against `invariant`.
-    ///
-    /// By default, worker outcomes are passed to `invariant` via [`sim::SimOutcome`]. Call
-    /// [`Self::worker_errors`]`(`[`check::WorkerErrorHandling::Fail`]`)` to short-circuit on
-    /// worker errors without invoking `invariant`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`error::SimError::InvalidConfig`] if `max_iterations` was set to `0`, or
-    /// propagates proxy, scheduler, or trace file I/O errors.
-    pub async fn run<Inv, InvFut>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioFuzzOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        let worker_errors = self
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Ignore);
-
-        self.run_inner(invariant, worker_errors, None).await
-    }
-
-    async fn run_inner<Inv, InvFut>(
-        self,
-        invariant: Inv,
-        worker_errors: check::WorkerErrorHandling,
-        check_err: Option<Arc<Mutex<Option<error::SimError>>>>,
-    ) -> Result<ScenarioFuzzOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
-    {
-        if self.max_iterations_zero {
-            return Err(error::SimError::InvalidConfig {
-                parameter: "max_iterations",
-                detail: "must be >= 1",
-            });
-        }
-
-        let runner = fuzz::CoverageGuidedRunner::new(self.config);
-        let eval_inv =
-            |outcome: sim::SimOutcome| eval_run_invariant(&invariant, worker_errors, outcome);
-        let outcome = runner
-            .run_async(
-                |plan| {
-                    let (input, sched_policy, fault_plan, choice_tape) = plan.into_parts();
-                    let builder = self
-                        .scenario
-                        .builder(input.seed, self.scenario.config.proxy.lock_observation)
-                        .policy(input.seed, sched_policy)
-                        .fault_injector(fault_plan)
-                        .choice_oracle(choice_tape);
-
-                    async move { builder.run_with_policy().await.into_fuzz_outcome() }
-                },
-                |outcome| eval_inv(outcome.clone()),
-            )
-            .await?;
-
-        if let Some(err) = take_check_error(check_err.as_ref()) {
-            return Err(err);
-        }
-
-        let failing_trace = match &outcome {
-            fuzz::CoverageGuidedOutcome::FailureFound { outcome, .. } => {
-                Some(&outcome.broker.trace)
-            }
-            fuzz::CoverageGuidedOutcome::AllPassed { .. } => None,
-        };
-
-        save_trace_if_set(self.trace_path.as_deref(), failing_trace).await?;
-
-        let shrunk = match (&self.auto_shrink, failing_trace) {
-            (AutoShrink::Enabled, Some(recorded)) => {
-                Some(self.scenario.shrink(recorded, eval_inv).await?)
-            }
-            _ => None,
-        };
-
-        Ok(ScenarioFuzzOutcome {
-            fuzz: outcome,
-            shrunk,
-        })
-    }
+    Ok(shrunk)
 }
 
 async fn eval_run_invariant<Inv, InvFut>(
     invariant: &Inv,
     worker_errors: check::WorkerErrorHandling,
     outcome: sim::SimOutcome,
-) -> sweep::InvariantStatus
+) -> crate::sweep::InvariantStatus
 where
     Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-    InvFut: Future<Output = sweep::InvariantStatus> + Send,
+    InvFut: Future<Output = crate::sweep::InvariantStatus> + Send,
 {
     if worker_errors == check::WorkerErrorHandling::Fail
         && let Some((worker, err)) = outcome.failed_workers().next()
     {
-        return sweep::InvariantStatus::Violated(format!("{worker} failed: {err}"));
+        return crate::sweep::InvariantStatus::Violated(format!("{worker} failed: {err}"));
     }
 
     invariant(outcome).await
 }
 
-fn take_check_error(slot: Option<&Arc<Mutex<Option<error::SimError>>>>) -> Option<error::SimError> {
-    slot?.lock().unwrap_or_else(PoisonError::into_inner).take()
-}
-
-async fn save_trace_if_set(
-    trace_path: Option<&Path>,
-    failing_trace: Option<&trace::Trace>,
-) -> Result<(), error::SimError> {
-    if let (Some(path), Some(recorded)) = (trace_path, failing_trace) {
-        let json = recorded.to_json()?;
-        let dest = path.to_path_buf();
-
-        tokio::task::spawn_blocking(move || write_trace_atomic(&dest, json.as_bytes()))
-            .await
-            .map_err(|err| error::SimError::Io(std::io::Error::other(err)))??;
-    }
-
-    Ok(())
-}
-
-static TRACE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn write_trace_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("trace");
-    let seq = TRACE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use pgsim_core::{fault, ids, policy};
+    use std::collections::BTreeMap;
+
+    use pgsim_core::{
+        fault, ids,
+        policy::{self, coverage},
+        shrink as core_shrink,
+    };
 
     use super::*;
-    use crate::test_support;
+    use crate::{explore as crate_explore, fuzz as crate_fuzz, sweep as crate_sweep, test_support};
 
     fn scenario() -> Scenario {
         Scenario::try_new("postgres://postgres@127.0.0.1:5432/postgres").unwrap()
@@ -1353,7 +651,7 @@ mod tests {
             (s.explore().max_choice_runs(0), "max_choice_runs"),
         ] {
             let err = builder
-                .run(|_| async { sweep::InvariantStatus::Held })
+                .run(|_| async { crate_sweep::InvariantStatus::Held })
                 .await
                 .unwrap_err();
             assert!(
@@ -1365,7 +663,6 @@ mod tests {
             );
         }
 
-        // check() also rejects zero bounds.
         let err = s
             .explore()
             .max_runs(0)
@@ -1380,17 +677,16 @@ mod tests {
             }
         ));
 
-        // Subsequent non-zero setters and config() clear zero markers.
         let fixed_setter = s.explore().max_runs(0).max_runs(4);
-        assert!(fixed_setter.zero_bounds.validate().is_ok());
+        assert!(fixed_setter.bounds.resolve(fixed_setter.config).is_ok());
 
         let fixed_cfg = s
             .explore()
             .max_runs(0)
             .max_steps(0)
             .max_choice_runs(0)
-            .config(explore::BoundedExhaustiveConfig::default());
-        assert!(fixed_cfg.zero_bounds.validate().is_ok());
+            .config(crate_explore::BoundedExhaustiveConfig::default());
+        assert!(fixed_cfg.bounds.resolve(fixed_cfg.config).is_ok());
     }
 
     #[tokio::test]
@@ -1400,7 +696,7 @@ mod tests {
         let err = s
             .fuzz()
             .max_iterations(0)
-            .run(|_| async { sweep::InvariantStatus::Held })
+            .run(|_| async { crate_sweep::InvariantStatus::Held })
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1426,13 +722,13 @@ mod tests {
         ));
 
         let fixed_setter = s.fuzz().max_iterations(0).max_iterations(3);
-        assert!(!fixed_setter.max_iterations_zero);
+        assert!(fixed_setter.max_iterations.is_valid());
 
         let fixed_cfg = s
             .fuzz()
             .max_iterations(0)
             .config(coverage::CoverageGuidedConfig::new(ids::Seed(1)));
-        assert!(!fixed_cfg.max_iterations_zero);
+        assert!(fixed_cfg.max_iterations.is_valid());
     }
 
     #[tokio::test]
@@ -1451,20 +747,200 @@ mod tests {
         let fail_inv = |_out: sim::SimOutcome| async {
             panic!("invariant closure must not run when WorkerErrorHandling::Fail");
             #[allow(unreachable_code)]
-            sweep::InvariantStatus::Held
+            crate_sweep::InvariantStatus::Held
         };
         assert_eq!(
             eval_run_invariant(&fail_inv, check::WorkerErrorHandling::Fail, outcome.clone()).await,
-            sweep::InvariantStatus::Violated("w1 failed: boom".to_owned())
+            crate_sweep::InvariantStatus::Violated("w1 failed: boom".to_owned())
         );
 
         let ignore_inv = |out: sim::SimOutcome| async move {
             assert!(!out.all_workers_ok());
-            sweep::InvariantStatus::Held
+            crate_sweep::InvariantStatus::Held
         };
         assert_eq!(
             eval_run_invariant(&ignore_inv, check::WorkerErrorHandling::Ignore, outcome).await,
-            sweep::InvariantStatus::Held
+            crate_sweep::InvariantStatus::Held
         );
+    }
+
+    #[test]
+    fn scenario_and_builder_parity_setters_update_configs() {
+        let cfg = config::SimConfig::try_new("postgres://postgres@127.0.0.1:5432/postgres")
+            .unwrap()
+            .with_seed(ids::Seed(55));
+        let budget = ids::YieldBudget::new(3).unwrap();
+        let teardown = Duration::from_secs(7);
+        let wait_delay = Duration::from_millis(25);
+        let prefix_timeout = Duration::from_millis(90);
+
+        let s = Scenario::from_config(cfg)
+            .max_preemptions(5)
+            .yield_budget(budget)
+            .teardown_timeout(teardown)
+            .wait_observation_delay(wait_delay)
+            .prefix_arrival_timeout(prefix_timeout);
+
+        assert_eq!(s.config.seed, ids::Seed(55));
+        assert_eq!(s.max_preemptions, Some(ids::PreemptionBound(5)));
+        assert_eq!(s.yield_budget, Some(budget));
+        assert_eq!(s.config.proxy.teardown_timeout, teardown);
+        assert_eq!(s.config.proxy.wait_observation_delay, wait_delay);
+        assert_eq!(s.config.proxy.prefix_arrival_timeout, prefix_timeout);
+
+        let sweep_builder = s
+            .sweep()
+            .workers([ids::WorkerId(2)])
+            .site_kinds([fault::SiteKind::CommitBoundary])
+            .sql_list(["SELECT 1", "UPDATE t SET x = 1"])
+            .max_faults(4)
+            .sampling(fault::SamplingStrategy::Prefix);
+        assert!(sweep_builder.filter.workers.contains(&ids::WorkerId(2)));
+        assert!(
+            sweep_builder
+                .filter
+                .site_kinds
+                .contains(&fault::SiteKind::CommitBoundary)
+        );
+        assert_eq!(sweep_builder.filter.sql_fingerprints.len(), 2);
+        assert_eq!(sweep_builder.filter.max_faults, Some(4));
+        assert_eq!(
+            sweep_builder.filter.sampling,
+            fault::SamplingStrategy::Prefix
+        );
+
+        let fuzz_builder = s
+            .fuzz()
+            .faults([fault::FaultKind::DeadlockDetected])
+            .fault_policy(fault::FaultPolicy::permissive())
+            .max_faults(3)
+            .initial_seeds(2)
+            .max_preemptions(6)
+            .yield_budget(budget);
+        assert_eq!(fuzz_builder.config.fault.fault_kinds.len(), 1);
+        assert!(
+            fuzz_builder
+                .config
+                .fault
+                .fault_kinds
+                .contains(&fault::FaultKind::DeadlockDetected)
+        );
+        assert_eq!(
+            fuzz_builder.config.fault.fault_policy,
+            fault::FaultPolicy::permissive()
+        );
+        assert_eq!(fuzz_builder.config.fault.max_faults_per_run, 3);
+        assert_eq!(fuzz_builder.config.initial_seeds, 2);
+        assert_eq!(
+            fuzz_builder.config.schedule.max_preemption_bound,
+            ids::PreemptionBound(6)
+        );
+        assert_eq!(fuzz_builder.config.schedule.max_yield_budget, budget);
+    }
+
+    #[test]
+    fn outcome_helpers_and_shrink_accessors_report_expected_state() {
+        let initial_outcome = test_support::stub_outcome(
+            policy::ExplorationMode::ExhaustiveFaults,
+            vec![ids::WorkerId(1), ids::WorkerId(2)],
+            fault::IsolationLevel::ReadCommitted,
+            |_| {},
+        );
+        let min_outcome = test_support::stub_outcome(
+            policy::ExplorationMode::ExhaustiveFaults,
+            vec![ids::WorkerId(1)],
+            fault::IsolationLevel::ReadCommitted,
+            |_| {},
+        );
+        let min_trace = min_outcome.trace().clone();
+        let mut shrinker = core_shrink::ScenarioShrinker::new(
+            core_shrink::ShrinkCandidate::from_trace(&min_trace),
+        );
+        let report = loop {
+            match shrinker.next_step() {
+                core_shrink::ShrinkStep::Evaluate(_) => {
+                    shrinker.record_outcome(core_shrink::TestOutcome::ReproducesFailure);
+                }
+                core_shrink::ShrinkStep::Done(report) => break report,
+                other => panic!("unexpected shrink step: {other:?}"),
+            }
+        };
+        let expected_initial = report.initial_size;
+        let expected_final = report.final_size;
+        let expected_evals = report.evaluations;
+        let shrink_outcome = ScenarioShrinkOutcome {
+            report,
+            trace: Some(min_trace.clone()),
+        };
+
+        assert_eq!(shrink_outcome.initial_size(), expected_initial);
+        assert_eq!(shrink_outcome.final_size(), expected_final);
+        assert_eq!(shrink_outcome.evaluations(), expected_evals);
+        assert_eq!(shrink_outcome.minimal(), &shrink_outcome.report.minimal);
+        assert_eq!(shrink_outcome.trace(), Some(&min_trace));
+
+        let sweep_fail = ScenarioSweepOutcome {
+            sweep: crate_sweep::SweepOutcome::FailureFound {
+                fault: fault::ScheduledFault {
+                    worker: ids::WorkerId(1),
+                    site_index: ids::SiteIndex(0),
+                    kind: fault::FaultKind::AmbiguousCommit,
+                },
+                outcome: Box::new(initial_outcome.clone()),
+                reason: "dup".to_owned(),
+                faults_tested: 1,
+            },
+            shrunk: Some(shrink_outcome.clone()),
+        };
+        assert!(!sweep_fail.is_passed());
+        assert!(sweep_fail.is_failed());
+        assert_eq!(sweep_fail.failure_reason(), Some("dup"));
+        assert_eq!(sweep_fail.failing_trace(), Some(&min_trace));
+
+        let sweep_pass = ScenarioSweepOutcome {
+            sweep: crate_sweep::SweepOutcome::AllPassed {
+                baseline: Box::new(initial_outcome.clone()),
+                faults_tested: 2,
+            },
+            shrunk: None,
+        };
+        assert!(sweep_pass.is_passed());
+        assert!(!sweep_pass.is_failed());
+        assert_eq!(sweep_pass.failure_reason(), None);
+        assert_eq!(sweep_pass.failing_trace(), None);
+
+        let explore_fail = ScenarioExploreOutcome {
+            explore: crate_explore::BoundedExhaustiveOutcome::FailureFound {
+                run_index: 0,
+                choices: Vec::new(),
+                outcome: Box::new(initial_outcome.clone()),
+                reason: "skew".to_owned(),
+            },
+            shrunk: Some(shrink_outcome.clone()),
+        };
+        assert!(explore_fail.is_failed());
+        assert_eq!(explore_fail.failure_reason(), Some("skew"));
+        assert_eq!(explore_fail.failing_trace(), Some(&min_trace));
+
+        let fuzz_fail = ScenarioFuzzOutcome {
+            fuzz: crate_fuzz::CoverageGuidedOutcome::FailureFound {
+                run_index: 1,
+                input: coverage::EvolutionInput::new(
+                    ids::Seed(1),
+                    ids::PreemptionBound(1),
+                    ids::YieldBudget::DEFAULT,
+                    Vec::new(),
+                    Vec::new(),
+                    BTreeMap::new(),
+                ),
+                outcome: Box::new(initial_outcome),
+                reason: "fuzz".to_owned(),
+                total_features: 5,
+            },
+            shrunk: Some(shrink_outcome),
+        };
+        assert!(fuzz_fail.is_failed());
+        assert_eq!(fuzz_fail.failure_reason(), Some("fuzz"));
+        assert_eq!(fuzz_fail.failing_trace(), Some(&min_trace));
     }
 }

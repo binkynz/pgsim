@@ -37,11 +37,11 @@ with ProxySidecar.replay("/tmp/fail.trace", upstream=upstream, reset_sql="TRUNCA
     w.done()
 ```
 
-Use `worker.connection_url(custom_url)` when overriding the connection URL. Use `AsyncProxySidecar`, `AsyncControlRpcClient`, `AsyncWorker`, and `AsyncHarness` for `asyncio` workloads.
+Use `worker.connection_url(custom_url)` when overriding the connection URL. `ProxySidecar.worker(id)` / `AsyncProxySidecar.worker(id)` automatically register the worker with the broker over Control RPC before returning. Use `AsyncProxySidecar`, `AsyncControlRpcClient`, `AsyncWorker`, and `AsyncHarness` for `asyncio` workloads.
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors:
+`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors (`Harness.worker(id)` returns an unregistered handle; call `worker.register()` manually if not using `run()` / `run_workers()`):
 
 ```python
 from pgsim import Harness
@@ -56,10 +56,10 @@ with Harness.from_env() as harness:
 
 Use `harness.run_workers({1: w1, 2: w2})` when you need explicit worker IDs.
 
-## Typed CLI Runners (`explore` / `sweep`)
+## Typed CLI Runners (`explore`, `sweep`, `fuzz`, `shrink`)
 
 ```python
-from pgsim import explore, sweep
+from pgsim import explore, fuzz, shrink, sweep
 
 res = explore(
     ["python3", "-B", "app.py"],
@@ -67,26 +67,55 @@ res = explore(
     reset_sql="TRUNCATE items;",
     max_choice_runs=1,
     max_dpor_runs=16,
+    divergence="skip_and_continue",
 )
 assert res.ok, res.reason
 
 sw = sweep(
     ["python3", "-B", "app.py"],
     upstream=upstream,
+    seed=42,
     fault_kinds=("statement_timeout",),
+    sampling="uniform",
     reset_sql="TRUNCATE items;",
+    trace_out="/tmp/fail.trace",
 )
 assert sw.ok, f"{sw.fault}: {sw.reason}"
+
+fz = fuzz(
+    ["python3", "-B", "app.py"],
+    upstream=upstream,
+    seed=7,
+    max_iterations=64,
+    reset_sql="TRUNCATE items;",
+    trace_out="/tmp/fuzz.trace",
+)
+assert fz.ok, f"{fz.input}: {fz.reason}"
+
+sh = shrink(
+    "/tmp/fail.trace",
+    ["python3", "-B", "app.py"],
+    upstream=upstream,
+    reset_sql="TRUNCATE items;",
+    trace_out="/tmp/minimal.trace",
+)
+assert sh.ok and sh.reproduced
 ```
 
-`explore()` and `sweep()` return `ExploreResult` / `SweepResult` with `ok=False` on domain failures (valid `--json` output with non-zero exit), and raise `RuntimeError` only on spawn, timeout, or invalid JSON errors.
+All four runners accept `extra_args` (must not contain `"--"`), `cwd`, `env` (overlaid onto `os.environ`), `binary`, and `timeout`. They parse the unified `v1` JSON envelope (`snake_case` enums and 16-char lowercase hex `sql_fingerprint`) into frozen slotted dataclasses:
+
+- Results: `ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult` (with `ok=False` on domain failures such as `failure_found`, `baseline_failed`, or `not_reproduced`).
+- DTOs: `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`.
+
+Runners raise typed `PgsimError` subclasses (`SidecarError` on spawn failure, timeout, or CLI error envelopes; `SidecarProtocolError` on invalid JSON or malformed/missing schema fields including invalid `sql_fingerprint`; `ProtocolMismatchError` on `schema_version != 1`). All inherit from `RuntimeError`.
 
 Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers`.
 
 ## Types & Errors
 
 - Proof-carrying types (`pgsim.types`): `WorkerId`, `ChoiceDomain`, `CheckpointLabel`, `HostPort`, `PostgresEndpoint`, `ActiveWorkers`, `HarnessEnv`.
-- Exceptions (`pgsim.errors`, subclassing `RuntimeError`): `PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`.
+- Runner DTOs (`pgsim.runner`): `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`.
+- Exceptions (`pgsim.errors`, all subclassing `PgsimError` / `RuntimeError`): `PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`.
 - Sidecar config & events: `SidecarConfig`, `ReadyEvent`, `CompletedEvent`, `ErrorEvent`.
 
 ## Tests

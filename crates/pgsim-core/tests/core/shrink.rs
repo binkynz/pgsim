@@ -89,7 +89,7 @@ fn four_stage_shrinker_minimizes_workers_faults_preemptions_and_choices() {
 
     assert!(legacy.choices().is_empty());
 
-    let orphan_fault = r#"{"workers":[1],"faults":[{"worker":9,"site_index":0,"kind":"Disconnect"}],"preemptions":[],"choices":[]}"#;
+    let orphan_fault = r#"{"workers":[1],"faults":[{"worker":9,"site_index":0,"kind":"disconnect"}],"preemptions":[],"choices":[]}"#;
 
     assert!(serde_json::from_str::<shrink::ShrinkCandidate>(orphan_fault).is_err());
 

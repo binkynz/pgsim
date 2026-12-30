@@ -1,0 +1,448 @@
+"""Asynchronous subprocess lifecycle manager for ``pgsim proxy`` and ``pgsim replay``."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import Sequence
+from types import TracebackType
+
+from ._protocol import (
+    CompletedEvent,
+    DEFAULT_MAX_LINE_BYTES,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    DEFAULT_STARTUP_TIMEOUT_SECONDS,
+    DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS,
+    DEFAULT_TERMINATE_GRACE_SECONDS,
+    ErrorEvent,
+    MAX_STDERR_TAIL_BYTES,
+    ReadyEvent,
+    SidecarEvent,
+    parse_sidecar_event_line,
+)
+from ._sidecar_common import (
+    SidecarConfig,
+    _AsyncSidecarClosing,
+    _AsyncSidecarRunning,
+    _AsyncSidecarState,
+    _BaseProxySidecar,
+    _EventState,
+    _READ_CHUNK_BYTES,
+    _SidecarClosed,
+    _TailBuffer,
+    _close_rpc_timeout,
+    _error_from_event,
+    _format_runtime_error,
+    _format_startup_error,
+    _format_stderr_detail,
+)
+from .errors import (
+    ControlRpcError,
+    ProtocolMismatchError,
+    SidecarError,
+    SidecarProtocolError,
+    SidecarStartupError,
+    SidecarStateError,
+)
+from .rpc import AsyncControlRpcClient
+from .types import (
+    DivergenceModeInput,
+    FaultPolicyInput,
+    HostPort,
+    ListenAddress,
+    PostgresEndpoint,
+    WorkerId,
+)
+from .worker import AsyncWorker
+
+__all__ = ["AsyncProxySidecar"]
+
+
+async def _reap_async_process(
+    proc: asyncio.subprocess.Process,
+    *,
+    graceful: bool,
+    shutdown_deadline: float,
+) -> None:
+    if proc.returncode is not None:
+        return
+    exited = False
+    if graceful:
+        remaining = max(0.0, shutdown_deadline - time.monotonic())
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=remaining)
+                exited = True
+            except asyncio.TimeoutError:
+                pass
+    if not exited:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(
+                proc.wait(),
+                timeout=DEFAULT_TERMINATE_GRACE_SECONDS,
+            )
+            exited = True
+        except asyncio.TimeoutError:
+            pass
+    if not exited:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
+
+class AsyncProxySidecar(_BaseProxySidecar):
+    """Asynchronous ``asyncio`` lifecycle manager for ``pgsim proxy`` / ``pgsim replay``."""
+
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        ready_event: ReadyEvent,
+        rpc: AsyncControlRpcClient,
+        *,
+        stdout_task: asyncio.Task[None],
+        stderr_task: asyncio.Task[None],
+        events: _EventState,
+        stderr_tail: _TailBuffer,
+        shutdown_timeout: float,
+        upstream: PostgresEndpoint | str | None = None,
+    ) -> None:
+        self._state: _AsyncSidecarState = _AsyncSidecarRunning(
+            proc=proc,
+            ready_event=ready_event,
+            rpc=rpc,
+            stdout_task=stdout_task,
+            stderr_task=stderr_task,
+        )
+        self._events = events
+        self._stderr_tail = stderr_tail
+        self._shutdown_timeout = shutdown_timeout
+        self._upstream = (
+            PostgresEndpoint.coerce(upstream) if upstream is not None else None
+        )
+
+    @classmethod
+    async def from_config(cls, config: SidecarConfig) -> AsyncProxySidecar:
+        """Spawn a sidecar asynchronously from a validated :class:`SidecarConfig`."""
+        cmd = config.build_command()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=DEFAULT_MAX_LINE_BYTES + 2,
+            )
+        except OSError as exc:
+            raise SidecarStartupError(f"failed to spawn pgsim proxy: {exc}") from exc
+
+        stdout_pipe = proc.stdout
+        stderr_pipe = proc.stderr
+        if stdout_pipe is None or stderr_pipe is None:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise SidecarStartupError("pgsim proxy subprocess did not expose stdout/stderr pipes")
+
+        loop = asyncio.get_running_loop()
+        ready_future: asyncio.Future[ReadyEvent] = loop.create_future()
+        events = _EventState()
+        stderr_tail = _TailBuffer(MAX_STDERR_TAIL_BYTES)
+
+        async def _drain_stderr() -> None:
+            try:
+                while True:
+                    chunk = await stderr_pipe.read(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    stderr_tail.append(chunk)
+            except OSError:
+                pass
+
+        async def _drain_stdout() -> None:
+            try:
+                while True:
+                    try:
+                        raw = await stdout_pipe.readline()
+                    except (ValueError, asyncio.LimitOverrunError) as exc:
+                        err = SidecarProtocolError(
+                            f"pgsim proxy stdout line exceeded maximum size: {exc}"
+                        )
+                        if not ready_future.done():
+                            ready_future.set_exception(err)
+                        elif events.error is None:
+                            events.error = err
+                        continue
+                    if not raw:
+                        break
+                    try:
+                        event: SidecarEvent | None = parse_sidecar_event_line(
+                            raw, DEFAULT_MAX_LINE_BYTES
+                        )
+                    except (ProtocolMismatchError, SidecarProtocolError) as exc:
+                        if not ready_future.done():
+                            ready_future.set_exception(exc)
+                        elif isinstance(exc, SidecarProtocolError) and events.error is None:
+                            events.error = exc
+                        continue
+
+                    if event is None:
+                        continue
+                    if isinstance(event, ReadyEvent):
+                        if not ready_future.done():
+                            ready_future.set_result(event)
+                    elif isinstance(event, CompletedEvent):
+                        events.completed = event
+                    elif isinstance(event, ErrorEvent):
+                        err = _error_from_event(event)
+                        if events.error is None:
+                            events.error = err
+                        if not ready_future.done():
+                            ready_future.set_exception(err)
+                        elif events.rpc is not None:
+                            events.rpc._abort()
+            except OSError:
+                pass
+            finally:
+                if not ready_future.done():
+                    ready_future.set_exception(
+                        SidecarStartupError("pgsim proxy exited before emitting ready event")
+                    )
+
+        stdout_task = asyncio.create_task(_drain_stdout(), name="pgsim-async-sidecar-stdout")
+        stderr_task = asyncio.create_task(_drain_stderr(), name="pgsim-async-sidecar-stderr")
+
+        async def _cleanup() -> str:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            return stderr_tail.text()
+
+        deadline = time.monotonic() + config.startup_timeout
+        try:
+            ready = await asyncio.wait_for(ready_future, timeout=config.startup_timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"timed out after {config.startup_timeout:.1f}s "
+                    "connecting to pgsim Control RPC"
+                )
+            rpc = await AsyncControlRpcClient.from_addr(
+                ready.rpc_endpoint,
+                connect_timeout=remaining,
+            )
+            events.rpc = rpc
+            if events.error is not None and events.completed is None:
+                await rpc.close()
+                stderr = await _cleanup()
+                raise _format_runtime_error(events.error, stderr)
+            return cls(
+                proc,
+                ready,
+                rpc,
+                stdout_task=stdout_task,
+                stderr_task=stderr_task,
+                events=events,
+                stderr_tail=stderr_tail,
+                shutdown_timeout=config.shutdown_timeout,
+                upstream=config.upstream,
+            )
+        except TimeoutError as exc:
+            stderr = await _cleanup()
+            detail = _format_stderr_detail(stderr)
+            raise TimeoutError(
+                f"timed out after {config.startup_timeout:.1f}s "
+                f"waiting for pgsim proxy ready event{detail}"
+            ) from exc
+        except ProtocolMismatchError:
+            await _cleanup()
+            raise
+        except BaseException as exc:
+            stderr = await _cleanup()
+            if isinstance(exc, (SidecarProtocolError, SidecarStartupError)):
+                formatted = _format_startup_error(exc, stderr)
+                raise formatted from exc
+            if isinstance(exc, Exception):
+                raise _format_startup_error(exc, stderr) from exc
+            raise
+
+    @classmethod
+    async def start(
+        cls,
+        upstream: PostgresEndpoint | str,
+        *,
+        binary: str | None = None,
+        listen: ListenAddress | HostPort | str = "127.0.0.1:0",
+        rpc_listen: ListenAddress | HostPort | str = "127.0.0.1:0",
+        seed: int | None = None,
+        max_preemptions: int | None = None,
+        yield_budget: int | None = None,
+        faults: Sequence[str] = (),
+        fault_policy: FaultPolicyInput | None = None,
+        reset_sql: str | None = None,
+        trace_out: str | os.PathLike[str] | None = None,
+        replay_trace: str | os.PathLike[str] | None = None,
+        divergence: DivergenceModeInput | None = None,
+        extra_args: Sequence[str] = (),
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    ) -> AsyncProxySidecar:
+        """Spawn the sidecar asynchronously, verify ``ready``, and connect async Control RPC."""
+        config = SidecarConfig.create(
+            upstream,
+            binary=binary,
+            listen=listen,
+            rpc_listen=rpc_listen,
+            seed=seed,
+            max_preemptions=max_preemptions,
+            yield_budget=yield_budget,
+            faults=faults,
+            fault_policy=fault_policy,
+            reset_sql=reset_sql,
+            trace_out=trace_out,
+            replay_trace=replay_trace,
+            divergence=divergence,
+            extra_args=extra_args,
+            startup_timeout=startup_timeout,
+            shutdown_timeout=shutdown_timeout,
+        )
+        return await cls.from_config(config)
+
+    @classmethod
+    async def replay(
+        cls,
+        trace_path: str | os.PathLike[str],
+        *,
+        upstream: PostgresEndpoint | str,
+        binary: str | None = None,
+        listen: ListenAddress | HostPort | str = "127.0.0.1:0",
+        rpc_listen: ListenAddress | HostPort | str = "127.0.0.1:0",
+        fault_policy: FaultPolicyInput | None = None,
+        reset_sql: str | None = None,
+        divergence: DivergenceModeInput | None = None,
+        trace_out: str | os.PathLike[str] | None = None,
+        extra_args: Sequence[str] = (),
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    ) -> AsyncProxySidecar:
+        """Start an async sidecar running ``pgsim replay <trace_path>``."""
+        return await cls.start(
+            upstream,
+            binary=binary,
+            listen=listen,
+            rpc_listen=rpc_listen,
+            fault_policy=fault_policy,
+            reset_sql=reset_sql,
+            trace_out=trace_out,
+            replay_trace=trace_path,
+            divergence=divergence,
+            extra_args=extra_args,
+            startup_timeout=startup_timeout,
+            shutdown_timeout=shutdown_timeout,
+        )
+
+    async def __aenter__(self) -> AsyncProxySidecar:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    def _require_running(self) -> _AsyncSidecarRunning:
+        if isinstance(self._state, _AsyncSidecarRunning):
+            return self._state
+        raise SidecarStateError("AsyncProxySidecar has been closed")
+
+    @property
+    def ready_event(self) -> ReadyEvent:
+        """Parsed ``ready`` NDJSON event emitted by the sidecar on startup."""
+        return self._require_running().ready_event
+
+    @property
+    def rpc(self) -> AsyncControlRpcClient:
+        """Connected async Control RPC client talking to this sidecar."""
+        return self._require_running().rpc
+
+    @property
+    def completed_event(self) -> CompletedEvent | None:
+        """Parsed ``completed`` NDJSON event emitted on shutdown, if received."""
+        return self._events.completed
+
+    @property
+    def last_error(self) -> SidecarError | None:
+        """Last ``error`` or post-ready protocol error emitted by the sidecar, if any."""
+        return self._events.error
+
+    async def worker(self, worker_id: WorkerId | int) -> AsyncWorker:
+        """Register ``worker_id`` with the broker and return a bound :class:`AsyncWorker`."""
+        running = self._require_running()
+        worker = AsyncWorker(
+            worker_id,
+            running.rpc,
+            proxy_endpoint=running.ready_event.proxy_endpoint,
+            proxy_url=self._upstream,
+        )
+        await worker.register()
+        return worker
+
+    async def _perform_close(self, state: _AsyncSidecarRunning) -> CompletedEvent | None:
+        shutdown_deadline = time.monotonic() + self._shutdown_timeout
+        graceful = False
+        try:
+            rpc_timeout = _close_rpc_timeout(shutdown_deadline, self._shutdown_timeout)
+            await state.rpc.shutdown(timeout=rpc_timeout)
+            graceful = True
+        except (ControlRpcError, OSError):
+            pass
+        finally:
+            await state.rpc.close()
+
+        await _reap_async_process(
+            state.proc,
+            graceful=graceful,
+            shutdown_deadline=shutdown_deadline,
+        )
+        await asyncio.gather(
+            asyncio.wait_for(state.stdout_task, timeout=DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS),
+            asyncio.wait_for(state.stderr_task, timeout=DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS),
+            return_exceptions=True,
+        )
+        completed = self._events.completed
+        raw_err = self._events.error
+        final_error = (
+            _format_runtime_error(raw_err, self._stderr_tail.text())
+            if raw_err is not None and completed is None
+            else None
+        )
+        if final_error is not None:
+            self._events.error = final_error
+        self._state = _SidecarClosed(completed_event=completed, error=final_error)
+        if final_error is not None and completed is None:
+            raise final_error
+        return completed
+
+    async def close(self) -> CompletedEvent | None:
+        """Gracefully shut down RPC and reap the async sidecar subprocess."""
+        state = self._state
+        if isinstance(state, _SidecarClosed):
+            if state.error is not None and state.completed_event is None:
+                raise state.error
+            return state.completed_event
+        if isinstance(state, _AsyncSidecarClosing):
+            return await asyncio.shield(state.task)
+
+        task = asyncio.create_task(self._perform_close(state), name="pgsim-async-sidecar-close")
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        self._state = _AsyncSidecarClosing(task=task)
+        return await asyncio.shield(task)

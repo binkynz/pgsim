@@ -2,7 +2,7 @@
 
 use std::future::{self, Future};
 
-use pgsim_core::fault;
+use pgsim_core::{fault, trace};
 
 use crate::sim;
 
@@ -74,6 +74,42 @@ pub enum SweepOutcome {
         /// Number of single-fault runs executed up to and including this failure.
         faults_tested: usize,
     },
+}
+
+impl SweepOutcome {
+    /// Returns `true` when the baseline and every single-fault run satisfied the invariant.
+    #[must_use]
+    pub const fn is_passed(&self) -> bool {
+        matches!(self, Self::AllPassed { .. })
+    }
+
+    /// Returns `true` when either the baseline or a single-fault run violated the invariant.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        !self.is_passed()
+    }
+
+    /// Returns the invariant violation message when the sweep stopped on a failure.
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed { reason, .. } | Self::FailureFound { reason, .. } => {
+                Some(reason.as_str())
+            }
+        }
+    }
+
+    /// Returns the redacted trace of the failing run, if the sweep failed.
+    #[must_use]
+    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed { outcome, .. } | Self::FailureFound { outcome, .. } => {
+                Some(outcome.trace())
+            }
+        }
+    }
 }
 
 /// Runs a clean baseline followed by every valid single-fault plan generated from observed sites,
@@ -151,7 +187,7 @@ impl SweepRunner {
     /// Propagates any error `E` returned by `run_once`.
     pub async fn run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
         &self,
-        mut run_once: RunFn,
+        run_once: RunFn,
         mut check: CheckFn,
     ) -> Result<SweepOutcome, E>
     where
@@ -160,9 +196,34 @@ impl SweepRunner {
         CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
         CheckFut: Future<Output = InvariantStatus>,
     {
+        self.try_run_async(run_once, |outcome| {
+            let fut = check(outcome);
+            async move { Ok(fut.await) }
+        })
+        .await
+    }
+
+    /// Executes the clean baseline (`run_once(None)`), expands candidate sites into single-fault
+    /// plans via [`fault::SweepGenerator::from_baseline_filtered`], and stops at the first
+    /// violation or check error reported by a fallible async invariant check.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error `E` returned by `run_once` or `check`.
+    pub async fn try_run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
+        &self,
+        mut run_once: RunFn,
+        mut check: CheckFn,
+    ) -> Result<SweepOutcome, E>
+    where
+        RunFn: FnMut(Option<fault::FaultPlan>) -> RunFut,
+        RunFut: Future<Output = Result<sim::SimOutcome, E>>,
+        CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
+        CheckFut: Future<Output = Result<InvariantStatus, E>>,
+    {
         let baseline = run_once(None).await?;
 
-        if let InvariantStatus::Violated(reason) = check(&baseline).await {
+        if let InvariantStatus::Violated(reason) = check(&baseline).await? {
             return Ok(SweepOutcome::BaselineFailed {
                 outcome: Box::new(baseline),
                 reason,
@@ -183,7 +244,7 @@ impl SweepRunner {
             let outcome = run_once(Some(plan)).await?;
             let faults_tested = idx + 1;
 
-            if let InvariantStatus::Violated(reason) = check(&outcome).await {
+            if let InvariantStatus::Violated(reason) = check(&outcome).await? {
                 return Ok(SweepOutcome::FailureFound {
                     fault: item.clone(),
                     outcome: Box::new(outcome),

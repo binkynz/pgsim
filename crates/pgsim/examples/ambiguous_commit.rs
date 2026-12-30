@@ -5,7 +5,7 @@
 //! cargo run -p pgsim --example ambiguous_commit
 //! ```
 
-use pgsim::{error, prelude::*, sweep};
+use pgsim::prelude::*;
 
 const SEED: Seed = Seed(303);
 
@@ -32,7 +32,7 @@ async fn run_variant(
     db: &pgsim_testdb::TestDb,
     reset_sql: &'static str,
     insert_sql: &'static str,
-) -> Result<sweep::SweepOutcome, error::SimError> {
+) -> Result<SweepOutcome, SimError> {
     let outcome = Scenario::try_new(db.database_url())?
         .seed(SEED)
         .reset_sql(reset_sql)
@@ -42,7 +42,7 @@ async fn run_variant(
             client.simple_query(insert_sql).await?;
 
             match client.simple_query("COMMIT").await {
-                Ok(_) => Ok::<_, error::SimError>(()),
+                Ok(_) => Ok::<_, SimError>(()),
                 Err(err) if is_connection_reset(&err) => {
                     drop(client);
                     let retry = worker.connect().await?;
@@ -62,11 +62,11 @@ async fn run_variant(
                 .await?;
 
             if rows == 1 {
-                Ok::<_, error::SimError>(InvariantStatus::ok())
+                ctx.pass()
             } else {
-                Ok(ctx.violated(format!(
+                ctx.fail(format!(
                     "ambiguous commit duplicate: expected 1 ledger row, got {rows}"
-                )))
+                ))
             }
         })
         .await?;
@@ -78,14 +78,14 @@ async fn run_variant(
 async fn main() -> BoxResult<()> {
     pgsim_testdb::TestPostgres::with_db(|db| async move {
         match run_variant(&db, BUGGY_RESET_SQL, BUGGY_INSERT_SQL).await? {
-            sweep::SweepOutcome::FailureFound { reason, .. } => {
+            SweepOutcome::FailureFound { reason, .. } => {
                 println!("buggy (blind retry): caught -> {reason}");
             }
             other => return Err(format!("expected duplicate failure, got {other:?}").into()),
         }
 
         match run_variant(&db, FIXED_RESET_SQL, FIXED_INSERT_SQL).await? {
-            sweep::SweepOutcome::AllPassed { faults_tested, .. } => {
+            SweepOutcome::AllPassed { faults_tested, .. } => {
                 println!("fixed (ON CONFLICT DO NOTHING): passed ({faults_tested} fault tested)");
             }
             other => return Err(format!("expected idempotent retry to pass, got {other:?}").into()),

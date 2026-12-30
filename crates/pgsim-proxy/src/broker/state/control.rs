@@ -7,8 +7,10 @@ use pgsim_core::{coordinator, fault, ids, lock_graph, observer, policy, trace};
 use pgwire_core::cancel;
 use tokio::sync::oneshot;
 
-use super as state;
-use crate::{broker, config, error};
+use crate::{
+    broker::{self, state},
+    config, error,
+};
 
 impl<P, O, F> state::BrokerState<P, O, F>
 where
@@ -69,12 +71,9 @@ where
             }
         }
 
-        if self.config.proxy.lock_observation == config::LockObservationMode::WaitAndRelationLocks {
-            let step = self
-                .connections
-                .dispatch_step(conn)
-                .unwrap_or_else(|| self.engines.coordinator.current_step());
-
+        if self.config.proxy.lock_observation == config::LockObservationMode::WaitAndRelationLocks
+            && let Some(step) = self.connections.dispatch_step(conn)
+        {
             // Invalidate dispatch_step while pg_locks capture is in flight so late
             // BlockingPidsPolled results cannot mutate a completed step.
             self.connections.mark_capturing_locks(conn);

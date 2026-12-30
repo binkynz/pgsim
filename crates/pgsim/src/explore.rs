@@ -2,7 +2,7 @@
 
 use std::future::{self, Future};
 
-use pgsim_core::{choice, error as core_error, ids, policy::dpor};
+use pgsim_core::{choice, error as core_error, ids, policy::dpor, trace};
 
 use crate::{sim, sweep};
 
@@ -153,6 +153,38 @@ pub enum BoundedExhaustiveOutcome {
     },
 }
 
+impl BoundedExhaustiveOutcome {
+    /// Returns `true` when every explored choice tape and DPOR schedule passed.
+    #[must_use]
+    pub const fn is_passed(&self) -> bool {
+        matches!(self, Self::AllPassed { .. })
+    }
+
+    /// Returns `true` when exploration stopped on an invariant violation.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        !self.is_passed()
+    }
+
+    /// Returns the invariant violation message when exploration failed.
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    /// Returns the redacted trace of the failing run, if exploration failed.
+    #[must_use]
+    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { outcome, .. } => Some(outcome.trace()),
+        }
+    }
+}
+
 /// Nested explorer running an outer `choice::ChoiceTree` over `any()` choices and an inner
 /// `dpor::DporExplorer` over lock-driven interleavings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +235,7 @@ impl BoundedExhaustiveRunner {
     /// schedule divergence.
     pub async fn run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
         &self,
-        mut run_once: RunFn,
+        run_once: RunFn,
         mut check: CheckFn,
     ) -> Result<BoundedExhaustiveOutcome, ExploreError<E>>
     where
@@ -211,6 +243,31 @@ impl BoundedExhaustiveRunner {
         RunFut: Future<Output = Result<DporRunOutcome, E>>,
         CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
         CheckFut: Future<Output = sweep::InvariantStatus>,
+    {
+        self.try_run_async(run_once, |outcome| {
+            let fut = check(outcome);
+            async move { Ok(fut.await) }
+        })
+        .await
+    }
+
+    /// Explores choice tapes and DPOR schedules, stopping at the first invariant violation or
+    /// check error reported by a fallible async checker.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ExploreError`] from `run_once`, `check`, choice prefix divergence, or
+    /// fail-fast schedule divergence.
+    pub async fn try_run_async<RunFn, RunFut, CheckFn, CheckFut, E>(
+        &self,
+        mut run_once: RunFn,
+        mut check: CheckFn,
+    ) -> Result<BoundedExhaustiveOutcome, ExploreError<E>>
+    where
+        RunFn: FnMut(RunPlan) -> RunFut,
+        RunFut: Future<Output = Result<DporRunOutcome, E>>,
+        CheckFn: FnMut(&sim::SimOutcome) -> CheckFut,
+        CheckFut: Future<Output = Result<sweep::InvariantStatus, E>>,
     {
         let mut choice_tree = choice::ChoiceTree::new(self.config.choice_bounds);
         let mut runs_executed = 0usize;
@@ -229,7 +286,7 @@ impl BoundedExhaustiveRunner {
 
                 match run_once(plan).await? {
                     DporRunOutcome::Completed { outcome, policy } => {
-                        if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await {
+                        if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await? {
                             return Ok(BoundedExhaustiveOutcome::FailureFound {
                                 run_index,
                                 choices: outcome.broker.choices.clone(),

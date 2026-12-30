@@ -10,14 +10,19 @@ import {
   workerApplicationName,
 } from "./types.ts";
 import type { CheckpointLabel, WorkerId } from "./types.ts";
-import { formatPostgresEndpoint, normalizeHostPort, rewritePostgresEndpoint } from "./url.ts";
-import type { HostPort, PostgresEndpoint } from "./url.ts";
+import {
+  formatPostgresEndpoint,
+  normalizeHostPort,
+  resolveUpstreamEndpoint,
+  rewritePostgresEndpoint,
+} from "./url.ts";
+import type { HostPort, HostPortInput, PostgresEndpoint } from "./url.ts";
 
 export { APP_NAME_PREFIX } from "./types.ts";
 
 export type WorkerOptions =
   | {
-      readonly proxyEndpoint?: HostPort | string;
+      readonly proxyEndpoint?: HostPort | HostPortInput | string;
       readonly proxyUrl?: PostgresEndpoint | string;
       readonly proxyAddr?: never;
       readonly proxyHost?: never;
@@ -80,9 +85,7 @@ function resolveProxyUrl(options: WorkerOptions): PostgresEndpoint | undefined {
     return undefined;
   }
 
-  return typeof options.proxyUrl === "string"
-    ? parsePostgresEndpoint(options.proxyUrl)
-    : options.proxyUrl;
+  return resolveUpstreamEndpoint(options.proxyUrl, "proxyUrl");
 }
 
 /**
@@ -103,6 +106,9 @@ export class Worker {
     this.rpc = rpc;
     this.proxyEndpoint = resolveProxyEndpoint(options);
     this.proxyUrl = resolveProxyUrl(options);
+    if (this.proxyUrl !== undefined && this.proxyEndpoint === undefined) {
+      throw new ParseError("proxyUrl requires a proxy endpoint", "proxyEndpoint");
+    }
   }
 
   get applicationName(): string {

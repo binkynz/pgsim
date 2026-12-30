@@ -8,9 +8,8 @@ use pgsim_core::{choice, coordinator, error as core_error, fault, ids, observer,
 use pgwire_core::cancel;
 use tokio::sync::watch;
 
-use super as broker;
 use super::{connections, effects, handle, ledger};
-use crate::error;
+use crate::{broker, error};
 
 mod control;
 mod scheduling;
@@ -54,6 +53,69 @@ impl ArrivalWaitState {
     fn clear_deadline(&mut self) {
         if matches!(self, Self::Waiting { .. }) {
             *self = Self::Idle;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
+    fn reset_if_stale(
+        &mut self,
+        current_step: ids::StepIndex,
+        has_waiters: impl FnOnce(ids::WorkerId) -> bool,
+    ) {
+        let is_stale = match *self {
+            Self::TimedOut { step, kind } => {
+                step != current_step
+                    || matches!(kind, ArrivalWaitKind::Prefix { worker } if has_waiters(worker))
+            }
+            Self::Idle | Self::Waiting { .. } => false,
+        };
+        if is_stale {
+            *self = Self::Idle;
+        }
+    }
+
+    fn is_timed_out(&self, current_step: ids::StepIndex, target: ArrivalWaitKind) -> bool {
+        matches!(
+            self,
+            Self::TimedOut { step, kind } if *step == current_step && *kind == target
+        )
+    }
+
+    fn arm_if_different(&mut self, target: ArrivalWaitKind, timeout: std::time::Duration) {
+        if !matches!(self, Self::Waiting { kind, .. } if *kind == target) {
+            *self = Self::Waiting {
+                kind: target,
+                deadline: tokio::time::Instant::now() + timeout,
+            };
+        }
+    }
+
+    fn take_waiting_kind(&mut self) -> Option<ArrivalWaitKind> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Waiting { kind, .. } => Some(kind),
+            Self::Idle | Self::TimedOut { .. } => None,
+        }
+    }
+
+    fn record_timeout(
+        &mut self,
+        current_step: ids::StepIndex,
+        timed_out_kind: Option<ArrivalWaitKind>,
+        fallback_prefix: Option<ids::WorkerId>,
+    ) {
+        if let Some(kind) = timed_out_kind {
+            *self = Self::TimedOut {
+                step: current_step,
+                kind,
+            };
+        } else if let Some(worker) = fallback_prefix {
+            *self = Self::TimedOut {
+                step: current_step,
+                kind: ArrivalWaitKind::Prefix { worker },
+            };
         }
     }
 }
@@ -202,9 +264,9 @@ where
         }
     }
 
-    fn set_arrival_wait(&mut self, next: ArrivalWaitState) {
+    fn reset_arrival_wait(&mut self) {
         if let Some(state) = self.health.arrival_wait_mut() {
-            *state = next;
+            state.reset();
         }
     }
 
@@ -217,12 +279,10 @@ where
     }
 
     pub(super) fn on_arrival_timeout(&mut self) -> Vec<effects::BrokerEffect> {
-        let timed_out_kind = match self.health.arrival_wait() {
-            Some(ArrivalWaitState::Waiting { kind, .. }) => Some(*kind),
-            _ => None,
-        };
-
-        self.set_arrival_wait(ArrivalWaitState::Idle);
+        let timed_out_kind = self
+            .health
+            .arrival_wait_mut()
+            .and_then(ArrivalWaitState::take_waiting_kind);
 
         if !self.health.is_healthy()
             || self.is_stopping()
@@ -232,19 +292,13 @@ where
             return Vec::new();
         }
 
-        if let Some(kind) = timed_out_kind {
-            self.set_arrival_wait(ArrivalWaitState::TimedOut {
-                step: self.engines.coordinator.current_step(),
-                kind,
-            });
-        } else if let policy::ExpectedStep::Strict {
-            next: Some(expected),
-        } = self.engines.coordinator.expected_step()
-        {
-            self.set_arrival_wait(ArrivalWaitState::TimedOut {
-                step: self.engines.coordinator.current_step(),
-                kind: ArrivalWaitKind::Prefix { worker: expected },
-            });
+        let current_step = self.engines.coordinator.current_step();
+        let fallback_prefix = match self.engines.coordinator.expected_step() {
+            policy::ExpectedStep::Strict { next } => next,
+            _ => None,
+        };
+        if let Some(state) = self.health.arrival_wait_mut() {
+            state.record_timeout(current_step, timed_out_kind, fallback_prefix);
         }
 
         let mut out = Vec::new();
@@ -358,7 +412,7 @@ where
     }
 
     pub(super) fn into_run_output(mut self) -> broker::BrokerRunOutput<P> {
-        self.set_arrival_wait(ArrivalWaitState::Idle);
+        self.reset_arrival_wait();
         let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
 
         if let Some(fatal) = self.health.into_fatal() {
@@ -491,7 +545,7 @@ where
                 let _ = reply.send(self.build_status());
             }
             handle::LifecycleCmd::Shutdown { reply } => {
-                self.set_arrival_wait(ArrivalWaitState::Idle);
+                self.reset_arrival_wait();
                 let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
                 let _ = reply.send(());
                 out.push(effects::BrokerEffect::Stop);

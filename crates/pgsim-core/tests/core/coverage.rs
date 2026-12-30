@@ -205,16 +205,16 @@ fn collector_captures_trace_and_wire_signals_with_serde_roundtrip() {
 
     assert_eq!(decoded, snap);
 
-    let bad_sqlstate = r#"[{"SqlError":{"sqlstate":"40p01"}}]"#;
+    let bad_sqlstate = r#"[{"sql_error":{"sqlstate":"40p01"}}]"#;
     assert!(serde_json::from_str::<observer::CoverageSnapshot>(bad_sqlstate).is_err());
 
-    let bad_tx = r#"[{"TxTransition":{"from":"Idle","to":"Bogus"}}]"#;
+    let bad_tx = r#"[{"tx_transition":{"from":"idle","to":"Bogus"}}]"#;
     assert!(serde_json::from_str::<observer::CoverageSnapshot>(bad_tx).is_err());
 
-    let bad_choice = r#"[{"ChoiceTaken":{"index":0,"domain":2,"value":999999999}}]"#;
+    let bad_choice = r#"[{"choice_taken":{"index":0,"domain":2,"value":999999999}}]"#;
     assert!(serde_json::from_str::<observer::CoverageSnapshot>(bad_choice).is_err());
 
-    let valid_tx = r#"[{"TxTransition":{"from":"InTransaction","to":"Failed"}}]"#;
+    let valid_tx = r#"[{"tx_transition":{"from":"in_transaction","to":"failed"}}]"#;
     let parsed_tx: observer::CoverageSnapshot = serde_json::from_str(valid_tx).unwrap();
     assert!(parsed_tx.contains(&observer::CoverageFeature::TxTransition(
         observer::TxStatusTransition {

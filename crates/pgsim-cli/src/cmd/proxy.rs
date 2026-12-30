@@ -1,6 +1,6 @@
 //! `pgsim proxy` subcommand launching the deterministic proxy and Control RPC sidecar.
 
-use std::{borrow::Cow, process::ExitCode, str::FromStr};
+use std::process::ExitCode;
 
 use clap::Args;
 use pgsim::core::{
@@ -10,32 +10,6 @@ use pgsim::core::{
 use pgsim_proxy::config as proxy_config;
 
 use crate::{args, error, server};
-
-/// CLI representation of a single `--fault <worker:site:kind>` argument.
-///
-/// Accepts both bare numeric worker IDs (`1:0:disconnect`) and canonical `w`-prefixed IDs
-/// (`w1:0:disconnect`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FaultSpecArg(pub(crate) fault::ScheduledFault);
-
-impl FromStr for FaultSpecArg {
-    type Err = error::CliError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let normalized = if raw.starts_with(|c: char| c.is_ascii_digit()) {
-            Cow::Owned(format!("w{raw}"))
-        } else {
-            Cow::Borrowed(raw)
-        };
-
-        fault::ScheduledFault::from_str(&normalized)
-            .map(Self)
-            .map_err(|err| error::CliError::InvalidFaultSpec {
-                raw: raw.to_owned(),
-                reason: err.to_string(),
-            })
-    }
-}
 
 /// Arguments for `pgsim proxy`.
 #[derive(Debug, Args)]
@@ -48,7 +22,7 @@ pub(crate) struct ProxyCmd {
     pub(crate) pct: args::PctArgs,
     /// Optional repeatable fault schedule in `<worker:site:kind>` format.
     #[arg(long = "fault")]
-    pub(crate) faults: Vec<FaultSpecArg>,
+    pub(crate) faults: Vec<args::FaultSpecArg>,
 }
 
 impl ProxyCmd {
@@ -74,12 +48,16 @@ impl ProxyCmd {
             trace_out: self.server.trace_out,
         };
 
-        run_cfg.run_with_policy(sched_policy, fault_plan).await
+        run_cfg
+            .run_with_policy(sched_policy, fault_plan, None)
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]
@@ -101,24 +79,24 @@ mod tests {
         ];
 
         for (raw, expected_kind) in cases {
-            let parsed = FaultSpecArg::from_str(raw).unwrap().0;
+            let parsed = args::FaultSpecArg::from_str(raw).unwrap().0;
             assert_eq!(parsed.kind, expected_kind);
         }
     }
 
     #[test]
     fn rejects_malformed_fault_specs() {
-        assert!(FaultSpecArg::from_str("1:0").is_err());
-        assert!(FaultSpecArg::from_str("1:0:disconnect:extra").is_err());
-        assert!(FaultSpecArg::from_str("abc:0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("1:xyz:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("1:0:bogus").is_err());
-        assert!(FaultSpecArg::from_str("+1:0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("w+1:0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("1:+0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("w:0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("W1:0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str(":0:disconnect").is_err());
-        assert!(FaultSpecArg::from_str("1::disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("1:0").is_err());
+        assert!(args::FaultSpecArg::from_str("1:0:disconnect:extra").is_err());
+        assert!(args::FaultSpecArg::from_str("abc:0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("1:xyz:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("1:0:bogus").is_err());
+        assert!(args::FaultSpecArg::from_str("+1:0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("w+1:0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("1:+0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("w:0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("W1:0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str(":0:disconnect").is_err());
+        assert!(args::FaultSpecArg::from_str("1::disconnect").is_err());
     }
 }

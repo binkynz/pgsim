@@ -107,11 +107,7 @@ class _BaseWorker:
             raise ValueError("Worker has no proxy_url configured")
         if self._proxy_endpoint is None:
             raise ValueError("Worker has no proxy endpoint configured")
-        return (
-            PostgresEndpoint.coerce(self._proxy_url)
-            .with_target(self._proxy_endpoint, self.application_name)
-            .to_url()
-        )
+        return self._proxy_url.with_target(self._proxy_endpoint, self.application_name).to_url()
 
     def connection_url(self, base_url: PostgresEndpoint | str) -> str:
         """Rewrite ``base_url`` to route through the proxy with this worker's ``application_name``."""

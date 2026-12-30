@@ -19,8 +19,9 @@ import {
   parseChoiceDomain,
   parseHostPort,
   parseWorkerId,
+  validatePositiveTimeout,
 } from "./types.ts";
-import type { CheckpointLabel, ChoiceDomain, HostPort, WorkerId } from "./types.ts";
+import type { CheckpointLabel, ChoiceDomain, HostPort, HostPortInput, WorkerId } from "./types.ts";
 import { normalizeHostPort } from "./url.ts";
 
 export { PROTOCOL_VERSION, SDK_VERSION } from "./protocol.ts";
@@ -65,14 +66,6 @@ type RpcState =
       readonly pending: PendingRequest[];
     }
   | { readonly kind: "closed" };
-
-function validatePositiveTimeout(value: number, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    throw new ParseError(`${field} must be a finite number > 0, got ${String(value)}`, field);
-  }
-
-  return value;
-}
 
 function validateMaxLineBytes(value: number): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
@@ -168,7 +161,7 @@ export class ControlRpcClient {
   }
 
   static fromEndpoint(
-    endpoint: HostPort,
+    endpoint: HostPort | HostPortInput,
     options: ControlRpcOptions = {},
   ): Promise<ControlRpcClient> {
     let normalized: HostPort;

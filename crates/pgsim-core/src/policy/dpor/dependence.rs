@@ -58,6 +58,7 @@ impl fmt::Display for RelationOid {
 ///
 /// Relation locks use all eight modes; advisory locks use `Share` and `Exclusive`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PgLockMode {
     /// `AccessShareLock` (`SELECT` without row locking).
@@ -171,6 +172,7 @@ impl FromStr for PgLockMode {
 
 /// Whether a PostgreSQL lock entry is currently held or waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LockGrantState {
     /// Lock is currently granted to the session.
@@ -236,7 +238,7 @@ enum AccessFootprintInner {
 
 /// Wire representation matching the JSON encoding of [`AccessFootprint`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum RawAccessFootprint {
     Observed {
         relations: BTreeMap<RelationOid, BTreeSet<PgLockMode>>,

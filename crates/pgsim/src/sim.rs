@@ -109,6 +109,31 @@ impl SimOutcome {
     }
 }
 
+/// Validated state projection of [`SimRunOutput`] making `(Ok(_), None)` unrepresentable.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SimRunState<P> {
+    /// Simulation completed successfully and returned the owned scheduling policy.
+    Completed {
+        /// Completed simulation outcome.
+        outcome: Box<SimOutcome>,
+        /// Owned scheduling policy recovered from the runtime.
+        policy: P,
+    },
+    /// Simulation stopped with an error after the runtime started, preserving the policy.
+    FailedWithPolicy {
+        /// Fatal or early-stop error returned by the run.
+        error: error::SimError,
+        /// Owned scheduling policy recovered from the runtime.
+        policy: P,
+    },
+    /// Simulation failed before the runtime started or without recovering the policy.
+    FailedBeforeStart {
+        /// Fatal error returned before policy recovery.
+        error: error::SimError,
+    },
+}
+
 /// Result returned by [`SimBuilder::run_with_policy`], preserving the owned scheduling policy `P`
 /// even when the broker stopped early (such as `SleepSetPruned` or `ScheduleDiverged`).
 #[derive(Debug)]
@@ -118,6 +143,45 @@ pub struct SimRunOutput<P> {
     pub outcome: Result<SimOutcome, error::SimError>,
     /// Owned scheduling policy recovered from the runtime, if the runtime started and shut down.
     pub policy: Option<P>,
+}
+
+impl<P> SimRunOutput<P> {
+    pub(crate) const fn completed(outcome: SimOutcome, policy: P) -> Self {
+        Self {
+            outcome: Ok(outcome),
+            policy: Some(policy),
+        }
+    }
+
+    pub(crate) const fn failed_with_policy(error: error::SimError, policy: P) -> Self {
+        Self {
+            outcome: Err(error),
+            policy: Some(policy),
+        }
+    }
+
+    pub(crate) const fn failed_before_start(error: error::SimError) -> Self {
+        Self {
+            outcome: Err(error),
+            policy: None,
+        }
+    }
+
+    /// Consumes this output into a [`SimRunState<P>`], mapping an externally constructed
+    /// `(Ok(_), None)` state to [`proxy_error::ProxyError::BrokerClosed`].
+    pub fn into_state(self) -> SimRunState<P> {
+        match (self.outcome, self.policy) {
+            (Ok(outcome), Some(policy)) => SimRunState::Completed {
+                outcome: Box::new(outcome),
+                policy,
+            },
+            (Err(error), Some(policy)) => SimRunState::FailedWithPolicy { error, policy },
+            (Err(error), None) => SimRunState::FailedBeforeStart { error },
+            (Ok(_), None) => SimRunState::FailedBeforeStart {
+                error: error::SimError::Proxy(proxy_error::ProxyError::BrokerClosed),
+            },
+        }
+    }
 }
 
 impl SimRunOutput<policy::dpor::DporPolicy> {
@@ -215,10 +279,14 @@ impl SimBuilder<pct::Pct, fault::NoFaults> {
     }
 
     /// Creates a simulation builder initialized from an explicit [`config::SimConfig`],
-    /// deriving the default [`pct::Pct`] policy from `config.seed`.
+    /// deriving the default [`pct::Pct`] policy from `config.seed` and aligning `config.mode`
+    /// with that policy.
     #[must_use]
-    pub fn from_config(config: config::SimConfig) -> Self {
+    pub fn from_config(mut config: config::SimConfig) -> Self {
+        use pgsim_core::policy::Policy as _;
+
         let default_policy = pct::Pct::new(pct::PctConfig::new(config.seed));
+        config.mode = default_policy.exploration_mode();
 
         Self {
             config,
@@ -386,10 +454,7 @@ where
     /// recovered even when the run stops early with `SleepSetPruned` or `ScheduleDiverged`.
     pub async fn run_with_policy(self) -> SimRunOutput<P> {
         if let Err(err) = Self::validate_workers(&self.workers) {
-            return SimRunOutput {
-                outcome: Err(err),
-                policy: None,
-            };
+            return SimRunOutput::failed_before_start(err);
         }
 
         let proxy_cfg = self.config.to_proxy_config();
@@ -415,10 +480,7 @@ where
         {
             Ok(rt) => rt,
             Err(err) => {
-                return SimRunOutput {
-                    outcome: Err(err.into()),
-                    policy: None,
-                };
+                return SimRunOutput::failed_before_start(err.into());
             }
         };
 
@@ -445,10 +507,9 @@ where
         let worker_ids: Vec<ids::WorkerId> = workers.iter().map(|(id, _)| *id).collect();
         for id in worker_ids {
             if let Err(err) = handle.register_worker(id).await {
-                let policy = running.abort_and_join_output().await.map(|o| o.policy);
-                return SimRunOutput {
-                    outcome: Err(err.into()),
-                    policy,
+                return match running.abort_and_join_output().await {
+                    Some(out) => SimRunOutput::failed_with_policy(err.into(), out.policy),
+                    None => SimRunOutput::failed_before_start(err.into()),
                 };
             }
         }
@@ -467,48 +528,42 @@ where
                     None => (None, None),
                 };
 
-                if let Some(broker_err) = broker_err
-                    && matches!(
-                        broker_err,
-                        proxy_error::ProxyError::Core(
-                            core_error::CoreError::SleepSetPruned
-                                | core_error::CoreError::ScheduleDiverged { .. }
-                                | core_error::CoreError::ChoiceDiverged { .. }
-                                | core_error::CoreError::MaxStepsExceeded { .. }
-                        )
-                    )
-                {
-                    return SimRunOutput {
-                        outcome: Err(broker_err.into()),
-                        policy: recovered_policy,
-                    };
-                }
+                let selected_err = match broker_err {
+                    Some(broker_err)
+                        if matches!(
+                            broker_err,
+                            proxy_error::ProxyError::Core(
+                                core_error::CoreError::SleepSetPruned
+                                    | core_error::CoreError::ScheduleDiverged { .. }
+                                    | core_error::CoreError::ChoiceDiverged { .. }
+                                    | core_error::CoreError::MaxStepsExceeded { .. }
+                            )
+                        ) =>
+                    {
+                        broker_err.into()
+                    }
+                    _ => err,
+                };
 
-                return SimRunOutput {
-                    outcome: Err(err),
-                    policy: recovered_policy,
+                return match recovered_policy {
+                    Some(policy) => SimRunOutput::failed_with_policy(selected_err, policy),
+                    None => SimRunOutput::failed_before_start(selected_err),
                 };
             }
         };
 
         match running.shutdown_with_policy().await {
-            Ok(run_out) => {
-                let outcome = run_out.outcome.map(|broker_out| {
+            Ok(run_out) => match run_out.outcome {
+                Ok(broker_out) => {
                     let mut sim_outcome =
                         SimOutcome::from_broker(broker_out, doctor, effective_isolation);
                     sim_outcome.worker_results = worker_results;
-                    sim_outcome
-                });
 
-                SimRunOutput {
-                    outcome: outcome.map_err(Into::into),
-                    policy: Some(run_out.policy),
+                    SimRunOutput::completed(sim_outcome, run_out.policy)
                 }
-            }
-            Err(err) => SimRunOutput {
-                outcome: Err(err.into()),
-                policy: None,
+                Err(err) => SimRunOutput::failed_with_policy(err.into(), run_out.policy),
             },
+            Err(err) => SimRunOutput::failed_before_start(err.into()),
         }
     }
 
@@ -603,6 +658,16 @@ mod tests {
         assert_eq!(builder.config.seed, target);
         assert_eq!(builder.policy.config().seed, target);
         assert_eq!(builder.policy.change_points(), expected_pct.change_points());
+    }
+
+    #[test]
+    fn from_config_aligns_mode_with_default_pct_policy() {
+        let cfg = config::SimConfig::try_new("postgres://postgres@127.0.0.1:5432/postgres")
+            .unwrap()
+            .with_mode(policy::ExplorationMode::Scripted);
+        let builder = SimBuilder::from_config(cfg);
+
+        assert_eq!(builder.config.mode, policy::ExplorationMode::Pct);
     }
 
     #[test]

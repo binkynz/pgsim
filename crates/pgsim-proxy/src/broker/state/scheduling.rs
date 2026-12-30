@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 
 use pgsim_core::{coordinator, error as core_error, fault, ids, observer, policy};
 
-use super as state;
-use crate::{broker, config, error};
+use crate::{
+    broker::{self, state},
+    config, error,
+};
 
 impl<P, O, F> state::BrokerState<P, O, F>
 where
@@ -28,7 +30,7 @@ where
             self.grant_done_waiters();
 
             if self.has_terminating_workers() || self.connections.has_active_teardowns() {
-                self.set_arrival_wait(state::ArrivalWaitState::Idle);
+                self.reset_arrival_wait();
                 return;
             }
 
@@ -72,15 +74,8 @@ where
     pub(super) fn should_wait_for_arrival(&mut self) -> bool {
         let current_step = self.engines.coordinator.current_step();
 
-        let reset_timed_out = match self.health.arrival_wait() {
-            Some(state::ArrivalWaitState::TimedOut { step, kind }) => {
-                *step != current_step
-                    || matches!(kind, state::ArrivalWaitKind::Prefix { worker } if self.connections.has_waiters(*worker))
-            }
-            _ => false,
-        };
-        if reset_timed_out {
-            self.set_arrival_wait(state::ArrivalWaitState::Idle);
+        if let Some(state) = self.health.arrival_wait_mut() {
+            state.reset_if_stale(current_step, |worker| self.connections.has_waiters(worker));
         }
 
         if self.connections.waiting_workers().is_empty()
@@ -104,11 +99,10 @@ where
                     None | Some(coordinator::WorkerState::Parked)
                 );
 
-            let already_timed_out = matches!(
-                self.health.arrival_wait(),
-                Some(state::ArrivalWaitState::TimedOut { step, kind })
-                    if *step == current_step && *kind == target_kind
-            );
+            let already_timed_out = self
+                .health
+                .arrival_wait()
+                .is_some_and(|state| state.is_timed_out(current_step, target_kind));
 
             if !awaiting_arrival
                 || self.config.proxy.prefix_arrival_timeout.is_zero()
@@ -118,16 +112,8 @@ where
                 return false;
             }
 
-            if !matches!(
-                self.health.arrival_wait(),
-                Some(state::ArrivalWaitState::Waiting { kind, .. }) if *kind == target_kind
-            ) {
-                let deadline =
-                    tokio::time::Instant::now() + self.config.proxy.prefix_arrival_timeout;
-                self.set_arrival_wait(state::ArrivalWaitState::Waiting {
-                    kind: target_kind,
-                    deadline,
-                });
+            if let Some(state) = self.health.arrival_wait_mut() {
+                state.arm_if_different(target_kind, self.config.proxy.prefix_arrival_timeout);
             }
 
             return true;
@@ -141,11 +127,10 @@ where
         }
 
         let target_kind = state::ArrivalWaitKind::StepQuiescence;
-        let already_timed_out = matches!(
-            self.health.arrival_wait(),
-            Some(state::ArrivalWaitState::TimedOut { step, kind })
-                if *step == current_step && *kind == target_kind
-        );
+        let already_timed_out = self
+            .health
+            .arrival_wait()
+            .is_some_and(|state| state.is_timed_out(current_step, target_kind));
         if already_timed_out {
             return false;
         }
@@ -155,15 +140,8 @@ where
             return false;
         }
 
-        if !matches!(
-            self.health.arrival_wait(),
-            Some(state::ArrivalWaitState::Waiting { kind, .. }) if *kind == target_kind
-        ) {
-            let deadline = tokio::time::Instant::now() + self.config.proxy.step_arrival_timeout;
-            self.set_arrival_wait(state::ArrivalWaitState::Waiting {
-                kind: target_kind,
-                deadline,
-            });
+        if let Some(state) = self.health.arrival_wait_mut() {
+            state.arm_if_different(target_kind, self.config.proxy.step_arrival_timeout);
         }
 
         true

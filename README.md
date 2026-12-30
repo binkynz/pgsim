@@ -36,11 +36,11 @@ All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compa
 
 | Command | Purpose |
 | --- | --- |
-| `explore` | Explore bounded `any()` choice trees and lock-driven DPOR schedules. |
+| `explore` | Explore bounded `any()` choice trees and lock-driven DPOR schedules (`--divergence fail_fast\|skip_and_continue`). |
 | `sweep` | Run a clean baseline followed by single-fault sweeps against a harness. |
 | `fuzz` | Run wire-coverage-guided evolutionary fuzzing over schedules, choices, and faults. |
 | `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
-| `replay` | Replay a saved `.trace` v1 file deterministically. |
+| `replay` | Replay a saved `.trace` v1 file deterministically (including `any()` choice oracles under `--divergence strict\|fallback`). |
 | `proxy` | Run the simulation proxy and Control RPC sidecar directly. |
 | `inspect` | Validate and print a redacted `.trace` v1 file as JSON. |
 | `diff` | Structurally compare two `.trace` v1 files and report the first divergence. |
@@ -67,10 +67,10 @@ cargo run --manifest-path examples/rust/Cargo.toml -- --scenario 01-lost-update 
 
 ## SDKs & Examples
 
-- **Rust:** [crates/pgsim/README.md](crates/pgsim/README.md) (`Scenario`, `FaultRule`, runners, and re-exports)
-- **Python:** [sdks/python/README.md](sdks/python/README.md) (sync + `asyncio`, zero dependencies, optional `psycopg`)
-- **TypeScript:** [sdks/typescript/README.md](sdks/typescript/README.md) (ESM + `.d.ts`, zero dependencies, optional `pg`)
-- **Go:** [sdks/go/README.md](sdks/go/README.md) (Go 1.22+, zero dependencies, `pgx`-compatible)
+- **Rust:** [crates/pgsim/README.md](crates/pgsim/README.md) (`Scenario`, `FaultRule`, `CheckContext`, `ScenarioShrinkOutcome`, runners, and re-exports)
+- **Python:** [sdks/python/README.md](sdks/python/README.md) (sync + `asyncio`, zero dependencies, `explore`/`sweep`/`fuzz`/`shrink` runners, optional `psycopg`)
+- **TypeScript:** [sdks/typescript/README.md](sdks/typescript/README.md) (ESM + `.d.ts`, zero dependencies, `explore`/`sweep`/`fuzz`/`shrink` runners, optional `pg`)
+- **Go:** [sdks/go/README.md](sdks/go/README.md) (Go 1.22+, zero dependencies, `Explore`/`Sweep`/`Fuzz`/`Shrink` runners, `pgx`-compatible)
 - **Examples:** [examples/README.md](examples/README.md) (lost update, write skew, ambiguous commit, timeout recovery, read-only failover)
 
 ## Workspace Crates
@@ -89,5 +89,5 @@ Dependency DAG: `pgwire-core -> pgsim-core -> pgsim-proxy -> pgsim -> pgsim-cli`
 ## Verification & Project Docs
 
 - Kani bounded proofs (`verification/kani`), Stateright state-space models (`verification/stateright`), and a PostgreSQL 16–18 CI matrix.
-- Protocol schemas and conformance vectors live in `spec/`.
+- Protocol schemas and conformance vectors live in `spec/` (JSON v1 uses `snake_case` enums and 16-char lowercase hex `sql_fingerprint` values).
 - See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [AGENTS.md](AGENTS.md).

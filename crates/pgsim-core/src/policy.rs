@@ -12,6 +12,7 @@ use crate::{coordinator, error, ids};
 
 /// Exploration strategy driving schedule and fault selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ExplorationMode {
     /// Run once cleanly, then inject each fault at every observed commit/DML site.

@@ -6,9 +6,8 @@ use std::collections::VecDeque;
 use pgsim_core::fault;
 use pgwire_core::{frame, frontend, wire};
 
-use super as connection;
 use super::pipeline;
-use crate::{broker, error, transport};
+use crate::{broker, connection, error, transport};
 
 /// Terminal or continuation result returned by [`inject_sqlstate_extended`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

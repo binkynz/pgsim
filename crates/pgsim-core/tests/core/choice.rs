@@ -325,21 +325,21 @@ fn trace_choice_made_round_trips_and_validates() {
 
     assert!(
         trace::Trace::from_json(
-            r#"{"format_version":1,"seed":7,"mode":"BoundedExhaustive","workers":[1],"faults":[],"events":[{"ChoiceMade":{"step":0,"index":0,"worker":1,"domain":3,"value":1}}]}"#
+            r#"{"format_version":1,"seed":7,"mode":"bounded_exhaustive","workers":[1],"faults":[],"events":[{"choice_made":{"step":0,"index":0,"worker":1,"domain":3,"value":1}}]}"#
         )
         .is_err()
     );
 
     assert!(
         trace::Trace::from_json(
-            r#"{"format_version":1,"seed":7,"mode":"BoundedExhaustive","workers":[1],"faults":[],"events":[{"ChoiceMade":{"step":0,"index":0,"worker":1,"domain_len":0,"value":0}}]}"#
+            r#"{"format_version":1,"seed":7,"mode":"bounded_exhaustive","workers":[1],"faults":[],"events":[{"choice_made":{"step":0,"index":0,"worker":1,"domain_len":0,"value":0}}]}"#
         )
         .is_err()
     );
 
     assert!(
         trace::Trace::from_json(
-            r#"{"format_version":1,"seed":7,"mode":"BoundedExhaustive","workers":[1],"faults":[],"events":[{"ChoiceMade":{"step":0,"index":0,"worker":1,"domain_len":3,"value":3}}]}"#
+            r#"{"format_version":1,"seed":7,"mode":"bounded_exhaustive","workers":[1],"faults":[],"events":[{"choice_made":{"step":0,"index":0,"worker":1,"domain_len":3,"value":3}}]}"#
         )
         .is_err()
     );

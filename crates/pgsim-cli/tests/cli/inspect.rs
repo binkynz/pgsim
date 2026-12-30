@@ -85,7 +85,7 @@ fn inspect_rejects_wrong_version_and_invalid_json_with_exit_two() {
         r#"{
             "format_version": 99,
             "seed": 1,
-            "mode": "Pct",
+            "mode": "pct",
             "workers": [],
             "faults": [],
             "events": []

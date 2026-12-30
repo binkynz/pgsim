@@ -63,6 +63,9 @@ pub enum SimError {
         /// Application error message returned by the worker closure.
         message: String,
     },
+    /// An invariant check closure returned an application error (`BoxError`).
+    #[error("invariant check failed: {0}")]
+    Check(#[source] BoxError),
     /// Local trace file I/O failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

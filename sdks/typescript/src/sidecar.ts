@@ -2,85 +2,78 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 
 import { resolveBinary } from "./binary.ts";
-import { ParseError, SidecarError } from "./errors.ts";
+import { SidecarError } from "./errors.ts";
 import { LineFrameDecoder } from "./framing.ts";
+import { joinStdio, terminateAndWait } from "./process.ts";
 import { parseSidecarEvent } from "./protocol.ts";
 import type { CompletedEvent, ErrorEvent, ReadyEvent } from "./protocol.ts";
 import { ControlRpcClient } from "./rpc.ts";
-import { MAX_TCP_PORT, MAX_WORKER_ID, parsePostgresEndpoint } from "./types.ts";
+import { buildSidecarArgs } from "./sidecar-args.ts";
+import type {
+  ProxySidecarOptions,
+  ReplaySidecarOptions,
+  SidecarMode,
+} from "./sidecar-args.ts";
+import {
+  parseNonEmptyPath,
+  parsePostgresEndpoint,
+  validatePositiveTimeout,
+} from "./types.ts";
 import type { PostgresEndpoint, WorkerId } from "./types.ts";
-import { formatPostgresEndpoint, rewritePostgresEndpoint } from "./url.ts";
+import {
+  formatPostgresEndpoint,
+  resolveUpstreamEndpoint,
+  rewritePostgresEndpoint,
+} from "./url.ts";
 import type { HostPort } from "./url.ts";
 import { Worker } from "./worker.ts";
 
 export type { CompletedEvent, ErrorDetail, ErrorEvent, ReadyEvent, SidecarEvent } from "./protocol.ts";
+export { buildSidecarArgs } from "./sidecar-args.ts";
+export type {
+  FaultPolicy,
+  ProxySidecarOptions,
+  ReplayDivergence,
+  ReplaySidecarOptions,
+  SidecarMode,
+} from "./sidecar-args.ts";
 
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
-const DEFAULT_TERMINATE_GRACE_MS = 2_000;
-const DEFAULT_STDIO_JOIN_TIMEOUT_MS = 2_000;
 const MAX_STDERR_TAIL_BYTES = 8 * 1024;
 const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
 
-export type FaultPolicy = "strict" | "permissive";
-export type ReplayDivergence = "strict" | "fallback";
-
-export type SidecarMode =
-  | {
-      readonly kind: "proxy";
-      readonly upstream: PostgresEndpoint;
-      readonly listen?: string;
-      readonly rpcListen?: string;
-      readonly seed?: number;
-      readonly maxPreemptions?: number;
-      readonly yieldBudget?: number;
-      readonly faults?: readonly string[];
-      readonly faultPolicy?: FaultPolicy;
-      readonly resetSql?: string;
-      readonly traceOut?: string;
-      readonly extraArgs?: readonly string[];
-    }
-  | {
-      readonly kind: "replay";
-      readonly tracePath: string;
-      readonly upstream: PostgresEndpoint;
-      readonly listen?: string;
-      readonly rpcListen?: string;
-      readonly faultPolicy?: FaultPolicy;
-      readonly resetSql?: string;
-      readonly divergence?: ReplayDivergence;
-      readonly traceOut?: string;
-      readonly extraArgs?: readonly string[];
-    };
-
-export interface ProxySidecarOptions {
-  readonly binary?: string;
-  readonly listen?: string;
-  readonly rpcListen?: string;
-  readonly seed?: number;
-  readonly maxPreemptions?: number;
-  readonly yieldBudget?: number;
-  readonly faults?: readonly string[];
-  readonly faultPolicy?: FaultPolicy;
-  readonly resetSql?: string;
-  readonly traceOut?: string;
-  readonly extraArgs?: readonly string[];
-  readonly startupTimeoutMs?: number;
-  readonly shutdownTimeoutMs?: number;
+interface SidecarEventState {
+  completed: CompletedEvent | null;
+  errorEvent: ErrorEvent | null;
+  runtimeError: SidecarError | null;
+  stderrTail: Buffer;
 }
 
-export interface ReplaySidecarOptions {
-  readonly upstream: string;
-  readonly binary?: string;
-  readonly listen?: string;
-  readonly rpcListen?: string;
-  readonly faultPolicy?: FaultPolicy;
-  readonly resetSql?: string;
-  readonly divergence?: ReplayDivergence;
-  readonly traceOut?: string;
-  readonly extraArgs?: readonly string[];
-  readonly startupTimeoutMs?: number;
-  readonly shutdownTimeoutMs?: number;
+function stderrText(events: SidecarEventState): string {
+  return events.stderrTail.toString("utf8").trim();
+}
+
+function appendStderrTail(events: SidecarEventState, chunk: Buffer): void {
+  if (chunk.length >= MAX_STDERR_TAIL_BYTES) {
+    events.stderrTail = Buffer.from(chunk.subarray(chunk.length - MAX_STDERR_TAIL_BYTES));
+    return;
+  }
+
+  const combined = Buffer.concat([events.stderrTail, chunk]);
+  events.stderrTail =
+    combined.length > MAX_STDERR_TAIL_BYTES
+      ? combined.subarray(combined.length - MAX_STDERR_TAIL_BYTES)
+      : combined;
+}
+
+function withStderr(err: SidecarError, stderr: string): SidecarError {
+  return new SidecarError(err.message, err.code, {
+    stderr,
+    ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
+    ...(err.serverVersion !== undefined ? { serverVersion: err.serverVersion } : {}),
+    ...(err.expectedVersion !== undefined ? { expectedVersion: err.expectedVersion } : {}),
+  });
 }
 
 type SidecarState =
@@ -92,176 +85,10 @@ type SidecarState =
       readonly error: SidecarError | null;
     };
 
-function validatePositiveTimeout(value: number, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    throw new ParseError(`${field} must be a finite number > 0, got ${String(value)}`, field);
-  }
-
-  return value;
-}
-
-function validateListenAddress(addr: string, field: string): void {
-  if (typeof addr !== "string" || addr.length === 0) {
-    throw new ParseError(`${field} must be a non-empty host:port string`, field);
-  }
-  let host: string;
-  let portStr: string;
-  if (addr.startsWith("[")) {
-    const closing = addr.indexOf("]");
-    if (closing === -1 || addr[closing + 1] !== ":") {
-      throw new ParseError(`invalid ${field} address '${addr}'`, field);
-    }
-    host = addr.slice(1, closing);
-    portStr = addr.slice(closing + 2);
-  } else {
-    const colon = addr.lastIndexOf(":");
-    if (colon === -1) {
-      throw new ParseError(`invalid ${field} address '${addr}': missing port`, field);
-    }
-    host = addr.slice(0, colon);
-    portStr = addr.slice(colon + 1);
-    if (host.includes(":")) {
-      throw new ParseError(`invalid ${field} address '${addr}': IPv6 host must be bracketed`, field);
-    }
-  }
-  if (host.length === 0 || host.includes("[") || host.includes("]")) {
-    throw new ParseError(`invalid host in ${field} address '${addr}'`, field);
-  }
-  if (!/^[0-9]+$/.test(portStr)) {
-    throw new ParseError(`invalid TCP port '${portStr}' in ${field} address '${addr}'`, field);
-  }
-  const port = Number.parseInt(portStr, 10);
-  if (!Number.isSafeInteger(port) || port < 0 || port > MAX_TCP_PORT) {
-    throw new ParseError(`TCP port out of range (${portStr}) in ${field} address '${addr}'`, field);
-  }
-}
-
-function validateSidecarMode(mode: SidecarMode): void {
-  if (mode.listen !== undefined) {
-    validateListenAddress(mode.listen, "listen");
-  }
-  if (mode.rpcListen !== undefined) {
-    validateListenAddress(mode.rpcListen, "rpcListen");
-  }
-  if (mode.faultPolicy !== undefined && mode.faultPolicy !== "strict" && mode.faultPolicy !== "permissive") {
-    throw new ParseError(
-      `invalid faultPolicy '${String(mode.faultPolicy)}': expected 'strict' or 'permissive'`,
-      "faultPolicy",
-    );
-  }
-  if (mode.resetSql !== undefined && typeof mode.resetSql !== "string") {
-    throw new ParseError("resetSql must be a string", "resetSql");
-  }
-  if (mode.traceOut !== undefined && typeof mode.traceOut !== "string") {
-    throw new ParseError("traceOut must be a string", "traceOut");
-  }
-  if (mode.extraArgs !== undefined && (!Array.isArray(mode.extraArgs) || !mode.extraArgs.every((a) => typeof a === "string"))) {
-    throw new ParseError("extraArgs must be an array of strings", "extraArgs");
-  }
-
-  if (mode.kind === "replay") {
-    if (typeof mode.tracePath !== "string" || mode.tracePath.length === 0) {
-      throw new ParseError("tracePath must not be empty", "tracePath");
-    }
-    if (mode.divergence !== undefined && mode.divergence !== "strict" && mode.divergence !== "fallback") {
-      throw new ParseError(
-        `invalid divergence mode '${String(mode.divergence)}': expected 'strict' or 'fallback'`,
-        "divergence",
-      );
-    }
-  } else {
-    if (mode.seed !== undefined && (typeof mode.seed !== "number" || !Number.isSafeInteger(mode.seed) || mode.seed < 0)) {
-      throw new ParseError(`seed must be a non-negative safe integer, got ${String(mode.seed)}`, "seed");
-    }
-    if (
-      mode.maxPreemptions !== undefined &&
-      (typeof mode.maxPreemptions !== "number" ||
-        !Number.isSafeInteger(mode.maxPreemptions) ||
-        mode.maxPreemptions < 0 ||
-        mode.maxPreemptions > MAX_WORKER_ID)
-    ) {
-      throw new ParseError(
-        `maxPreemptions must be an integer in 0..=${MAX_WORKER_ID}, got ${String(mode.maxPreemptions)}`,
-        "maxPreemptions",
-      );
-    }
-    if (
-      mode.yieldBudget !== undefined &&
-      (typeof mode.yieldBudget !== "number" || !Number.isSafeInteger(mode.yieldBudget) || mode.yieldBudget < 1)
-    ) {
-      throw new ParseError(
-        `yieldBudget must be a safe integer >= 1, got ${String(mode.yieldBudget)}`,
-        "yieldBudget",
-      );
-    }
-    if (mode.faults !== undefined && (!Array.isArray(mode.faults) || !mode.faults.every((f) => typeof f === "string"))) {
-      throw new ParseError("faults must be an array of strings", "faults");
-    }
-  }
-}
-
-/**
- * Construct CLI arguments for launching `pgsim proxy` or `pgsim replay`.
- */
-export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
-  validateSidecarMode(mode);
-  const upstreamUrl = formatPostgresEndpoint(mode.upstream);
-  const args: string[] = [];
-
-  if (mode.kind === "replay") {
-    args.push(
-      "replay",
-      mode.tracePath,
-      "--json",
-      "--listen",
-      mode.listen ?? "127.0.0.1:0",
-      "--rpc-listen",
-      mode.rpcListen ?? "127.0.0.1:0",
-      "--upstream",
-      upstreamUrl,
-    );
-    if (mode.divergence !== undefined) {
-      args.push("--divergence", mode.divergence);
-    }
-  } else {
-    args.push(
-      "proxy",
-      "--json",
-      "--listen",
-      mode.listen ?? "127.0.0.1:0",
-      "--rpc-listen",
-      mode.rpcListen ?? "127.0.0.1:0",
-      "--upstream",
-      upstreamUrl,
-    );
-    if (mode.seed !== undefined) {
-      args.push("--seed", String(mode.seed));
-    }
-    if (mode.maxPreemptions !== undefined) {
-      args.push("--max-preemptions", String(mode.maxPreemptions));
-    }
-    if (mode.yieldBudget !== undefined) {
-      args.push("--yield-budget", String(mode.yieldBudget));
-    }
-    for (const fault of mode.faults ?? []) {
-      args.push("--fault", fault);
-    }
-  }
-
-  if (mode.faultPolicy !== undefined) {
-    args.push("--fault-policy", mode.faultPolicy);
-  }
-  if (mode.resetSql !== undefined) {
-    args.push("--reset-sql", mode.resetSql);
-  }
-  if (mode.traceOut !== undefined) {
-    args.push("--trace-out", mode.traceOut);
-  }
-  for (const extra of mode.extraArgs ?? []) {
-    args.push(extra);
-  }
-
-  return args;
+interface LaunchOptions {
+  readonly binary?: string;
+  readonly startupTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
 }
 
 /**
@@ -284,10 +111,7 @@ export class ProxySidecar {
   private readonly exitPromise: Promise<number | null>;
   private readonly stdioClosePromise: Promise<void>;
   private readonly shutdownTimeoutMs: number;
-  private readonly readCompleted: () => CompletedEvent | null;
-  private readonly readErrorEvent: () => ErrorEvent | null;
-  private readonly readRuntimeError: () => SidecarError | null;
-  private readonly readStderr: () => string;
+  private readonly events: SidecarEventState;
   private state: SidecarState;
 
   private constructor(
@@ -298,12 +122,7 @@ export class ProxySidecar {
     readyEvent: ReadyEvent,
     rpc: ControlRpcClient,
     shutdownTimeoutMs: number,
-    readers: {
-      readonly completed: () => CompletedEvent | null;
-      readonly errorEvent: () => ErrorEvent | null;
-      readonly runtimeError: () => SidecarError | null;
-      readonly stderr: () => string;
-    },
+    events: SidecarEventState,
   ) {
     this.upstream = upstream;
     this.proc = proc;
@@ -320,10 +139,7 @@ export class ProxySidecar {
     this.rpcPort = readyEvent.rpcEndpoint.port;
     this.rpc = rpc;
     this.shutdownTimeoutMs = shutdownTimeoutMs;
-    this.readCompleted = readers.completed;
-    this.readErrorEvent = readers.errorEvent;
-    this.readRuntimeError = readers.runtimeError;
-    this.readStderr = readers.stderr;
+    this.events = events;
     this.state = { kind: "running" };
   }
 
@@ -332,17 +148,20 @@ export class ProxySidecar {
       return this.state.completed;
     }
 
-    return this.readCompleted();
+    return this.events.completed;
   }
 
   get errorEvent(): ErrorEvent | null {
-    return this.readErrorEvent();
+    return this.events.errorEvent;
   }
 
-  static start(upstream: string, options: ProxySidecarOptions = {}): Promise<ProxySidecar> {
+  static start(
+    upstream: PostgresEndpoint | string,
+    options: ProxySidecarOptions = {},
+  ): Promise<ProxySidecar> {
     let parsedUpstream: PostgresEndpoint;
     try {
-      parsedUpstream = parsePostgresEndpoint(upstream);
+      parsedUpstream = resolveUpstreamEndpoint(upstream);
     } catch (err) {
       return Promise.reject(err);
     }
@@ -374,20 +193,18 @@ export class ProxySidecar {
   }
 
   static replay(tracePath: string, options: ReplaySidecarOptions): Promise<ProxySidecar> {
-    if (typeof tracePath !== "string" || tracePath.length === 0) {
-      return Promise.reject(new ParseError("tracePath must not be empty", "tracePath"));
-    }
-
+    let validatedTracePath: string;
     let parsedUpstream: PostgresEndpoint;
     try {
-      parsedUpstream = parsePostgresEndpoint(options.upstream);
+      validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
+      parsedUpstream = resolveUpstreamEndpoint(options.upstream);
     } catch (err) {
       return Promise.reject(err);
     }
 
     const mode: SidecarMode = {
       kind: "replay",
-      tracePath,
+      tracePath: validatedTracePath,
       upstream: parsedUpstream,
       ...(options.listen !== undefined ? { listen: options.listen } : {}),
       ...(options.rpcListen !== undefined ? { rpcListen: options.rpcListen } : {}),
@@ -411,11 +228,7 @@ export class ProxySidecar {
 
   private static async launch(
     mode: SidecarMode,
-    launchOpts: {
-      readonly binary?: string;
-      readonly startupTimeoutMs?: number;
-      readonly shutdownTimeoutMs?: number;
-    },
+    launchOpts: LaunchOptions,
   ): Promise<ProxySidecar> {
     const binary = resolveBinary(launchOpts.binary);
     const startupTimeoutMs = validatePositiveTimeout(
@@ -442,49 +255,43 @@ export class ProxySidecar {
       proc.once("error", () => resolve());
     });
 
-    let stderrTail = Buffer.alloc(0);
-    const getStderr = (): string => stderrTail.toString("utf8").trim();
+    const events: SidecarEventState = {
+      completed: null,
+      errorEvent: null,
+      runtimeError: null,
+      stderrTail: Buffer.alloc(0),
+    };
 
     proc.stderr?.on("data", (chunk: Buffer) => {
-      if (chunk.length >= MAX_STDERR_TAIL_BYTES) {
-        stderrTail = Buffer.from(chunk.subarray(chunk.length - MAX_STDERR_TAIL_BYTES));
-        return;
-      }
-      const combined = Buffer.concat([stderrTail, chunk]);
-      stderrTail =
-        combined.length > MAX_STDERR_TAIL_BYTES
-          ? combined.subarray(combined.length - MAX_STDERR_TAIL_BYTES)
-          : combined;
+      appendStderrTail(events, chunk);
     });
 
     const decoder = new LineFrameDecoder(MAX_STDOUT_LINE_BYTES);
-    let completedEvent: CompletedEvent | null = null;
-    let lastErrorEvent: ErrorEvent | null = null;
-    let runtimeError: SidecarError | null = null;
     let activeRpc: ControlRpcClient | null = null;
     let readySettled = false;
 
-    const handleLine = (line: string, onReady: (ev: ReadyEvent) => void, onFail: (err: SidecarError) => void): void => {
+    const handleLine = (
+      line: string,
+      onReady: (ev: ReadyEvent) => void,
+      onFail: (err: SidecarError) => void,
+    ): void => {
       let ev;
       try {
         ev = parseSidecarEvent(line);
       } catch (err) {
+        const stderr = stderrText(events);
         const sidecarErr =
           err instanceof SidecarError
-            ? new SidecarError(err.message, err.code, {
-                stderr: getStderr(),
-                ...(err.serverVersion !== undefined ? { serverVersion: err.serverVersion } : {}),
-                ...(err.expectedVersion !== undefined ? { expectedVersion: err.expectedVersion } : {}),
-              })
+            ? withStderr(err, stderr)
             : new SidecarError(
                 err instanceof Error ? err.message : String(err),
                 "PROTOCOL_ERROR",
-                { stderr: getStderr() },
+                { stderr },
               );
         if (!readySettled) {
           onFail(sidecarErr);
         } else {
-          runtimeError = sidecarErr;
+          events.runtimeError = sidecarErr;
         }
         return;
       }
@@ -501,12 +308,12 @@ export class ProxySidecar {
           break;
         }
         case "completed": {
-          completedEvent = ev;
+          events.completed = ev;
           break;
         }
         case "error": {
-          lastErrorEvent = ev;
-          const stderr = getStderr();
+          events.errorEvent = ev;
+          const stderr = stderrText(events);
           const detail = stderr.length > 0 ? `: ${stderr}` : "";
           const err = new SidecarError(
             `pgsim proxy error [${ev.error.code}]: ${ev.error.message}${detail}`,
@@ -516,7 +323,7 @@ export class ProxySidecar {
           if (!readySettled) {
             onFail(err);
           } else {
-            runtimeError = err;
+            events.runtimeError = err;
             activeRpc?.close();
           }
           break;
@@ -528,7 +335,7 @@ export class ProxySidecar {
       const timer = setTimeout(() => {
         if (!readySettled) {
           readySettled = true;
-          const stderr = getStderr();
+          const stderr = stderrText(events);
           const detail = stderr.length > 0 ? `: ${stderr}` : "";
           reject(
             new SidecarError(
@@ -561,7 +368,7 @@ export class ProxySidecar {
           new SidecarError(
             `failed to spawn pgsim proxy '${binary}': ${err.message}`,
             "STARTUP_FAILED",
-            { stderr: getStderr() },
+            { stderr: stderrText(events) },
           ),
         );
       });
@@ -575,12 +382,12 @@ export class ProxySidecar {
           const sidecarErr = new SidecarError(
             `pgsim proxy stdout framing error: ${msg}`,
             "PROTOCOL_ERROR",
-            { stderr: getStderr() },
+            { stderr: stderrText(events) },
           );
           if (!readySettled) {
             fail(sidecarErr);
           } else {
-            runtimeError = sidecarErr;
+            events.runtimeError = sidecarErr;
           }
           return;
         }
@@ -601,12 +408,12 @@ export class ProxySidecar {
           const sidecarErr = new SidecarError(
             `pgsim proxy stdout framing error: ${msg}`,
             "PROTOCOL_ERROR",
-            { stderr: getStderr() },
+            { stderr: stderrText(events) },
           );
           if (!readySettled) {
             fail(sidecarErr);
           } else {
-            runtimeError = sidecarErr;
+            events.runtimeError = sidecarErr;
           }
         }
       });
@@ -614,7 +421,7 @@ export class ProxySidecar {
       void exitPromise.then(async (code) => {
         await joinStdio(proc, stdioClosePromise);
         if (!readySettled) {
-          const stderr = getStderr();
+          const stderr = stderrText(events);
           const detail = stderr.length > 0 ? `: ${stderr}` : "";
           fail(
             new SidecarError(
@@ -637,7 +444,7 @@ export class ProxySidecar {
         throw new SidecarError(
           `timed out after ${startupTimeoutMs}ms connecting to pgsim Control RPC`,
           "STARTUP_FAILED",
-          { stderr: getStderr() },
+          { stderr: stderrText(events) },
         );
       }
       rpc = await ControlRpcClient.fromEndpoint(ready.rpcEndpoint, {
@@ -650,13 +457,13 @@ export class ProxySidecar {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      throw new SidecarError(msg, "STARTUP_FAILED", { stderr: getStderr() });
+      throw new SidecarError(msg, "STARTUP_FAILED", { stderr: stderrText(events) });
     }
 
-    if (runtimeError !== null && completedEvent === null) {
+    if (events.runtimeError !== null && events.completed === null) {
       rpc.close();
       await terminateAndWait(proc, exitPromise, stdioClosePromise, 0);
-      throw runtimeError;
+      throw events.runtimeError;
     }
 
     return new ProxySidecar(
@@ -667,12 +474,7 @@ export class ProxySidecar {
       ready,
       rpc,
       shutdownTimeoutMs,
-      {
-        completed: () => completedEvent,
-        errorEvent: () => lastErrorEvent,
-        runtimeError: () => runtimeError,
-        stderr: getStderr,
-      },
+      events,
     );
   }
 
@@ -681,6 +483,7 @@ export class ProxySidecar {
       throw new SidecarError("ProxySidecar has been closed", "INVALID_STATE");
     }
     const parsed = parsePostgresEndpoint(baseUrl);
+
     return formatPostgresEndpoint(rewritePostgresEndpoint(parsed, this.proxyEndpoint, appName));
   }
 
@@ -693,6 +496,7 @@ export class ProxySidecar {
       proxyUrl: this.upstream,
     });
     await worker.register();
+
     return worker;
   }
 
@@ -734,19 +538,11 @@ export class ProxySidecar {
       graceful ? remainingGraceMs : 0,
     );
 
-    const completed = this.readCompleted();
-    const rawErr = this.readRuntimeError();
+    const completed = this.events.completed;
     const finalError =
-      rawErr === null
+      this.events.runtimeError === null
         ? null
-        : new SidecarError(rawErr.message, rawErr.code, {
-            stderr: this.readStderr(),
-            ...(rawErr.errorCode !== undefined ? { errorCode: rawErr.errorCode } : {}),
-            ...(rawErr.serverVersion !== undefined ? { serverVersion: rawErr.serverVersion } : {}),
-            ...(rawErr.expectedVersion !== undefined
-              ? { expectedVersion: rawErr.expectedVersion }
-              : {}),
-          });
+        : withStderr(this.events.runtimeError, stderrText(this.events));
 
     this.state = { kind: "closed", completed, error: finalError };
 
@@ -760,69 +556,4 @@ export class ProxySidecar {
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
-}
-
-async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  if (timeoutMs <= 0) {
-    return false;
-  }
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const completed = await Promise.race([
-    promise.then(() => true),
-    new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    }),
-  ]);
-  if (timer !== undefined) {
-    clearTimeout(timer);
-  }
-
-  return completed;
-}
-
-async function joinStdio(proc: ChildProcess, stdioClosePromise: Promise<void>): Promise<void> {
-  const closed = await waitWithTimeout(stdioClosePromise, DEFAULT_STDIO_JOIN_TIMEOUT_MS);
-  if (!closed) {
-    proc.stdout?.destroy();
-    proc.stderr?.destroy();
-  }
-}
-
-async function terminateAndWait(
-  proc: ChildProcess,
-  exitPromise: Promise<number | null>,
-  stdioClosePromise: Promise<void>,
-  gracefulMs: number,
-): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) {
-    await exitPromise;
-    await joinStdio(proc, stdioClosePromise);
-    return;
-  }
-
-  if (await waitWithTimeout(exitPromise, gracefulMs)) {
-    await joinStdio(proc, stdioClosePromise);
-    return;
-  }
-
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    // Already exited.
-  }
-
-  if (await waitWithTimeout(exitPromise, DEFAULT_TERMINATE_GRACE_MS)) {
-    await joinStdio(proc, stdioClosePromise);
-    return;
-  }
-
-  try {
-    proc.kill("SIGKILL");
-  } catch {
-    // Already exited.
-  }
-
-  await exitPromise;
-  await joinStdio(proc, stdioClosePromise);
 }
