@@ -1,5 +1,5 @@
 //! Pure synchronous [`BrokerState`] owning simulation engines, connection registry, ledger,
-//! shutdown channel, and broker health (with prefix-arrival timer embedded when healthy) without
+//! shutdown channel, and broker health (with arrival-wait timer embedded when healthy) without
 //! performing any `.await`.
 
 use std::{fmt, sync::Arc};
@@ -15,31 +15,44 @@ use crate::error;
 mod control;
 mod scheduling;
 
-/// Per-step grace-timer state waiting for an expected forced-prefix or strict scripted worker.
+/// Reason an arrival-wait grace timer is armed or has already expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrivalWaitKind {
+    /// Waiting for an expected forced-prefix or strict scripted worker to arrive.
+    Prefix { worker: ids::WorkerId },
+    /// Waiting for other registered, non-parked workers to arrive before dispatching a non-strict
+    /// step in `WaitAndRelationLocks` mode.
+    StepQuiescence,
+}
+
+/// Per-step grace-timer state waiting for an expected prefix worker or sibling worker arrival.
 #[derive(Debug, Default)]
-enum PrefixArrivalState {
+enum ArrivalWaitState {
     /// No grace timer is armed.
     #[default]
     Idle,
-    /// Waiting until the deadline for the expected worker to enqueue a step request.
-    Waiting(tokio::time::Instant),
-    /// The grace timer already fired for `(step, worker)`.
+    /// Waiting until `deadline` for `kind` to be satisfied.
+    Waiting {
+        kind: ArrivalWaitKind,
+        deadline: tokio::time::Instant,
+    },
+    /// The grace timer already fired for `(step, kind)`.
     TimedOut {
         step: ids::StepIndex,
-        worker: ids::WorkerId,
+        kind: ArrivalWaitKind,
     },
 }
 
-impl PrefixArrivalState {
+impl ArrivalWaitState {
     const fn deadline(&self) -> Option<tokio::time::Instant> {
         match self {
-            Self::Waiting(instant) => Some(*instant),
+            Self::Waiting { deadline, .. } => Some(*deadline),
             Self::Idle | Self::TimedOut { .. } => None,
         }
     }
 
     fn clear_deadline(&mut self) {
-        if matches!(self, Self::Waiting(_)) {
+        if matches!(self, Self::Waiting { .. }) {
             *self = Self::Idle;
         }
     }
@@ -47,12 +60,12 @@ impl PrefixArrivalState {
 
 /// Overall health and draining mode of the simulation broker.
 ///
-/// The prefix-arrival grace timer exists only in [`BrokerHealth::Healthy`], making unhealthy
+/// The arrival-wait grace timer exists only in [`BrokerHealth::Healthy`], making unhealthy
 /// armed timers unrepresentable.
 #[derive(Debug)]
 enum BrokerHealth {
-    /// Normal scheduling and fault evaluation paired with the prefix-arrival grace timer.
-    Healthy { prefix_arrival: PrefixArrivalState },
+    /// Normal scheduling and fault evaluation paired with the arrival-wait grace timer.
+    Healthy { arrival_wait: ArrivalWaitState },
     /// Scheduler or oracle error (`SleepSetPruned`, `ScheduleDiverged`, `ChoiceDiverged`,
     /// `MaxStepsExceeded`): reject new work while continuing detach and teardown until shutdown.
     Draining(Arc<error::ProxyError>),
@@ -63,7 +76,7 @@ enum BrokerHealth {
 impl BrokerHealth {
     const fn healthy() -> Self {
         Self::Healthy {
-            prefix_arrival: PrefixArrivalState::Idle,
+            arrival_wait: ArrivalWaitState::Idle,
         }
     }
 
@@ -71,16 +84,16 @@ impl BrokerHealth {
         matches!(self, Self::Healthy { .. })
     }
 
-    const fn prefix_arrival(&self) -> Option<&PrefixArrivalState> {
+    const fn arrival_wait(&self) -> Option<&ArrivalWaitState> {
         match self {
-            Self::Healthy { prefix_arrival } => Some(prefix_arrival),
+            Self::Healthy { arrival_wait } => Some(arrival_wait),
             Self::Draining(_) | Self::ImmediateStop(_) => None,
         }
     }
 
-    fn prefix_arrival_mut(&mut self) -> Option<&mut PrefixArrivalState> {
+    fn arrival_wait_mut(&mut self) -> Option<&mut ArrivalWaitState> {
         match self {
-            Self::Healthy { prefix_arrival } => Some(prefix_arrival),
+            Self::Healthy { arrival_wait } => Some(arrival_wait),
             Self::Draining(_) | Self::ImmediateStop(_) => None,
         }
     }
@@ -172,8 +185,8 @@ where
         self.engines.choice_oracle = oracle;
     }
 
-    pub(super) const fn prefix_deadline(&self) -> Option<tokio::time::Instant> {
-        match self.health.prefix_arrival() {
+    pub(super) const fn arrival_deadline(&self) -> Option<tokio::time::Instant> {
+        match self.health.arrival_wait() {
             Some(state) => state.deadline(),
             None => None,
         }
@@ -183,28 +196,33 @@ where
         *self.shutdown_tx.borrow() == broker::ShutdownSignal::Stopping
     }
 
-    fn clear_prefix_deadline(&mut self) {
-        if let Some(state) = self.health.prefix_arrival_mut() {
+    fn clear_arrival_deadline(&mut self) {
+        if let Some(state) = self.health.arrival_wait_mut() {
             state.clear_deadline();
         }
     }
 
-    fn set_prefix_arrival(&mut self, next: PrefixArrivalState) {
-        if let Some(state) = self.health.prefix_arrival_mut() {
+    fn set_arrival_wait(&mut self, next: ArrivalWaitState) {
+        if let Some(state) = self.health.arrival_wait_mut() {
             *state = next;
         }
     }
 
     pub(super) fn on_shutdown_signal(&mut self) {
-        self.clear_prefix_deadline();
+        self.clear_arrival_deadline();
 
         if self.health.is_healthy() {
             self.connections.drain_all_waiters();
         }
     }
 
-    pub(super) fn on_prefix_timeout(&mut self) -> Vec<effects::BrokerEffect> {
-        self.set_prefix_arrival(PrefixArrivalState::Idle);
+    pub(super) fn on_arrival_timeout(&mut self) -> Vec<effects::BrokerEffect> {
+        let timed_out_kind = match self.health.arrival_wait() {
+            Some(ArrivalWaitState::Waiting { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+
+        self.set_arrival_wait(ArrivalWaitState::Idle);
 
         if !self.health.is_healthy()
             || self.is_stopping()
@@ -214,13 +232,18 @@ where
             return Vec::new();
         }
 
-        if let policy::ExpectedStep::Strict {
+        if let Some(kind) = timed_out_kind {
+            self.set_arrival_wait(ArrivalWaitState::TimedOut {
+                step: self.engines.coordinator.current_step(),
+                kind,
+            });
+        } else if let policy::ExpectedStep::Strict {
             next: Some(expected),
         } = self.engines.coordinator.expected_step()
         {
-            self.set_prefix_arrival(PrefixArrivalState::TimedOut {
+            self.set_arrival_wait(ArrivalWaitState::TimedOut {
                 step: self.engines.coordinator.current_step(),
-                worker: expected,
+                kind: ArrivalWaitKind::Prefix { worker: expected },
             });
         }
 
@@ -335,7 +358,7 @@ where
     }
 
     pub(super) fn into_run_output(mut self) -> broker::BrokerRunOutput<P> {
-        self.set_prefix_arrival(PrefixArrivalState::Idle);
+        self.set_arrival_wait(ArrivalWaitState::Idle);
         let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
 
         if let Some(fatal) = self.health.into_fatal() {
@@ -468,7 +491,7 @@ where
                 let _ = reply.send(self.build_status());
             }
             handle::LifecycleCmd::Shutdown { reply } => {
-                self.set_prefix_arrival(PrefixArrivalState::Idle);
+                self.set_arrival_wait(ArrivalWaitState::Idle);
                 let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
                 let _ = reply.send(());
                 out.push(effects::BrokerEffect::Stop);
@@ -504,9 +527,16 @@ where
                 kind,
                 sql_fingerprint,
                 isolation,
+                tx_control,
                 reply,
             } => {
-                let _ = reply.send(self.do_evaluate_site(worker, kind, sql_fingerprint, isolation));
+                let _ = reply.send(self.do_evaluate_site(
+                    worker,
+                    kind,
+                    sql_fingerprint,
+                    isolation,
+                    tx_control,
+                ));
             }
             handle::FaultCmd::RecordWireSignals { signals, reply } => {
                 self.ledger.record_wire_signals(&signals);
@@ -624,6 +654,8 @@ where
             return;
         }
 
+        self.connections.set_explicitly_parked(worker, false);
+
         if matches!(
             self.engines.coordinator.worker_state(worker),
             Some(coordinator::WorkerState::Parked)
@@ -649,6 +681,7 @@ where
 
     fn do_mark_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
         self.ensure_worker_registered(worker)?;
+        self.connections.set_explicitly_parked(worker, true);
         self.connections.clear_active_for_worker(worker);
 
         if matches!(
@@ -663,6 +696,7 @@ where
 
     fn do_mark_unparked(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
         self.ensure_worker_registered(worker)?;
+        self.connections.set_explicitly_parked(worker, false);
 
         if self.connections.has_waiters(worker)
             && matches!(
@@ -706,6 +740,7 @@ where
 
     fn do_mark_done(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
         self.ensure_worker_registered(worker)?;
+        self.connections.set_explicitly_parked(worker, false);
 
         if self.connections.has_connections(worker) {
             // Defer releasing LockGraph edges until all live PostgreSQL connections detach.
@@ -721,6 +756,7 @@ where
         &mut self,
         worker: ids::WorkerId,
     ) -> Result<(), error::ProxyError> {
+        self.connections.set_explicitly_parked(worker, false);
         self.connections.clear_active_for_worker(worker);
 
         match self.engines.coordinator.worker_state(worker) {
@@ -752,12 +788,17 @@ where
         kind: fault::SiteKind,
         sql_fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
+        tx_control: fault::TxControlSite,
     ) -> Result<fault::FaultAction, error::ProxyError> {
         self.ensure_worker_registered(worker)?;
 
-        let site =
-            self.ledger
-                .record_site_with_context(worker, kind, sql_fingerprint, isolation)?;
+        let site = self.ledger.record_site_with_context(
+            worker,
+            kind,
+            sql_fingerprint,
+            isolation,
+            tx_control,
+        )?;
         let effective_isolation = isolation.unwrap_or(self.config.proxy.isolation_level);
         let action = self
             .engines

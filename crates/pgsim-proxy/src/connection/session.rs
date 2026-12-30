@@ -280,6 +280,7 @@ impl ManagedConnection {
             fault::SiteKind::ExecutableQuery,
             injectable.sql_fingerprint(),
             fresh_isolation,
+            injectable.tx_control(),
         );
         tokio::pin!(eval_fut);
         let action = match self
@@ -563,6 +564,7 @@ impl ManagedConnection {
             site.kind,
             site.sql_fingerprint,
             site.isolation,
+            fault::TxControlSite::Regular,
         );
         tokio::pin!(eval_fut);
 

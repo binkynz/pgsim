@@ -579,6 +579,10 @@ where
 
     /// Confirms backend teardown for a terminating worker, releases its locks, and enqueues waiters.
     ///
+    /// Transitions `worker` to terminal [`WorkerState::Done`]. For transient connection teardown
+    /// where the worker may reconnect on the same [`ids::WorkerId`], use
+    /// [`Self::mark_teardown_parked`].
+    ///
     /// # Errors
     ///
     /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
@@ -594,6 +598,36 @@ where
         }
 
         self.finish_worker_and_release(worker);
+        self.observer
+            .on_event(&trace::TraceEvent::TeardownCompleted {
+                step: self.progress.step,
+                worker,
+            });
+        self.assert_invariants();
+
+        Ok(())
+    }
+
+    /// Confirms backend teardown for a terminating worker, releases its held locks to blocked
+    /// waiters, and returns the worker to [`WorkerState::Parked`] so it can reconnect and continue
+    /// on the same [`ids::WorkerId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::UnknownWorker`] or [`error::CoreError::InvalidWorkerState`].
+    pub fn mark_teardown_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::CoreError> {
+        let state = self.expect_state(worker)?;
+
+        if !matches!(state, WorkerState::Terminating) {
+            return Err(error::CoreError::InvalidWorkerState {
+                worker,
+                state,
+                action: WorkerAction::MarkTerminated,
+            });
+        }
+
+        self.workers.insert(worker, WorkerState::Parked);
+        self.release_holder_locks(worker);
         self.observer
             .on_event(&trace::TraceEvent::TeardownCompleted {
                 step: self.progress.step,
@@ -783,7 +817,10 @@ where
 
     fn finish_worker_and_release(&mut self, worker: ids::WorkerId) {
         self.workers.insert(worker, WorkerState::Done);
+        self.release_holder_locks(worker);
+    }
 
+    fn release_holder_locks(&mut self, worker: ids::WorkerId) {
         let unblocked = self.waits.release_holder(worker);
 
         for waiter in unblocked {

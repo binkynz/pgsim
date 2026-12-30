@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use pgsim_core::trace;
+use pgsim_core::{fault, trace};
 use pgwire_core::{backend, frontend};
 
 use super::super::{isolation, sql_scan};
@@ -81,6 +81,7 @@ impl<V> BoundedFifoMap<V> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::connection) struct PreparedMeta {
     pub(super) fingerprint: trace::SqlFingerprint,
+    pub(super) tx_control: fault::TxControlSite,
     pub(super) effects: Vec<sql_scan::StmtEffect>,
 }
 

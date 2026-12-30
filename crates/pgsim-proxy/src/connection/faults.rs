@@ -416,6 +416,7 @@ async fn wait_for_commit_eval(
         site.kind,
         site.sql_fingerprint,
         site.isolation,
+        fault::TxControlSite::Regular,
     );
     tokio::pin!(eval_fut);
 

@@ -1,12 +1,12 @@
-//! Step-pumping, prefix-arrival grace timer, worker parking, decision dispatch, and status
-//! helpers for [`super::BrokerState`].
+//! Step-pumping, arrival-wait grace timer (prefix arrival and step quiescence), worker parking,
+//! decision dispatch, and status helpers for [`super::BrokerState`].
 
 use std::collections::BTreeMap;
 
 use pgsim_core::{coordinator, error as core_error, fault, ids, observer, policy};
 
 use super as state;
-use crate::{broker, error};
+use crate::{broker, config, error};
 
 impl<P, O, F> state::BrokerState<P, O, F>
 where
@@ -28,12 +28,12 @@ where
             self.grant_done_waiters();
 
             if self.has_terminating_workers() || self.connections.has_active_teardowns() {
-                self.set_prefix_arrival(state::PrefixArrivalState::Idle);
+                self.set_arrival_wait(state::ArrivalWaitState::Idle);
                 return;
             }
 
             if self.has_in_flight_workers() || self.connections.has_active_units() {
-                self.clear_prefix_deadline();
+                self.clear_arrival_deadline();
                 return;
             }
 
@@ -41,7 +41,7 @@ where
             self.park_idle_runnable_workers();
             self.unpark_waiting_workers();
 
-            if self.should_wait_for_prefix_arrival() {
+            if self.should_wait_for_arrival() {
                 return;
             }
 
@@ -69,61 +69,126 @@ where
         }
     }
 
-    pub(super) fn should_wait_for_prefix_arrival(&mut self) -> bool {
+    pub(super) fn should_wait_for_arrival(&mut self) -> bool {
         let current_step = self.engines.coordinator.current_step();
 
-        if let Some(state::PrefixArrivalState::TimedOut { step, worker }) =
-            self.health.prefix_arrival()
-            && (*step != current_step || self.connections.has_waiters(*worker))
-        {
-            self.set_prefix_arrival(state::PrefixArrivalState::Idle);
+        let reset_timed_out = match self.health.arrival_wait() {
+            Some(state::ArrivalWaitState::TimedOut { step, kind }) => {
+                *step != current_step
+                    || matches!(kind, state::ArrivalWaitKind::Prefix { worker } if self.connections.has_waiters(*worker))
+            }
+            _ => false,
+        };
+        if reset_timed_out {
+            self.set_arrival_wait(state::ArrivalWaitState::Idle);
         }
 
         if self.connections.waiting_workers().is_empty()
             || !self.engines.coordinator.drain_queue().is_empty()
             || self.engines.coordinator.lock_graph().find_cycle().is_some()
         {
-            self.clear_prefix_deadline();
+            self.clear_arrival_deadline();
             return false;
         }
 
-        let policy::ExpectedStep::Strict {
-            next: Some(expected),
-        } = self.engines.coordinator.expected_step()
-        else {
-            self.clear_prefix_deadline();
-            return false;
-        };
+        if let policy::ExpectedStep::Strict { next } = self.engines.coordinator.expected_step() {
+            let Some(expected) = next else {
+                self.clear_arrival_deadline();
+                return false;
+            };
 
-        let awaiting_arrival = !self.connections.has_waiters(expected)
-            && matches!(
-                self.engines.coordinator.worker_state(expected),
-                None | Some(coordinator::WorkerState::Parked)
+            let target_kind = state::ArrivalWaitKind::Prefix { worker: expected };
+            let awaiting_arrival = !self.connections.has_waiters(expected)
+                && matches!(
+                    self.engines.coordinator.worker_state(expected),
+                    None | Some(coordinator::WorkerState::Parked)
+                );
+
+            let already_timed_out = matches!(
+                self.health.arrival_wait(),
+                Some(state::ArrivalWaitState::TimedOut { step, kind })
+                    if *step == current_step && *kind == target_kind
             );
 
-        let already_timed_out = matches!(
-            self.health.prefix_arrival(),
-            Some(state::PrefixArrivalState::TimedOut { step, worker })
-                if *step == current_step && *worker == expected
-        );
+            if !awaiting_arrival
+                || self.config.proxy.prefix_arrival_timeout.is_zero()
+                || already_timed_out
+            {
+                self.clear_arrival_deadline();
+                return false;
+            }
 
-        if !awaiting_arrival
-            || self.config.proxy.prefix_arrival_timeout.is_zero()
-            || already_timed_out
+            if !matches!(
+                self.health.arrival_wait(),
+                Some(state::ArrivalWaitState::Waiting { kind, .. }) if *kind == target_kind
+            ) {
+                let deadline =
+                    tokio::time::Instant::now() + self.config.proxy.prefix_arrival_timeout;
+                self.set_arrival_wait(state::ArrivalWaitState::Waiting {
+                    kind: target_kind,
+                    deadline,
+                });
+            }
+
+            return true;
+        }
+
+        if self.config.proxy.lock_observation != config::LockObservationMode::WaitAndRelationLocks
+            || self.config.proxy.step_arrival_timeout.is_zero()
         {
-            self.clear_prefix_deadline();
+            self.clear_arrival_deadline();
             return false;
         }
 
-        if matches!(
-            self.health.prefix_arrival(),
-            Some(state::PrefixArrivalState::Idle)
+        let target_kind = state::ArrivalWaitKind::StepQuiescence;
+        let already_timed_out = matches!(
+            self.health.arrival_wait(),
+            Some(state::ArrivalWaitState::TimedOut { step, kind })
+                if *step == current_step && *kind == target_kind
+        );
+        if already_timed_out {
+            return false;
+        }
+
+        if !self.has_unarrived_sibling() {
+            self.clear_arrival_deadline();
+            return false;
+        }
+
+        if !matches!(
+            self.health.arrival_wait(),
+            Some(state::ArrivalWaitState::Waiting { kind, .. }) if *kind == target_kind
         ) {
-            let deadline = tokio::time::Instant::now() + self.config.proxy.prefix_arrival_timeout;
-            self.set_prefix_arrival(state::PrefixArrivalState::Waiting(deadline));
+            let deadline = tokio::time::Instant::now() + self.config.proxy.step_arrival_timeout;
+            self.set_arrival_wait(state::ArrivalWaitState::Waiting {
+                kind: target_kind,
+                deadline,
+            });
         }
 
         true
+    }
+
+    fn has_unarrived_sibling(&self) -> bool {
+        self.connections.registered_workers().into_iter().any(|w| {
+            if self.connections.has_waiters(w)
+                || self.connections.worker_has_active(w)
+                || self.connections.is_done_pending(w)
+                || self.connections.is_explicitly_parked(w)
+            {
+                return false;
+            }
+
+            !matches!(
+                self.engines.coordinator.worker_state(w),
+                Some(
+                    coordinator::WorkerState::InFlight
+                        | coordinator::WorkerState::Blocked
+                        | coordinator::WorkerState::Done
+                        | coordinator::WorkerState::Terminating
+                )
+            )
+        })
     }
 
     fn park_idle_runnable_workers(&mut self) {

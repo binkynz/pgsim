@@ -63,6 +63,7 @@ pub(super) enum FaultCmd {
         kind: fault::SiteKind,
         sql_fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
+        tx_control: fault::TxControlSite,
         reply: oneshot::Sender<Result<fault::FaultAction, error::ProxyError>>,
     },
     RecordWireSignals {
@@ -330,6 +331,7 @@ impl BrokerHandle {
         kind: fault::SiteKind,
         sql_fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
+        tx_control: fault::TxControlSite,
     ) -> Result<fault::FaultAction, error::ProxyError> {
         self.request(|reply| {
             BrokerCmd::Fault(FaultCmd::EvaluateSite {
@@ -337,6 +339,7 @@ impl BrokerHandle {
                 kind,
                 sql_fingerprint,
                 isolation,
+                tx_control,
                 reply,
             })
         })

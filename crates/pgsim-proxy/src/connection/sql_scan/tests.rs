@@ -251,3 +251,88 @@ fn bolero_sql_scan_never_panics_matches_fnv1a_and_retains_no_raw_sql() {
             let _effects_copy: Vec<StmtEffect> = scanned.into_flat_effects();
         });
 }
+
+#[test]
+fn classifies_pure_tx_control_statements_strictly() {
+    let pure_cases = [
+        "BEGIN",
+        "BEGIN;",
+        "BEGIN WORK",
+        "BEGIN TRANSACTION READ ONLY, ISOLATION LEVEL SERIALIZABLE",
+        "/* comment */ BEGIN ISOLATION LEVEL SERIALIZABLE;",
+        "START TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "COMMIT",
+        "COMMIT;",
+        "COMMIT AND CHAIN",
+        "COMMIT WORK AND NO CHAIN",
+        "END",
+        "ROLLBACK",
+        "ROLLBACK AND CHAIN",
+        "ABORT",
+        "SAVEPOINT s1",
+        "RELEASE SAVEPOINT s1",
+        "RELEASE s1",
+        "ROLLBACK TO SAVEPOINT s1",
+        "ROLLBACK TO s1",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET LOCAL TRANSACTION READ ONLY",
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET LOCAL transaction_isolation = 'serializable'",
+        "SET SESSION transaction_isolation TO 'repeatable read'",
+        "SET transaction_isolation = DEFAULT",
+        "RESET transaction_isolation",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET CHARACTERISTICS AS TRANSACTION READ ONLY, DEFERRABLE",
+        "SET default_transaction_isolation = 'serializable'",
+        "SET SESSION default_transaction_isolation TO read uncommitted",
+        "SET default_transaction_isolation = DEFAULT",
+        "RESET default_transaction_isolation;",
+        "BEGIN; ; COMMIT;",
+    ];
+    for sql in pure_cases {
+        let scanned = scan_sql(sql);
+        assert!(
+            scanned.is_pure_tx_control(),
+            "expected pure tx control for {sql:?}"
+        );
+        assert_eq!(scanned.tx_control_site(), fault::TxControlSite::TxControl);
+    }
+
+    let regular_cases = [
+        "",
+        "   ",
+        "-- hi",
+        "/* comment only */",
+        ";;;",
+        "SELECT 1",
+        "SELECT 1;",
+        "BEGIN; SELECT balance FROM accounts WHERE id = 1;",
+        "BEGIN READ ONLY; SELECT 1;",
+        "SELECT 1; COMMIT;",
+        "SET work_mem = '4MB'",
+        "SET LOCAL default_transaction_isolation = 'serializable'",
+        "RESET ALL",
+        "RESET work_mem",
+        "PREPARE TRANSACTION 'gid'",
+        "COMMIT PREPARED 'gid'",
+        "ROLLBACK PREPARED 'gid'",
+        "BEGIN extra_token",
+        "BEGIN READ ONLY,",
+        "COMMIT extra",
+        "SAVEPOINT s1 extra",
+        "RELEASE SAVEPOINT s1 extra",
+        "ROLLBACK TO SAVEPOINT s1 extra",
+        "SET TRANSACTION",
+        "SET transaction_isolation = 'bogus'",
+        "SET transaction_isolation = 'serializable' extra",
+        "RESET transaction_isolation extra",
+    ];
+    for sql in regular_cases {
+        let scanned = scan_sql(sql);
+        assert!(
+            !scanned.is_pure_tx_control(),
+            "expected Regular (not pure tx control) for {sql:?}"
+        );
+        assert_eq!(scanned.tx_control_site(), fault::TxControlSite::Regular);
+    }
+}

@@ -320,9 +320,15 @@ async fn prefix_arrival_grace_timer_races_with_late_worker_and_teardown_barrier(
         "prefix timeout must not dispatch or fail w2 while w1 teardown barrier is active"
     );
 
-    // Release w1 teardown gate; strict scripted policy now fails loudly with ScheduleDiverged
-    // once w1 is Done, unblocking w2 cleanly without hanging.
+    // Release w1 teardown gate; because w1 never called mark_done(), it returns to Parked so it
+    // could reconnect. Advance past prefix_arrival_timeout to verify the strict scripted policy
+    // fails loudly with ScheduleDiverged and unblocks w2 cleanly without hanging.
     term_release.open();
+    wait_for_status(&handle, |st| {
+        st.workers.get(&w1) == Some(&coordinator::WorkerState::Parked)
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(6)).await;
     let _ = w2_task.await.unwrap();
     let err = rt.shutdown().await.unwrap_err();
     assert!(

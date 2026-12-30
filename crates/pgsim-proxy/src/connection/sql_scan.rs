@@ -54,7 +54,7 @@ impl SavepointId {
             Token::QuotedIdent(s) => {
                 hasher.update(s.as_bytes());
             }
-            Token::SingleQuoted { .. } | Token::Eq | Token::Other => return None,
+            Token::SingleQuoted { .. } | Token::Eq | Token::Comma | Token::Other => return None,
         }
 
         Some(Self(hasher.finish().0))
@@ -77,9 +77,25 @@ pub(super) enum StmtEffect {
 pub(super) struct ScannedSql {
     pub(super) fingerprint: trace::SqlFingerprint,
     pub(super) statements: Vec<Vec<StmtEffect>>,
+    pure_tx_control: bool,
 }
 
 impl ScannedSql {
+    /// Returns `true` when the SQL contains at least one statement and every statement consists
+    /// purely of transaction-control directives.
+    pub(super) fn is_pure_tx_control(&self) -> bool {
+        !self.statements.is_empty() && self.pure_tx_control
+    }
+
+    /// Maps [`Self::is_pure_tx_control`] onto [`fault::TxControlSite`].
+    pub(super) fn tx_control_site(&self) -> fault::TxControlSite {
+        if self.is_pure_tx_control() {
+            fault::TxControlSite::TxControl
+        } else {
+            fault::TxControlSite::Regular
+        }
+    }
+
     /// Flattens per-statement effects into a single vector suitable for prepared statements.
     pub(super) fn into_flat_effects(self) -> Vec<StmtEffect> {
         self.statements.into_iter().flatten().collect()
@@ -93,6 +109,7 @@ pub(super) fn scan_sql(sql: &str) -> ScannedSql {
     let mut hasher = Fnv1aHasher::new();
     let mut hashed_pos = 0usize;
     let mut statements = Vec::new();
+    let mut pure_tx_control = true;
     let mut current = Vec::new();
     let mut scanner = Lexer::new(sql);
 
@@ -104,6 +121,7 @@ pub(super) fn scan_sql(sql: &str) -> ScannedSql {
             LexItem::Semi => {
                 if !current.is_empty() {
                     statements.push(parse_statement_effects(&current));
+                    pure_tx_control &= is_pure_tx_control_statement(&current);
                     current.clear();
                 }
             }
@@ -115,11 +133,13 @@ pub(super) fn scan_sql(sql: &str) -> ScannedSql {
 
     if !current.is_empty() {
         statements.push(parse_statement_effects(&current));
+        pure_tx_control &= is_pure_tx_control_statement(&current);
     }
 
     ScannedSql {
         fingerprint: hasher.finish(),
         statements,
+        pure_tx_control,
     }
 }
 
@@ -154,6 +174,7 @@ enum Token<'a> {
     SingleQuoted { raw: &'a str, escaped: bool },
     QuotedIdent(&'a str),
     Eq,
+    Comma,
     Other,
 }
 
@@ -205,7 +226,7 @@ impl<'a> Lexer<'a> {
             }
             b',' => {
                 self.pos += 1;
-                Some(LexItem::Token(Token::Other))
+                Some(LexItem::Token(Token::Comma))
             }
             b'\'' => Some(LexItem::Token(self.read_single_quoted(false))),
             b'"' => {
@@ -700,6 +721,217 @@ fn parse_isolation_tokens(tokens: &[Token<'_>]) -> Option<fault::IsolationLevel>
 
     if first.eq_keyword("REPEATABLE") && second.eq_keyword("READ") {
         return Some(fault::IsolationLevel::RepeatableRead);
+    }
+
+    None
+}
+
+fn is_pure_tx_control_statement(tokens: &[Token<'_>]) -> bool {
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+
+    if first.eq_keyword("BEGIN") {
+        return is_valid_tx_modes(strip_tx_keyword(&tokens[1..]));
+    }
+    if first.eq_keyword("START") && tokens.get(1).is_some_and(|t| t.eq_keyword("TRANSACTION")) {
+        return is_valid_tx_modes(&tokens[2..]);
+    }
+    if first.eq_keyword("COMMIT") || first.eq_keyword("END") || first.eq_keyword("ABORT") {
+        return is_valid_end_tx_tail(&tokens[1..]);
+    }
+    if first.eq_keyword("ROLLBACK") {
+        let stripped = strip_tx_keyword(&tokens[1..]);
+        if stripped.first().is_some_and(|t| t.eq_keyword("TO")) {
+            let after_to = if stripped.get(1).is_some_and(|t| t.eq_keyword("SAVEPOINT")) {
+                &stripped[2..]
+            } else {
+                &stripped[1..]
+            };
+            return after_to.len() == 1 && SavepointId::from_token(after_to[0]).is_some();
+        }
+        return is_valid_end_tx_tail(&tokens[1..]);
+    }
+    if first.eq_keyword("SAVEPOINT") {
+        return tokens.len() == 2 && SavepointId::from_token(tokens[1]).is_some();
+    }
+    if first.eq_keyword("RELEASE") {
+        let after = if tokens.get(1).is_some_and(|t| t.eq_keyword("SAVEPOINT")) {
+            &tokens[2..]
+        } else {
+            &tokens[1..]
+        };
+        return after.len() == 1 && SavepointId::from_token(after[0]).is_some();
+    }
+    if first.eq_keyword("SET") {
+        return is_pure_tx_control_set(&tokens[1..]);
+    }
+    if first.eq_keyword("RESET") {
+        return tokens.len() == 2
+            && (tokens[1].eq_guc_name("transaction_isolation")
+                || tokens[1].eq_guc_name("default_transaction_isolation"));
+    }
+
+    false
+}
+
+fn is_valid_end_tx_tail(rest: &[Token<'_>]) -> bool {
+    let stripped = strip_tx_keyword(rest);
+
+    stripped.is_empty()
+        || (stripped.len() == 2 && stripped[0].eq_keyword("AND") && stripped[1].eq_keyword("CHAIN"))
+        || (stripped.len() == 3
+            && stripped[0].eq_keyword("AND")
+            && stripped[1].eq_keyword("NO")
+            && stripped[2].eq_keyword("CHAIN"))
+}
+
+fn is_pure_tx_control_set(rest: &[Token<'_>]) -> bool {
+    let Some(&first) = rest.first() else {
+        return false;
+    };
+
+    if first.eq_keyword("LOCAL") {
+        if rest.get(1).is_some_and(|t| t.eq_keyword("TRANSACTION")) {
+            let modes = &rest[2..];
+            return !modes.is_empty() && is_valid_tx_modes(modes);
+        }
+
+        return is_exact_guc_isolation_assignment(&rest[1..], "transaction_isolation");
+    }
+
+    if first.eq_keyword("TRANSACTION") {
+        let modes = &rest[1..];
+        return !modes.is_empty() && is_valid_tx_modes(modes);
+    }
+
+    let after_session = if first.eq_keyword("SESSION") {
+        &rest[1..]
+    } else {
+        rest
+    };
+
+    if after_session
+        .first()
+        .is_some_and(|t| t.eq_keyword("TRANSACTION"))
+    {
+        let modes = &after_session[1..];
+        return !modes.is_empty() && is_valid_tx_modes(modes);
+    }
+
+    if after_session
+        .first()
+        .is_some_and(|t| t.eq_keyword("CHARACTERISTICS"))
+        && after_session.get(1).is_some_and(|t| t.eq_keyword("AS"))
+        && after_session
+            .get(2)
+            .is_some_and(|t| t.eq_keyword("TRANSACTION"))
+    {
+        let modes = &after_session[3..];
+        return !modes.is_empty() && is_valid_tx_modes(modes);
+    }
+
+    is_exact_guc_isolation_assignment(after_session, "default_transaction_isolation")
+        || is_exact_guc_isolation_assignment(after_session, "transaction_isolation")
+}
+
+fn is_exact_guc_isolation_assignment(tokens: &[Token<'_>], guc_name: &str) -> bool {
+    if !tokens.first().is_some_and(|t| t.eq_guc_name(guc_name)) {
+        return false;
+    }
+
+    let Some(sep) = tokens.get(1) else {
+        return false;
+    };
+    if !(matches!(sep, Token::Eq) || sep.eq_keyword("TO")) {
+        return false;
+    }
+
+    let value = &tokens[2..];
+    let Some(&first) = value.first() else {
+        return false;
+    };
+
+    if first.eq_keyword("DEFAULT") {
+        return value.len() == 1;
+    }
+
+    if let Token::SingleQuoted { raw, escaped } = first {
+        return value.len() == 1
+            && normalize_quoted_value(raw, escaped)
+                .parse::<fault::IsolationLevel>()
+                .is_ok();
+    }
+
+    if first.eq_keyword("SERIALIZABLE") {
+        return value.len() == 1;
+    }
+
+    if value.len() == 2 {
+        let second = value[1];
+        return (first.eq_keyword("READ")
+            && (second.eq_keyword("COMMITTED") || second.eq_keyword("UNCOMMITTED")))
+            || (first.eq_keyword("REPEATABLE") && second.eq_keyword("READ"));
+    }
+
+    false
+}
+
+fn is_valid_tx_modes(mut tokens: &[Token<'_>]) -> bool {
+    let mut first = true;
+
+    while !tokens.is_empty() {
+        if !first && matches!(tokens.first(), Some(Token::Comma)) {
+            tokens = &tokens[1..];
+            if tokens.is_empty() {
+                return false;
+            }
+        }
+        first = false;
+
+        let Some(consumed) = consume_tx_mode(tokens) else {
+            return false;
+        };
+        tokens = &tokens[consumed..];
+    }
+
+    true
+}
+
+fn consume_tx_mode(tokens: &[Token<'_>]) -> Option<usize> {
+    let first = tokens.first()?;
+
+    if first.eq_keyword("ISOLATION") && tokens.get(1).is_some_and(|t| t.eq_keyword("LEVEL")) {
+        let level_tok = tokens.get(2)?;
+        if level_tok.eq_keyword("SERIALIZABLE") {
+            return Some(3);
+        }
+
+        let second = tokens.get(3)?;
+        if (level_tok.eq_keyword("READ")
+            && (second.eq_keyword("COMMITTED") || second.eq_keyword("UNCOMMITTED")))
+            || (level_tok.eq_keyword("REPEATABLE") && second.eq_keyword("READ"))
+        {
+            return Some(4);
+        }
+
+        return None;
+    }
+
+    if first.eq_keyword("READ")
+        && tokens
+            .get(1)
+            .is_some_and(|t| t.eq_keyword("WRITE") || t.eq_keyword("ONLY"))
+    {
+        return Some(2);
+    }
+
+    if first.eq_keyword("NOT") && tokens.get(1).is_some_and(|t| t.eq_keyword("DEFERRABLE")) {
+        return Some(2);
+    }
+
+    if first.eq_keyword("DEFERRABLE") {
+        return Some(1);
     }
 
     None

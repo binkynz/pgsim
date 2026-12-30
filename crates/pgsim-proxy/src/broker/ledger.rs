@@ -83,10 +83,15 @@ impl RunLedger {
         kind: fault::SiteKind,
         sql_fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
+        tx_control: fault::TxControlSite,
     ) -> Result<fault::FaultSite, error::ProxyError> {
-        Ok(self
-            .sites
-            .record_site_with_context(worker, kind, sql_fingerprint, isolation)?)
+        Ok(self.sites.record_site_with_metadata(
+            worker,
+            kind,
+            sql_fingerprint,
+            isolation,
+            tx_control,
+        )?)
     }
 
     pub(super) fn record_fault(&mut self, site: &fault::FaultSite, kind: fault::FaultKind) {

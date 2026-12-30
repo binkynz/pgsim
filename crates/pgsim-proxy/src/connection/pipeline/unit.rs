@@ -82,6 +82,9 @@ enum CommitBoundary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxActivity {
     Normal,
+    /// At least one non-tx-ending command completed inside this unit; a later `COMMIT`/`ROLLBACK`
+    /// in the same unit makes post-`ReadyForQuery` `pg_locks` blind to locks released on exit.
+    CommandSeen,
     Ended,
     Ambiguous,
 }
@@ -339,7 +342,7 @@ impl UnitTxTracker {
 
     const fn tx_transition(&self, status: backend::TransactionStatus) -> broker::StepTxTransition {
         match (self.activity, status) {
-            (TxActivity::Normal, _) => broker::StepTxTransition::Normal,
+            (TxActivity::Normal | TxActivity::CommandSeen, _) => broker::StepTxTransition::Normal,
             (TxActivity::Ended, backend::TransactionStatus::Idle) => {
                 broker::StepTxTransition::TxEnded
             }
@@ -426,9 +429,11 @@ impl ClientUnit {
             || (matches!(cmd_kind, command_tag::CommandKind::Rollback)
                 && !is_rollback_to_savepoint);
         self.tx.activity = match (self.tx.activity, ends_tx) {
-            (TxActivity::Normal, false) => TxActivity::Normal,
+            (TxActivity::Normal | TxActivity::CommandSeen, false) => TxActivity::CommandSeen,
             (TxActivity::Normal, true) => TxActivity::Ended,
-            (TxActivity::Ended | TxActivity::Ambiguous, _) => TxActivity::Ambiguous,
+            (TxActivity::CommandSeen | TxActivity::Ended | TxActivity::Ambiguous, _) => {
+                TxActivity::Ambiguous
+            }
         };
 
         self.tx

@@ -170,13 +170,15 @@ struct ConnectionSlot {
     state: ConnState,
 }
 
-/// Per-worker index of live connections, FIFO step waiters, deferred `done`, and drain state.
+/// Per-worker index of live connections, FIFO step waiters, deferred `done`, drain state, and
+/// explicit park markers.
 #[derive(Default)]
 struct WorkerSlot {
     connections: BTreeSet<ids::ConnectionId>,
     waiter_queue: VecDeque<ids::ConnectionId>,
     done_pending: bool,
     drain_in_flight: bool,
+    explicitly_parked: bool,
 }
 
 /// Owns all live `(WorkerId, ConnectionId)` slots and enforces consistent PID/waiter indices.
@@ -264,6 +266,16 @@ impl ConnectionRegistry {
         if let Some(slot) = self.workers.get_mut(&worker) {
             slot.drain_in_flight = false;
         }
+    }
+
+    pub(super) fn set_explicitly_parked(&mut self, worker: ids::WorkerId, parked: bool) {
+        self.workers.entry(worker).or_default().explicitly_parked = parked;
+    }
+
+    pub(super) fn is_explicitly_parked(&self, worker: ids::WorkerId) -> bool {
+        self.workers
+            .get(&worker)
+            .is_some_and(|slot| slot.explicitly_parked)
     }
 
     pub(super) fn worker_for_pid(&self, pid: cancel::BackendPid) -> Option<ids::WorkerId> {
@@ -406,6 +418,12 @@ impl ConnectionRegistry {
 
     pub(super) fn mark_done_pending(&mut self, worker: ids::WorkerId) {
         self.workers.entry(worker).or_default().done_pending = true;
+    }
+
+    pub(super) fn is_done_pending(&self, worker: ids::WorkerId) -> bool {
+        self.workers
+            .get(&worker)
+            .is_some_and(|slot| slot.done_pending)
     }
 
     pub(super) fn take_done_pending(&mut self, worker: ids::WorkerId) -> bool {

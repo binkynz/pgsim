@@ -12,6 +12,9 @@ use crate::{error, test_support};
 
 const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const TEST_RESPONSIVE_TIMEOUT: Duration = Duration::from_millis(200);
+const TEST_QUIESCENCE_LONG_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_QUIESCENCE_SHORT_TIMEOUT: Duration = Duration::from_millis(20);
+const TEST_QUIESCENCE_PAST_DEADLINE: Duration = Duration::from_millis(25);
 
 fn idle_completion(pid: Option<cancel::BackendPid>) -> StepCompletion {
     StepCompletion {
@@ -562,7 +565,13 @@ async fn external_observer_and_outcome_trace_match_one_to_one() {
     let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
     handle.request_step(c1, w1, Some(pid1)).await.unwrap();
     let action = handle
-        .evaluate_site(w1, fault::SiteKind::ExecutableQuery, None, None)
+        .evaluate_site(
+            w1,
+            fault::SiteKind::ExecutableQuery,
+            None,
+            None,
+            fault::TxControlSite::Regular,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -925,6 +934,7 @@ async fn blocking_poll_ignored_while_capture_step_locks_in_flight() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = Duration::ZERO;
     let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
     let coord = coordinator::Coordinator::with_observer(
         policy::round_robin::RoundRobin::new(),
@@ -1038,4 +1048,460 @@ async fn step_metadata_preserves_blocked_by_before_wakeup_clears_edges() {
     });
     let meta = step_meta.expect("expected StepMetadata on completed blocked worker step");
     assert_eq!(meta.blocked_by, vec![w2]);
+}
+
+#[tokio::test]
+async fn step_quiescence_waits_for_second_worker_and_records_both_enabled() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = state.test_attach(w1, None);
+    let c2 = state.test_attach(w2, None);
+
+    // W1 arrives first: broker must wait for W2 and arm an arrival deadline.
+    let (tx1, mut rx1) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: None,
+        reply: tx1,
+    }));
+    assert!(
+        rx1.try_recv().is_err(),
+        "W1 must wait for non-parked sibling W2 in WaitAndRelationLocks mode"
+    );
+    assert!(state.arrival_deadline().is_some());
+
+    // W2 arrives before timeout: deadline clears immediately and both are enabled.
+    let (tx2, _rx2) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c2,
+        worker: w2,
+        pid: None,
+        reply: tx2,
+    }));
+    assert!(state.arrival_deadline().is_none());
+    assert!(rx1.try_recv().is_ok());
+
+    let trace = state.test_policy().build_trace(&[]);
+    assert_eq!(trace.steps().len(), 1);
+    let enabled: Vec<ids::WorkerId> = trace.steps()[0].enabled.iter().copied().collect();
+    assert_eq!(enabled, vec![w1, w2]);
+}
+
+#[tokio::test]
+async fn step_quiescence_does_not_wait_for_explicitly_parked_worker() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = state.test_attach(w1, None);
+    let _c2 = state.test_attach(w2, None);
+
+    let (park_tx, park_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Parked {
+        worker: w2,
+        reply: park_tx,
+    }));
+    park_rx.await.unwrap().unwrap();
+
+    let (tx1, mut rx1) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: None,
+        reply: tx1,
+    }));
+    assert!(state.arrival_deadline().is_none());
+    assert!(rx1.try_recv().unwrap().is_ok());
+
+    // Unparking W2 clears explicit park, so subsequent step waits again.
+    let (done_tx, done_rx) = oneshot::channel();
+    let effects = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c1,
+        worker: w1,
+        completion: idle_completion(None),
+        reply: done_tx,
+    }));
+    for effect in effects {
+        if let effects::BrokerEffect::CaptureStepLocks {
+            conn,
+            worker,
+            step,
+            completion,
+            reply,
+        } = effect
+        {
+            let _ = state.handle_control_event(effects::ControlEvent::StepLocksCaptured {
+                conn,
+                worker,
+                step,
+                completion,
+                snapshot: policy::dpor::dependence::AccessFootprint::empty(),
+                reply,
+            });
+        }
+    }
+    done_rx.await.unwrap().unwrap();
+
+    let (unpark_tx, unpark_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(
+        handle::LifecycleCmd::Unparked {
+            worker: w2,
+            reply: unpark_tx,
+        },
+    ));
+    unpark_rx.await.unwrap().unwrap();
+
+    let (tx1_b, mut rx1_b) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: None,
+        reply: tx1_b,
+    }));
+    assert!(state.arrival_deadline().is_some());
+    assert!(rx1_b.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn step_quiescence_times_out_for_stalled_non_parked_worker() {
+    let control = Arc::new(test_support::StubControl::new());
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    let task = tokio::spawn(broker.run());
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = handle.attach_connection(w1, None).await.unwrap();
+    handle.register_worker(w2).await.unwrap();
+
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, handle.request_step(c1, w1, None))
+        .await
+        .expect("W1 must proceed after step_arrival_timeout when W2 stalls")
+        .unwrap();
+
+    handle.shutdown().await.unwrap();
+    let out = task.await.unwrap();
+    out.outcome.unwrap();
+    let trace = out.policy.build_trace(&[]);
+    assert_eq!(trace.steps().len(), 1);
+    assert_eq!(trace.steps()[0].worker, w1);
+}
+
+#[tokio::test]
+async fn step_quiescence_does_not_wait_for_done_or_blocked_worker() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let w3 = ids::WorkerId(3);
+    let pid1 = cancel::BackendPid(1401);
+    let pid2 = cancel::BackendPid(1402);
+
+    let c1 = state.test_attach(w1, Some(pid1));
+    let c2 = state.test_attach(w2, Some(pid2));
+    state.test_ensure_registered(w3);
+
+    // Mark W3 Done immediately.
+    state.test_mark_done(w3).unwrap();
+
+    // Grant W2 first (with W1 explicitly parked so W2 proceeds without delay).
+    let (park_tx, park_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Parked {
+        worker: w1,
+        reply: park_tx,
+    }));
+    park_rx.await.unwrap().unwrap();
+
+    let (tx2, rx2) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c2,
+        worker: w2,
+        pid: Some(pid2),
+        reply: tx2,
+    }));
+    assert!(rx2.await.unwrap().is_ok());
+
+    // Mark W2 Blocked on W1 so scheduler can dispatch W1 without waiting for W2 or W3.
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid1]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Blocked)
+    );
+
+    // W1 requests a step: neither Done W3 nor Blocked W2 should delay it.
+    let (tx1, mut rx1) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: Some(pid1),
+        reply: tx1,
+    }));
+    assert!(state.arrival_deadline().is_none());
+    assert!(rx1.try_recv().unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn step_quiescence_wakes_immediately_when_sibling_parks_or_marks_done_pending() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = state.test_attach(w1, None);
+    let _c2 = state.test_attach(w2, None);
+
+    let (tx1, mut rx1) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: None,
+        reply: tx1,
+    }));
+    assert!(state.arrival_deadline().is_some());
+    assert!(rx1.try_recv().is_err());
+
+    // W2 marks Done while still having a live connection (done_pending = true): W1 proceeds immediately.
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Done {
+        worker: w2,
+        reply: done_tx,
+    }));
+    done_rx.await.unwrap().unwrap();
+    assert!(state.arrival_deadline().is_none());
+    assert!(rx1.try_recv().unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn disconnect_without_mark_done_parks_worker_and_allows_retry_checkpoint_and_choose() {
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) = test_support::make_broker(control);
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(1501);
+    let pid2 = cancel::BackendPid(1502);
+
+    let task = tokio::spawn(broker.run());
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    handle.request_step(c1, w1, Some(pid1)).await.unwrap();
+    handle
+        .complete_step(c1, w1, idle_completion(Some(pid1)))
+        .await
+        .unwrap();
+
+    // Closing/RSTing w1's sole connection without mark_done() must park w1, not finalize to Done.
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Parked)
+    );
+
+    // Reconnecting on the same WorkerId allows checkpoint() and choose() and keeps scheduling intact.
+    let c2 = handle.attach_connection(w1, Some(pid2)).await.unwrap();
+    handle
+        .checkpoint(w1, trace::CheckpointLabel::new("attempt_2").unwrap())
+        .await
+        .unwrap();
+    let chosen = handle
+        .choose(w1, choice::ChoiceDomain::new(2).unwrap())
+        .await
+        .unwrap();
+    assert!(chosen.get() < 2);
+    handle.request_step(c2, w1, Some(pid2)).await.unwrap();
+    handle
+        .complete_step(c2, w1, idle_completion(Some(pid2)))
+        .await
+        .unwrap();
+
+    // Explicit mark_done() followed by teardown transitions w1 to terminal Done.
+    handle.mark_done(w1).await.unwrap();
+    handle.teardown_and_terminate(c2, w1, pid2).await.unwrap();
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Done)
+    );
+
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().outcome.unwrap();
+}
+
+#[tokio::test]
+async fn should_wait_for_arrival_fails_fast_on_exhausted_strict_script() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Scripted);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::scripted::Scripted::new(Vec::new()),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = state.test_attach(w1, None);
+    let _c2 = state.test_attach(w2, None);
+
+    let (tx1, mut rx1) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: None,
+        reply: tx1,
+    }));
+
+    assert!(
+        state.arrival_deadline().is_none(),
+        "exhausted strict script must not arm step quiescence deadline"
+    );
+    let err = rx1.try_recv().unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        error::ProxyError::Core(core_error::CoreError::ScheduleDiverged { expected: None })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_run_drains_ready_request_step_before_elapsed_arrival_timeout() {
+    let control = Arc::new(test_support::StubControl::new());
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
+    let cfg = BrokerConfig::new(
+        proxy_cfg,
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    // Drive `broker.run()` manually so we can advance past the deadline while W2's RequestStep is
+    // already queued in `cmd_rx` before the broker polls its `select!` loop again.
+    let mut broker_fut = Box::pin(broker.run());
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let h1 = handle.clone();
+    let attach1 = tokio::spawn(async move { h1.attach_connection(w1, None).await });
+    let h2 = handle.clone();
+    let attach2 = tokio::spawn(async move { h2.attach_connection(w2, None).await });
+    tokio::task::yield_now().await;
+    assert!(broker_fut.as_mut().poll(&mut cx).is_pending());
+    let c1 = attach1.await.unwrap().unwrap();
+    let c2 = attach2.await.unwrap().unwrap();
+
+    // W1 arrives and arms the 20ms step_arrival_timeout.
+    let h1 = handle.clone();
+    let w1_step = tokio::spawn(async move { h1.request_step(c1, w1, None).await });
+    tokio::task::yield_now().await;
+    assert!(broker_fut.as_mut().poll(&mut cx).is_pending());
+
+    // Advance mock time past the deadline without polling `broker_fut`, then queue W2 in `cmd_rx`.
+    tokio::time::advance(TEST_QUIESCENCE_PAST_DEADLINE).await;
+    let h2 = handle.clone();
+    let w2_step = tokio::spawn(async move { h2.request_step(c2, w2, None).await });
+    tokio::task::yield_now().await;
+
+    // On the next poll, both `sleep_until(deadline)` and `cmd_rx.recv()` are ready; biased select
+    // must drain W2 before firing the elapsed arrival timeout.
+    assert!(broker_fut.as_mut().poll(&mut cx).is_pending());
+    let task = tokio::spawn(broker_fut);
+
+    w1_step.await.unwrap().unwrap();
+    handle
+        .complete_step(c1, w1, idle_completion(None))
+        .await
+        .unwrap();
+    w2_step.await.unwrap().unwrap();
+    handle
+        .complete_step(c2, w2, idle_completion(None))
+        .await
+        .unwrap();
+
+    handle.shutdown().await.unwrap();
+    let out = task.await.unwrap();
+    out.outcome.unwrap();
+    let trace = out.policy.build_trace(&[]);
+    let enabled: Vec<ids::WorkerId> = trace.steps()[0].enabled.iter().copied().collect();
+    assert_eq!(enabled, vec![w1, w2]);
 }

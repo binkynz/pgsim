@@ -210,7 +210,8 @@ where
                 let _ = self.engines.coordinator.mark_parked(worker);
             }
         } else {
-            let _ = self.connections.take_done_pending(worker);
+            // Preserve `done_pending` so `finish_terminate` distinguishes explicit `done()` from
+            // transient disconnect/RST teardown where the worker may reconnect on the same ID.
             let should_transition = matches!(
                 self.engines.coordinator.worker_state(worker),
                 Some(
@@ -260,8 +261,11 @@ where
                 self.engines.coordinator.worker_state(worker),
                 Some(coordinator::WorkerState::Terminating)
             ) {
-                let _ = self.connections.take_done_pending(worker);
-                let _ = self.engines.coordinator.mark_terminated(worker);
+                if self.connections.take_done_pending(worker) {
+                    let _ = self.engines.coordinator.mark_terminated(worker);
+                } else {
+                    let _ = self.engines.coordinator.mark_teardown_parked(worker);
+                }
             } else {
                 let step = self.engines.coordinator.current_step();
                 self.engines

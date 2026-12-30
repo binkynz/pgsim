@@ -154,6 +154,30 @@ impl BaselineSiteCollector {
         sql_fingerprint: Option<trace::SqlFingerprint>,
         isolation: Option<fault::IsolationLevel>,
     ) -> Result<fault::FaultSite, error::CoreError> {
+        self.record_site_with_metadata(
+            worker,
+            kind,
+            sql_fingerprint,
+            isolation,
+            fault::TxControlSite::Regular,
+        )
+    }
+
+    /// Records a newly observed site for `worker` with optional redacted SQL fingerprint,
+    /// active isolation level, and transaction-control classification, assigning its next
+    /// monotonic [`ids::SiteIndex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::SiteOverflow`] if the worker's site index overflows `u32::MAX`.
+    pub fn record_site_with_metadata(
+        &mut self,
+        worker: ids::WorkerId,
+        kind: fault::SiteKind,
+        sql_fingerprint: Option<trace::SqlFingerprint>,
+        isolation: Option<fault::IsolationLevel>,
+        tx_control: fault::TxControlSite,
+    ) -> Result<fault::FaultSite, error::CoreError> {
         let index = self
             .next_indices
             .get(&worker)
@@ -165,7 +189,8 @@ impl BaselineSiteCollector {
 
         let site = fault::FaultSite::new(worker, index, kind)
             .with_fingerprint(sql_fingerprint)
-            .with_isolation(isolation);
+            .with_isolation(isolation)
+            .with_tx_control(tx_control);
 
         self.sites.push(site.clone());
 

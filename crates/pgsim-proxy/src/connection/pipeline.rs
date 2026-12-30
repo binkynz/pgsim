@@ -54,6 +54,15 @@ impl InjectablePlan {
         }
     }
 
+    pub(super) fn tx_control(&self) -> fault::TxControlSite {
+        match self {
+            Self::SimpleQuery(scanned) => scanned.tx_control_site(),
+            Self::ExtendedExecute { meta, .. } => meta
+                .as_ref()
+                .map_or(fault::TxControlSite::Regular, |m| m.tx_control),
+        }
+    }
+
     pub(super) const fn pass_through_ownership(&self) -> StepOwnership {
         match self.batch_grant() {
             ExtendedBatchGrant::NotHeld => StepOwnership::BrokerGranted,
@@ -541,6 +550,7 @@ impl ConnectionPipeline {
                 let scanned = sql_scan::scan_sql(sql.as_str());
                 let meta = catalog::PreparedMeta {
                     fingerprint: scanned.fingerprint,
+                    tx_control: scanned.tx_control_site(),
                     effects: scanned.into_flat_effects(),
                 };
                 self.catalog.push_pending(catalog::PendingOp::Parse {

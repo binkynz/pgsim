@@ -366,6 +366,20 @@ impl SiteKind {
     }
 }
 
+/// Whether a candidate fault site consists purely of transaction-control SQL directives.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[non_exhaustive]
+pub enum TxControlSite {
+    /// Regular query or multi-statement batch containing non-transaction-control SQL.
+    #[default]
+    Regular,
+    /// Query consisting exclusively of transaction-control directives (for example, `BEGIN`,
+    /// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, or `SET TRANSACTION`).
+    TxControl,
+}
+
 /// An observed candidate fault-injection site recorded during a baseline run.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -382,6 +396,9 @@ pub struct FaultSite {
     /// Optional observed transaction or session isolation level active at this site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<IsolationLevel>,
+    /// Whether this site consists purely of transaction-control SQL directives.
+    #[serde(default)]
+    pub tx_control: TxControlSite,
 }
 
 impl FaultSite {
@@ -394,6 +411,7 @@ impl FaultSite {
             kind,
             sql_fingerprint: None,
             isolation: None,
+            tx_control: TxControlSite::Regular,
         }
     }
 
@@ -411,6 +429,13 @@ impl FaultSite {
     #[must_use]
     pub const fn with_isolation(mut self, isolation: Option<IsolationLevel>) -> Self {
         self.isolation = isolation;
+        self
+    }
+
+    /// Classifies whether this site consists purely of transaction-control SQL directives.
+    #[must_use]
+    pub const fn with_tx_control(mut self, tx_control: TxControlSite) -> Self {
+        self.tx_control = tx_control;
         self
     }
 }
@@ -747,6 +772,12 @@ impl FaultRule {
         self
     }
 
+    /// Restricts this rule to sites matching the redacted fingerprint of `sql`.
+    #[must_use]
+    pub fn on_sql(self, sql: &str) -> Self {
+        self.with_fingerprint(trace::SqlFingerprint::from_sql(sql))
+    }
+
     /// Fires on the given 1-based matching occurrence instead of the first match.
     #[must_use]
     pub const fn with_occurrence(mut self, occurrence: NonZeroUsize) -> Self {
@@ -887,10 +918,26 @@ pub enum SamplingStrategy {
     Prefix,
 }
 
+/// Whether [`SweepFilter`] excludes or includes pure transaction-control executable queries.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[non_exhaustive]
+pub enum TxControlFilter {
+    /// Exclude [`SiteKind::ExecutableQuery`] sites tagged [`TxControlSite::TxControl`].
+    #[default]
+    Skip,
+    /// Include pure transaction-control [`SiteKind::ExecutableQuery`] sites in sweeps.
+    Include,
+}
+
 /// Filter restricting which baseline sites and how many single-fault runs a sweep generates.
 ///
 /// Empty filter sets match all values. When [`Self::sql_fingerprints`] is non-empty, sites
-/// without a recorded fingerprint (`None`) are excluded.
+/// without a recorded fingerprint (`None`) are excluded. By default,
+/// [`SiteKind::ExecutableQuery`] sites tagged [`TxControlSite::TxControl`] are skipped;
+/// [`SiteKind::CommitBoundary`] and [`SiteKind::AutocommitDml`] sites are never filtered by
+/// [`Self::tx_control`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SweepFilter {
@@ -904,10 +951,13 @@ pub struct SweepFilter {
     pub max_faults: Option<usize>,
     /// Downsampling strategy applied when `max_faults` is smaller than the expanded list.
     pub sampling: SamplingStrategy,
+    /// Whether pure transaction-control executable queries are excluded from sweeps.
+    #[serde(default)]
+    pub tx_control: TxControlFilter,
 }
 
 impl SweepFilter {
-    /// Creates an empty filter that matches all sites with unlimited faults.
+    /// Creates an empty filter that matches all non-transaction-control sites with unlimited faults.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -916,6 +966,7 @@ impl SweepFilter {
             sql_fingerprints: BTreeSet::new(),
             max_faults: None,
             sampling: SamplingStrategy::UniformStride,
+            tx_control: TxControlFilter::Skip,
         }
     }
 
@@ -943,6 +994,38 @@ impl SweepFilter {
         self
     }
 
+    /// Adds the redacted fingerprint of `sql` to [`Self::sql_fingerprints`].
+    #[must_use]
+    pub fn with_sql(mut self, sql: &str) -> Self {
+        self.sql_fingerprints
+            .insert(trace::SqlFingerprint::from_sql(sql));
+        self
+    }
+
+    /// Adds redacted fingerprints for all SQL strings in `queries` to [`Self::sql_fingerprints`].
+    #[must_use]
+    pub fn with_sql_list<'a>(mut self, queries: impl IntoIterator<Item = &'a str>) -> Self {
+        for sql in queries {
+            self.sql_fingerprints
+                .insert(trace::SqlFingerprint::from_sql(sql));
+        }
+        self
+    }
+
+    /// Excludes pure transaction-control executable queries from sweeps (default).
+    #[must_use]
+    pub const fn skip_tx_control(mut self) -> Self {
+        self.tx_control = TxControlFilter::Skip;
+        self
+    }
+
+    /// Includes pure transaction-control executable queries in sweeps.
+    #[must_use]
+    pub const fn include_tx_control(mut self) -> Self {
+        self.tx_control = TxControlFilter::Include;
+        self
+    }
+
     /// Caps the number of generated single-fault runs after filtering and expansion.
     #[must_use]
     pub const fn with_max_faults(mut self, max_faults: Option<usize>) -> Self {
@@ -960,6 +1043,13 @@ impl SweepFilter {
     /// Returns `true` when `site` satisfies every non-empty constraint in this filter.
     #[must_use]
     pub fn matches_site(&self, site: &FaultSite) -> bool {
+        if self.tx_control == TxControlFilter::Skip
+            && site.kind == SiteKind::ExecutableQuery
+            && site.tx_control == TxControlSite::TxControl
+        {
+            return false;
+        }
+
         if !self.workers.is_empty() && !self.workers.contains(&site.worker) {
             return false;
         }
@@ -1135,5 +1225,78 @@ impl<'a> IntoIterator for &'a SweepGenerator {
 
     fn into_iter(self) -> Self::IntoIter {
         self.scheduled.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_control_filter_skips_only_tx_control_executable_queries_by_default() {
+        let w1 = ids::WorkerId(1);
+        let begin_site = FaultSite::new(w1, ids::SiteIndex(0), SiteKind::ExecutableQuery)
+            .with_tx_control(TxControlSite::TxControl);
+        let select_site = FaultSite::new(w1, ids::SiteIndex(1), SiteKind::ExecutableQuery);
+        let commit_site = FaultSite::new(w1, ids::SiteIndex(2), SiteKind::CommitBoundary)
+            .with_tx_control(TxControlSite::TxControl);
+        let dml_site = FaultSite::new(w1, ids::SiteIndex(3), SiteKind::AutocommitDml)
+            .with_tx_control(TxControlSite::TxControl);
+
+        let skip = SweepFilter::new();
+        assert_eq!(skip.tx_control, TxControlFilter::Skip);
+        assert!(!skip.matches_site(&begin_site));
+        assert!(skip.matches_site(&select_site));
+        assert!(skip.matches_site(&commit_site));
+        assert!(skip.matches_site(&dml_site));
+
+        let include = SweepFilter::new().include_tx_control();
+        assert_eq!(include.tx_control, TxControlFilter::Include);
+        assert!(include.matches_site(&begin_site));
+        assert!(include.matches_site(&select_site));
+        assert!(include.matches_site(&commit_site));
+        assert!(include.matches_site(&dml_site));
+
+        assert_eq!(include.skip_tx_control().tx_control, TxControlFilter::Skip);
+    }
+
+    #[test]
+    fn sweep_filter_with_sql_and_fault_rule_on_sql_match_fingerprints() {
+        let w1 = ids::WorkerId(1);
+        let q1 = "SELECT balance FROM accounts WHERE id = $1";
+        let q2 = "UPDATE accounts SET balance = balance - $1 WHERE id = $2";
+        let q3 = "INSERT INTO ledger (amt) VALUES ($1)";
+
+        let s1 = FaultSite::new(w1, ids::SiteIndex(0), SiteKind::ExecutableQuery)
+            .with_fingerprint(Some(trace::SqlFingerprint::from_sql(q1)));
+        let s2 = FaultSite::new(w1, ids::SiteIndex(1), SiteKind::ExecutableQuery)
+            .with_fingerprint(Some(trace::SqlFingerprint::from_sql(q2)));
+        let s3 = FaultSite::new(w1, ids::SiteIndex(2), SiteKind::ExecutableQuery)
+            .with_fingerprint(Some(trace::SqlFingerprint::from_sql(q3)));
+
+        let single = SweepFilter::new().with_sql(q1);
+        assert!(single.matches_site(&s1));
+        assert!(!single.matches_site(&s2));
+
+        let multi = SweepFilter::new().with_sql_list([q1, q3]);
+        assert!(multi.matches_site(&s1));
+        assert!(!multi.matches_site(&s2));
+        assert!(multi.matches_site(&s3));
+
+        let rule = FaultRule::new(FaultKind::DeadlockDetected).on_sql(q2);
+        assert!(!rule.matches_site(&s1));
+        assert!(rule.matches_site(&s2));
+        assert!(!rule.matches_site(&s3));
+    }
+
+    #[test]
+    fn fault_site_and_sweep_filter_tx_control_serde_defaults() {
+        let legacy_site = r#"{"worker":1,"index":0,"kind":"ExecutableQuery"}"#;
+        let site: FaultSite = serde_json::from_str(legacy_site).unwrap();
+        assert_eq!(site.tx_control, TxControlSite::Regular);
+
+        let legacy_filter = r#"{"workers":[],"site_kinds":[],"sql_fingerprints":[],"max_faults":null,"sampling":"UniformStride"}"#;
+        let filter: SweepFilter = serde_json::from_str(legacy_filter).unwrap();
+        assert_eq!(filter.tx_control, TxControlFilter::Skip);
     }
 }

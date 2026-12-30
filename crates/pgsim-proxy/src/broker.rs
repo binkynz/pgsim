@@ -353,19 +353,9 @@ where
         }
 
         loop {
-            let prefix_deadline = (!stopping_observed)
-                .then_some(self.state.prefix_deadline())
+            let arrival_deadline = (!stopping_observed)
+                .then_some(self.state.arrival_deadline())
                 .flatten();
-
-            if let Some(deadline) = prefix_deadline
-                && tokio::time::Instant::now() >= deadline
-            {
-                let emitted = self.state.on_prefix_timeout();
-                if self.dispatch_effects(emitted) {
-                    break;
-                }
-                continue;
-            }
 
             let has_effects = !self.executor.is_empty();
 
@@ -394,8 +384,8 @@ where
                         break;
                     }
                 }
-                () = tokio::time::sleep_until(prefix_deadline.unwrap_or_else(tokio::time::Instant::now)), if prefix_deadline.is_some() => {
-                    let emitted = self.state.on_prefix_timeout();
+                () = tokio::time::sleep_until(arrival_deadline.unwrap_or_else(tokio::time::Instant::now)), if arrival_deadline.is_some() => {
+                    let emitted = self.state.on_arrival_timeout();
                     if self.dispatch_effects(emitted) {
                         break;
                     }

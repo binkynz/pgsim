@@ -39,6 +39,10 @@ pub const DEFAULT_WAIT_OBSERVATION_DELAY: Duration = Duration::from_millis(5);
 /// Default grace period waiting for a forced-prefix or strict scripted worker to arrive.
 pub const DEFAULT_PREFIX_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Default grace period waiting for other registered, non-parked workers to arrive before
+/// dispatching a non-strict step in [`LockObservationMode::WaitAndRelationLocks`] mode.
+pub const DEFAULT_STEP_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// Canonical `application_name` assigned to the out-of-band control connection.
 pub const CONTROL_APPLICATION_NAME: &str = "pgsim-control";
 
@@ -110,6 +114,9 @@ pub struct ProxyConfig {
     /// Grace period waiting for an expected forced-prefix or strict scripted worker to arrive
     /// before invoking the scheduling policy and emitting `ScheduleDiverged`.
     pub prefix_arrival_timeout: Duration,
+    /// Grace period waiting for other registered, non-parked workers to enqueue a step request
+    /// before dispatching a non-strict step in [`LockObservationMode::WaitAndRelationLocks`] mode.
+    pub step_arrival_timeout: Duration,
     /// Transaction isolation level used by fault gating policies.
     pub isolation_level: fault::IsolationLevel,
     /// Whether `pg_locks` relation locks are queried for DPOR independence metadata.
@@ -129,6 +136,7 @@ impl ProxyConfig {
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             wait_observation_delay: DEFAULT_WAIT_OBSERVATION_DELAY,
             prefix_arrival_timeout: DEFAULT_PREFIX_ARRIVAL_TIMEOUT,
+            step_arrival_timeout: DEFAULT_STEP_ARRIVAL_TIMEOUT,
             isolation_level: fault::IsolationLevel::ReadCommitted,
             lock_observation: LockObservationMode::WaitOnly,
         }
