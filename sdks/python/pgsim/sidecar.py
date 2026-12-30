@@ -586,6 +586,7 @@ class ProxySidecar:
             worker_id,
             running.rpc,
             proxy_endpoint=running.ready_event.proxy_endpoint,
+            proxy_url=self._config.upstream,
         )
         worker.register()
         return worker
@@ -678,6 +679,7 @@ class AsyncProxySidecar:
         error_ref: list[SidecarError | None],
         stderr_tail: _TailBuffer,
         shutdown_timeout: float,
+        upstream: PostgresEndpoint | str | None = None,
     ) -> None:
         self._state: _AsyncSidecarState = _AsyncSidecarRunning(
             proc=proc,
@@ -690,6 +692,9 @@ class AsyncProxySidecar:
         self._error_ref = error_ref
         self._stderr_tail = stderr_tail
         self._shutdown_timeout = shutdown_timeout
+        self._upstream = (
+            PostgresEndpoint.coerce(upstream) if upstream is not None else None
+        )
 
     @classmethod
     async def from_config(cls, config: SidecarConfig) -> AsyncProxySidecar:
@@ -819,6 +824,7 @@ class AsyncProxySidecar:
                 error_ref=error_ref,
                 stderr_tail=stderr_tail,
                 shutdown_timeout=config.shutdown_timeout,
+                upstream=config.upstream,
             )
         except TimeoutError as exc:
             stderr = await _cleanup()
@@ -1005,6 +1011,7 @@ class AsyncProxySidecar:
             worker_id,
             running.rpc,
             proxy_endpoint=running.ready_event.proxy_endpoint,
+            proxy_url=self._upstream,
         )
         await worker.register()
         return worker

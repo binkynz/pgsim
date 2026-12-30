@@ -45,6 +45,7 @@ from pgsim import (  # noqa: E402
     DoneRequest,
     ErrorEvent,
     ErrorResponse,
+    ExploreResult,
     Harness,
     HarnessEnv,
     HelloRequest,
@@ -68,6 +69,7 @@ from pgsim import (  # noqa: E402
     SidecarStateError,
     StatusRequest,
     StatusResponse,
+    SweepResult,
     UnparkedRequest,
     Worker,
     WorkerId,
@@ -77,11 +79,13 @@ from pgsim import (  # noqa: E402
     expect_hello,
     expect_ok,
     expect_status,
+    explore,
     parse_active_workers,
     parse_host_port,
     parse_sidecar_event_line,
     resolve_binary,
     rewrite_endpoint_with_app_name,
+    sweep,
     validate_checkpoint_label,
 )
 from pgsim import pytest_helpers  # noqa: E402
@@ -1598,6 +1602,401 @@ class BinaryResolutionTests(unittest.TestCase):
             ):
                 non_exec.unlink()
                 self.assertEqual(resolve_binary(), "pgsim")
+
+
+class ErgonomicsAndRunnerTests(unittest.TestCase):
+    def test_worker_url_property_and_validation(self) -> None:
+        def handler(_req: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "ok"}
+
+        with _MockRpcServer(handler) as server:
+            with ControlRpcClient.from_addr(server.addr) as rpc:
+                w = Worker(
+                    7,
+                    rpc,
+                    proxy_addr="127.0.0.1:6432",
+                    proxy_url="postgres://alice@127.0.0.1:5432/app?sslmode=disable",
+                )
+                self.assertEqual(
+                    w.url,
+                    "postgres://alice@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:7",
+                )
+                self.assertEqual(
+                    w.connection_url("postgres://bob@127.0.0.1:5432/other"),
+                    "postgres://bob@127.0.0.1:6432/other?application_name=pgsim:7",
+                )
+
+                no_url = Worker(1, rpc, proxy_addr="127.0.0.1:6432")
+                with self.assertRaisesRegex(ValueError, "proxy_url"):
+                    _ = no_url.url
+
+                no_endpoint = Worker(
+                    1,
+                    rpc,
+                    proxy_url="postgres://alice@127.0.0.1:5432/app",
+                )
+                with self.assertRaisesRegex(ValueError, "proxy endpoint"):
+                    _ = no_endpoint.url
+
+            env = {
+                "PGSIM_RPC_ADDR": server.addr,
+                "PGSIM_PROXY_ADDR": "127.0.0.1:6432",
+                "PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db?sslmode=disable",
+            }
+            with Harness.from_env(env) as h:
+                self.assertEqual(
+                    h.worker(3).url,
+                    "postgres://postgres@127.0.0.1:6432/db?sslmode=disable&application_name=pgsim:3",
+                )
+
+            script = _write_script(
+                self,
+                f"printf '{{\"schema_version\":1,\"event\":\"ready\",\"protocol_version\":1,\"pgsim_version\":\"0.1.0-dev\",\"proxy_listen\":\"127.0.0.1:6444\",\"rpc_listen\":\"{server.addr}\"}}\\n'\n"
+                "exec sleep 5\n",
+            )
+            with ProxySidecar(
+                "postgres://postgres@127.0.0.1:5432/db",
+                binary=str(script),
+                startup_timeout=2.0,
+                shutdown_timeout=1.0,
+            ) as sc:
+                self.assertEqual(
+                    sc.worker(4).url,
+                    "postgres://postgres@127.0.0.1:6444/db?application_name=pgsim:4",
+                )
+
+            async def check_async() -> None:
+                async with await AsyncHarness.from_env(env) as ah:
+                    self.assertEqual(
+                        ah.worker(5).url,
+                        "postgres://postgres@127.0.0.1:6432/db?sslmode=disable&application_name=pgsim:5",
+                    )
+
+                async with await AsyncProxySidecar.start(
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    binary=str(script),
+                    startup_timeout=2.0,
+                    shutdown_timeout=1.0,
+                ) as asc:
+                    self.assertEqual(
+                        (await asc.worker(6)).url,
+                        "postgres://postgres@127.0.0.1:6444/db?application_name=pgsim:6",
+                    )
+
+            asyncio.run(check_async())
+
+    def test_preregistration_order_and_run_helper_sync_and_async(self) -> None:
+        events: list[str] = []
+        lock = threading.Lock()
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            if req["op"] in ("register", "done"):
+                with lock:
+                    events.append(f"{req['op']}:{req['worker']}")
+            return {"status": "ok"}
+
+        with _MockRpcServer(handler) as server:
+            env = {
+                "PGSIM_RPC_ADDR": server.addr,
+                "PGSIM_PROXY_ADDR": "127.0.0.1:6432",
+                "PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+            }
+            with Harness.from_env(env) as h:
+                res = h.run(
+                    lambda w: (events.append(f"cb:{w.id}"), w.id * 10)[1],
+                    lambda w: (events.append(f"cb:{w.id}"), w.id * 10)[1],
+                    lambda w: (events.append(f"cb:{w.id}"), w.id * 10)[1],
+                )
+            self.assertEqual(res, {1: 10, 2: 20, 3: 30})
+            self.assertEqual(events[:3], ["register:1", "register:2", "register:3"])
+            first_cb = min(i for i, e in enumerate(events) if e.startswith("cb:"))
+            last_reg = max(i for i, e in enumerate(events) if e.startswith("register:"))
+            self.assertLess(last_reg, first_cb)
+            self.assertEqual(sorted(e for e in events if e.startswith("done:")), ["done:1", "done:2", "done:3"])
+
+            events.clear()
+
+            async def run_async() -> None:
+                async with await AsyncHarness.from_env(env) as ah:
+                    async def make_cb(w: AsyncWorker) -> int:
+                        events.append(f"cb:{w.id}")
+                        await asyncio.sleep(0)
+                        return w.id * 100
+
+                    out = await ah.run(make_cb, make_cb, make_cb)
+                    self.assertEqual(out, {1: 100, 2: 200, 3: 300})
+
+            asyncio.run(run_async())
+            self.assertEqual(events[:3], ["register:1", "register:2", "register:3"])
+            first_cb = min(i for i, e in enumerate(events) if e.startswith("cb:"))
+            last_reg = max(i for i, e in enumerate(events) if e.startswith("register:"))
+            self.assertLess(last_reg, first_cb)
+            self.assertEqual(sorted(e for e in events if e.startswith("done:")), ["done:1", "done:2", "done:3"])
+
+    def test_preregistration_failure_cleans_up_registered_workers(self) -> None:
+        events: list[str] = []
+        cb_called: list[int] = []
+        lock = threading.Lock()
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            op = req["op"]
+            wid = req.get("worker")
+            with lock:
+                events.append(f"{op}:{wid}")
+            if op == "register" and wid == 2:
+                return {"status": "error", "message": "reg failed for 2"}
+            return {"status": "ok"}
+
+        with _MockRpcServer(handler) as server:
+            env = {
+                "PGSIM_RPC_ADDR": server.addr,
+                "PGSIM_PROXY_ADDR": "127.0.0.1:6432",
+                "PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+            }
+            with Harness.from_env(env) as h:
+                with self.assertRaises(ControlRpcError):
+                    h.run_workers(
+                        {
+                            1: lambda w: cb_called.append(w.id),
+                            2: lambda w: cb_called.append(w.id),
+                        }
+                    )
+            self.assertEqual(cb_called, [])
+            self.assertEqual(events, ["register:1", "register:2", "done:1"])
+
+            events.clear()
+
+            async def run_async() -> None:
+                async with await AsyncHarness.from_env(env) as ah:
+                    async def cb(w: AsyncWorker) -> None:
+                        cb_called.append(w.id)
+
+                    with self.assertRaises(ControlRpcError):
+                        await ah.run_workers({1: cb, 2: cb})
+
+            asyncio.run(run_async())
+            self.assertEqual(cb_called, [])
+            self.assertEqual(events, ["register:1", "register:2", "done:1"])
+
+    def test_explore_and_sweep_runner_args_and_json_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake_pgsim.py"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "mode = os.environ.get('FAKE_MODE', 'pass')\n"
+                "if mode == 'invalid_json':\n"
+                "    print('not-json')\n"
+                "    sys.exit(2)\n"
+                "if mode == 'non_object':\n"
+                "    print('[1,2,3]')\n"
+                "    sys.exit(0)\n"
+                "if mode == 'timeout':\n"
+                "    import time; time.sleep(5)\n"
+                "if args[0] == 'explore':\n"
+                "    if mode == 'fail':\n"
+                "        print(json.dumps({\n"
+                "            'schema_version': 1, 'command': 'explore', 'outcome': 'failure_found',\n"
+                "            'status': 'failure_found', 'duration_ms': 5, 'runs_executed': 3,\n"
+                "            'reason': 'lost update', 'choices': [], 'trace_out': '/tmp/e.trace',\n"
+                "            'observed_site_count': 4, 'deadlocks': [], 'coverage_features': 2,\n"
+                "            'argv': args,\n"
+                "        }))\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({\n"
+                "        'schema_version': 1, 'command': 'explore', 'outcome': 'all_passed',\n"
+                "        'status': 'all_passed', 'duration_ms': 5, 'runs_executed': 6,\n"
+                "        'pruned_branches': 2, 'diverged_branches': 1, 'choices': [],\n"
+                "        'observed_site_count': 4, 'deadlocks': [], 'coverage_features': 3,\n"
+                "        'argv': args,\n"
+                "    }))\n"
+                "elif args[0] == 'sweep':\n"
+                "    if mode == 'fail':\n"
+                "        print(json.dumps({\n"
+                "            'schema_version': 1, 'command': 'sweep', 'outcome': 'failure_found',\n"
+                "            'status': 'failure_found', 'duration_ms': 5, 'faults_tested': 2,\n"
+                "            'reason': 'dup ledger', 'fault': {'worker': 1, 'site_index': 2, 'kind': 'AmbiguousCommit'},\n"
+                "            'trace_out': '/tmp/s.trace', 'observed_site_count': 3,\n"
+                "            'faults_fired': [], 'deadlocks': [], 'coverage_features': 1,\n"
+                "            'argv': args,\n"
+                "        }))\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({\n"
+                "        'schema_version': 1, 'command': 'sweep', 'outcome': 'all_passed',\n"
+                "        'status': 'all_passed', 'duration_ms': 5, 'faults_tested': 4,\n"
+                "        'observed_site_count': 3, 'faults_fired': [], 'deadlocks': [],\n"
+                "        'coverage_features': 2, 'argv': args,\n"
+                "    }))\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            upstream = "postgres://postgres@127.0.0.1:5432/db"
+
+            # Explore all_passed with all flags.
+            exp_ok = explore(
+                [sys.executable, "app.py"],
+                upstream=upstream,
+                reset_sql="TRUNCATE t;",
+                max_choice_runs=2,
+                max_choice_depth=3,
+                max_dpor_runs=16,
+                max_preemptions=1,
+                max_steps=50,
+                trace_out="/tmp/e.trace",
+                binary=str(fake_bin),
+            )
+            self.assertIsInstance(exp_ok, ExploreResult)
+            self.assertTrue(exp_ok.ok)
+            self.assertEqual(exp_ok.outcome, "all_passed")
+            self.assertEqual(exp_ok.runs_executed, 6)
+            self.assertEqual(exp_ok.pruned_branches, 2)
+            self.assertEqual(exp_ok.diverged_branches, 1)
+            self.assertIsNone(exp_ok.reason)
+            self.assertEqual(exp_ok.returncode, 0)
+            self.assertEqual(
+                exp_ok.raw["argv"],
+                [
+                    "explore",
+                    "--upstream",
+                    upstream,
+                    "--reset-sql",
+                    "TRUNCATE t;",
+                    "--max-choice-runs",
+                    "2",
+                    "--max-choice-depth",
+                    "3",
+                    "--max-dpor-runs",
+                    "16",
+                    "--max-preemptions",
+                    "1",
+                    "--max-steps",
+                    "50",
+                    "--trace-out",
+                    "/tmp/e.trace",
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "app.py",
+                ],
+            )
+
+            # Explore domain failure returns ok=False.
+            exp_fail = explore(
+                ["app"],
+                upstream=upstream,
+                binary=str(fake_bin),
+                env={**os.environ, "FAKE_MODE": "fail"},
+            )
+            self.assertFalse(exp_fail.ok)
+            self.assertEqual(exp_fail.outcome, "failure_found")
+            self.assertEqual(exp_fail.runs_executed, 3)
+            self.assertEqual(exp_fail.reason, "lost update")
+            self.assertEqual(exp_fail.trace_out, "/tmp/e.trace")
+            self.assertEqual(exp_fail.returncode, 1)
+
+            # Sweep all_passed with all flags.
+            sw_ok = sweep(
+                [sys.executable, "app.py"],
+                upstream=upstream,
+                fault_kinds=("statement_timeout", "read_only_transaction"),
+                site_kinds=("executable_query",),
+                workers=(1, WorkerId(2)),
+                fingerprints=("0xdeadbeef",),
+                fault_policy="strict",
+                include_tx_control=True,
+                max_faults=10,
+                reset_sql="TRUNCATE t;",
+                trace_out="/tmp/s.trace",
+                binary=str(fake_bin),
+            )
+            self.assertIsInstance(sw_ok, SweepResult)
+            self.assertTrue(sw_ok.ok)
+            self.assertEqual(sw_ok.outcome, "all_passed")
+            self.assertEqual(sw_ok.faults_tested, 4)
+            self.assertIsNone(sw_ok.fault)
+            self.assertEqual(
+                sw_ok.raw["argv"],
+                [
+                    "sweep",
+                    "--upstream",
+                    upstream,
+                    "--fault-kind",
+                    "statement_timeout",
+                    "--fault-kind",
+                    "read_only_transaction",
+                    "--site-kind",
+                    "executable_query",
+                    "--worker",
+                    "1",
+                    "--worker",
+                    "2",
+                    "--fingerprint",
+                    "0xdeadbeef",
+                    "--fault-policy",
+                    "strict",
+                    "--include-tx-control",
+                    "--max-faults",
+                    "10",
+                    "--reset-sql",
+                    "TRUNCATE t;",
+                    "--trace-out",
+                    "/tmp/s.trace",
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "app.py",
+                ],
+            )
+
+            # Sweep domain failure returns ok=False with formatted fault.
+            sw_fail = sweep(
+                ["app"],
+                upstream=upstream,
+                binary=str(fake_bin),
+                env={**os.environ, "FAKE_MODE": "fail"},
+            )
+            self.assertFalse(sw_fail.ok)
+            self.assertEqual(sw_fail.outcome, "failure_found")
+            self.assertEqual(sw_fail.faults_tested, 2)
+            self.assertEqual(sw_fail.reason, "dup ledger")
+            self.assertEqual(sw_fail.fault, "w1@2:AmbiguousCommit")
+            self.assertEqual(sw_fail.trace_out, "/tmp/s.trace")
+            self.assertEqual(sw_fail.returncode, 1)
+
+            # Error paths raise RuntimeError.
+            with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
+                explore(
+                    ["app"],
+                    upstream=upstream,
+                    binary=str(fake_bin),
+                    env={**os.environ, "FAKE_MODE": "invalid_json"},
+                )
+            with self.assertRaisesRegex(RuntimeError, "must be an object"):
+                sweep(
+                    ["app"],
+                    upstream=upstream,
+                    binary=str(fake_bin),
+                    env={**os.environ, "FAKE_MODE": "non_object"},
+                )
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                explore(
+                    ["app"],
+                    upstream=upstream,
+                    binary=str(fake_bin),
+                    env={**os.environ, "FAKE_MODE": "timeout"},
+                    timeout=0.1,
+                )
+            with self.assertRaisesRegex(RuntimeError, "failed to execute"):
+                explore(
+                    ["app"],
+                    upstream=upstream,
+                    binary=str(Path(tmp) / "does-not-exist"),
+                )
+            with self.assertRaises(ValueError):
+                explore([], upstream=upstream, binary=str(fake_bin))
+            with self.assertRaises(TypeError):
+                sweep("app", upstream=upstream, binary=str(fake_bin))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

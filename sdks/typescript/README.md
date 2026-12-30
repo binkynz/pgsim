@@ -29,7 +29,7 @@ const worker = await sidecar.worker(parseWorkerId(1));
 await worker.checkpoint("after_register");
 const mode = await worker.anyChoice(["skip", "retry"]);
 
-const client = new pg.Client({ connectionString: worker.connectionUrl(upstream) });
+const client = new pg.Client({ connectionString: worker.url });
 await client.connect();
 try {
   await client.query("SELECT $1::text", [mode]);
@@ -47,26 +47,52 @@ await using replay = await ProxySidecar.replay("/tmp/fail.trace", {
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`Harness.fromEnv()` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, filters active workers, runs them concurrently via `Promise.allSettled`, guarantees `done()`, and implements `Symbol.asyncDispose`:
+`Harness.fromEnv()` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, exposes `proxyUrlString`, `upstreamUrlString`, pre-binds `worker.url`, filters active workers, pre-registers all active workers sequentially before launching handlers concurrently via `Promise.allSettled`, guarantees `done()` (including on partial registration failure), and implements `Symbol.asyncDispose`.
+
+Use `harness.run(...)` for auto-numbered workers `1..=N`, or `harness.runWorkers(...)` for explicit worker IDs:
 
 ```ts
 import { Harness, parseWorkerId } from "@pgsim/sdk";
 
 await using harness = await Harness.fromEnv();
-const results = await harness.runWorkers({
-  1: async (w) => {
+const results = await harness.run(
+  async (w) => {
     await w.checkpoint("start");
     return w.anyChoice(["a", "b"]);
   },
-  2: async (w) => w.checkpoint("peer"),
-});
+  async (w) => w.checkpoint("peer"),
+);
 const w1 = results.get(parseWorkerId(1));
+```
+
+## CLI Runners (`explore`, `sweep`)
+
+Typed wrappers around `pgsim explore --json` and `pgsim sweep --json` reuse `resolveBinary()` and parse stdout against `spec/schemas/cli-output.v1.schema.json`. Domain failures (non-zero exit with a valid JSON payload) resolve with `ok: false`; spawn errors, timeouts, CLI error envelopes, and invalid JSON reject:
+
+```ts
+import { explore, sweep } from "@pgsim/sdk";
+
+const exp = await explore(["node", "harness.js"], {
+  upstream: process.env.DATABASE_URL!,
+  resetSql: "TRUNCATE accounts;",
+  maxChoiceRuns: 1,
+  maxDporRuns: 16,
+});
+
+const sw = await sweep(["node", "harness.js"], {
+  upstream: process.env.DATABASE_URL!,
+  faultKinds: ["ambiguous_commit"],
+  siteKinds: ["commit_boundary"],
+  includeTxControl: false,
+  resetSql: "TRUNCATE payments, ledger;",
+});
 ```
 
 ## Core Types & Errors
 
 - Value parsers: `parseWorkerId`, `workerApplicationName`, `parseChoiceDomain`, `choiceRange`, `parseCheckpointLabel`, `parseStepIndex`, `parseHostPort`, `formatHostPort`, `parsePostgresEndpoint`, `rewritePostgresEndpoint`, `formatPostgresEndpoint`, `parseActiveWorkers`, `isWorkerActive`, `parseHarnessEnv`.
 - Framing & codec: `LineFrameDecoder`, `encodeRpcRequestLine`, `parseRpcRequest`, `parseRpcResponse`, `parseSidecarEvent`, `buildSidecarArgs`.
+- Runners: `explore`, `sweep` (`ExploreOptions`, `ExploreResult`, `SweepOptions`, `SweepResult`).
 - Errors (all with `.code`): `ParseError`, `ControlRpcError`, `SidecarError`.
 
 ## Live Tests

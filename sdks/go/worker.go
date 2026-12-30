@@ -8,11 +8,17 @@ import (
 // AppNamePrefix is the PostgreSQL application_name prefix identifying managed workers.
 const AppNamePrefix = "pgsim:"
 
-// Worker represents one logical worker bound to a ControlRPCClient and optional proxy HostPort.
+// WorkerFunc is a callback executed for a registered managed worker.
+type WorkerFunc = func(context.Context, *Worker) error
+
+// Worker represents one logical worker bound to a ControlRPCClient, optional proxy HostPort,
+// and optional base proxy URL.
 type Worker struct {
-	id    WorkerID
-	rpc   *ControlRPCClient
-	proxy HostPort
+	id       WorkerID
+	rpc      *ControlRPCClient
+	proxy    HostPort
+	proxyURL Endpoint
+	url      string
 }
 
 // NewWorker constructs an unregistered Worker bound to rpc and an optional proxy endpoint.
@@ -25,6 +31,23 @@ func NewWorker(id WorkerID, rpc *ControlRPCClient, proxy HostPort) *Worker {
 	}
 }
 
+// NewWorkerWithURL constructs an unregistered Worker bound to rpc, proxy endpoint, and base proxyURL.
+// When both proxy and proxyURL are non-zero, URL returns proxyURL rewritten for proxy and this worker's
+// application_name.
+func NewWorkerWithURL(id WorkerID, rpc *ControlRPCClient, proxy HostPort, proxyURL Endpoint) *Worker {
+	var rewritten string
+	if !proxy.IsZero() && !proxyURL.IsZero() {
+		rewritten = proxyURL.Rewrite(proxy, id.ApplicationName()).String()
+	}
+	return &Worker{
+		id:       id,
+		rpc:      rpc,
+		proxy:    proxy,
+		proxyURL: proxyURL,
+		url:      rewritten,
+	}
+}
+
 // ID returns the numeric worker identifier.
 func (w *Worker) ID() WorkerID { return w.id }
 
@@ -33,6 +56,10 @@ func (w *Worker) ApplicationName() string { return w.id.ApplicationName() }
 
 // Proxy returns the configured proxy HostPort, or the zero value if unset.
 func (w *Worker) Proxy() HostPort { return w.proxy }
+
+// URL returns the pre-rewritten proxy connection URL string for this worker, or "" if
+// constructed without a proxy URL.
+func (w *Worker) URL() string { return w.url }
 
 // ConnectionURL rewrites base to route through the proxy with this worker's application_name.
 func (w *Worker) ConnectionURL(base Endpoint) (Endpoint, error) {
@@ -47,9 +74,13 @@ func (w *Worker) Register(ctx context.Context) error {
 	return w.rpc.Register(ctx, w.id)
 }
 
-// Checkpoint records a validated non-secret developer checkpoint for this worker.
-func (w *Worker) Checkpoint(ctx context.Context, label CheckpointLabel) error {
-	return w.rpc.Checkpoint(ctx, w.id, label)
+// Checkpoint validates label and records a non-secret developer checkpoint for this worker.
+func (w *Worker) Checkpoint(ctx context.Context, label string) error {
+	parsed, err := ParseCheckpointLabel(label)
+	if err != nil {
+		return err
+	}
+	return w.rpc.Checkpoint(ctx, w.id, parsed)
 }
 
 // Parked marks this worker temporarily parked outside the database.

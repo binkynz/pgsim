@@ -11,19 +11,21 @@ import {
 } from "./types.ts";
 import type { CheckpointLabel, WorkerId } from "./types.ts";
 import { formatPostgresEndpoint, normalizeHostPort, rewritePostgresEndpoint } from "./url.ts";
-import type { HostPort } from "./url.ts";
+import type { HostPort, PostgresEndpoint } from "./url.ts";
 
 export { APP_NAME_PREFIX } from "./types.ts";
 
 export type WorkerOptions =
   | {
       readonly proxyEndpoint?: HostPort | string;
+      readonly proxyUrl?: PostgresEndpoint | string;
       readonly proxyAddr?: never;
       readonly proxyHost?: never;
       readonly proxyPort?: never;
     }
   | {
       readonly proxyAddr?: string;
+      readonly proxyUrl?: PostgresEndpoint | string;
       readonly proxyEndpoint?: never;
       readonly proxyHost?: never;
       readonly proxyPort?: never;
@@ -31,6 +33,7 @@ export type WorkerOptions =
   | {
       readonly proxyHost: string;
       readonly proxyPort: number;
+      readonly proxyUrl?: PostgresEndpoint | string;
       readonly proxyEndpoint?: never;
       readonly proxyAddr?: never;
     };
@@ -72,12 +75,23 @@ function resolveProxyEndpoint(options: WorkerOptions): HostPort | undefined {
   return undefined;
 }
 
+function resolveProxyUrl(options: WorkerOptions): PostgresEndpoint | undefined {
+  if (options.proxyUrl === undefined) {
+    return undefined;
+  }
+
+  return typeof options.proxyUrl === "string"
+    ? parsePostgresEndpoint(options.proxyUrl)
+    : options.proxyUrl;
+}
+
 /**
  * Handle for a single simulation worker registered with the Control RPC server.
  */
 export class Worker {
   readonly id: WorkerId;
   readonly proxyEndpoint: HostPort | undefined;
+  readonly proxyUrl: PostgresEndpoint | undefined;
   private readonly rpc: ControlRpcClient;
 
   constructor(
@@ -88,18 +102,32 @@ export class Worker {
     this.id = parseWorkerId(workerId);
     this.rpc = rpc;
     this.proxyEndpoint = resolveProxyEndpoint(options);
+    this.proxyUrl = resolveProxyUrl(options);
   }
 
   get applicationName(): string {
     return workerApplicationName(this.id);
   }
 
-  connectionUrl(baseUrl: string): string {
+  get url(): string {
+    if (this.proxyEndpoint === undefined) {
+      throw new ParseError("Worker has no proxy endpoint configured", "proxyEndpoint");
+    }
+    if (this.proxyUrl === undefined) {
+      throw new ParseError("Worker has no proxy URL configured", "proxyUrl");
+    }
+
+    return formatPostgresEndpoint(
+      rewritePostgresEndpoint(this.proxyUrl, this.proxyEndpoint, this.applicationName),
+    );
+  }
+
+  connectionUrl(baseUrl: PostgresEndpoint | string): string {
     if (this.proxyEndpoint === undefined) {
       throw new ParseError("Worker has no proxy endpoint configured", "proxyEndpoint");
     }
 
-    const parsed = parsePostgresEndpoint(baseUrl);
+    const parsed = typeof baseUrl === "string" ? parsePostgresEndpoint(baseUrl) : baseUrl;
     return formatPostgresEndpoint(
       rewritePostgresEndpoint(parsed, this.proxyEndpoint, this.applicationName),
     );

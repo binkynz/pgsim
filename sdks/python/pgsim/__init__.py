@@ -54,6 +54,7 @@ from .errors import (
 )
 from .harness import AsyncHarness, Harness, parse_active_workers
 from .rpc import AsyncControlRpcClient, ControlRpcClient, validate_checkpoint_label
+from .runner import ExploreResult, SweepResult, explore, sweep
 from .sidecar import AsyncProxySidecar, ProxySidecar
 from .types import (
     APP_NAME_PREFIX,
@@ -97,6 +98,7 @@ __all__ = [
     "DoneRequest",
     "ErrorEvent",
     "ErrorResponse",
+    "ExploreResult",
     "FaultPolicy",
     "Harness",
     "HarnessEnv",
@@ -127,6 +129,7 @@ __all__ = [
     "SidecarStateError",
     "StatusRequest",
     "StatusResponse",
+    "SweepResult",
     "UnparkedRequest",
     "Worker",
     "WorkerId",
@@ -137,10 +140,12 @@ __all__ = [
     "expect_hello",
     "expect_ok",
     "expect_status",
+    "explore",
     "parse_active_workers",
     "parse_host_port",
     "parse_sidecar_event_line",
     "resolve_binary",
     "rewrite_endpoint_with_app_name",
+    "sweep",
     "validate_checkpoint_label",
 ]

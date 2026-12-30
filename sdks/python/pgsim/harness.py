@@ -105,8 +105,12 @@ class _BaseHarness:
         handlers: Mapping[int, _HandlerT],
     ) -> list[tuple[WorkerId, _HandlerT]]:
         active: list[tuple[WorkerId, _HandlerT]] = []
+        seen: set[WorkerId] = set()
         for raw_wid, fn in handlers.items():
             wid = WorkerId.coerce(raw_wid)
+            if wid in seen:
+                raise ValueError(f"duplicate worker ID {wid.value}")
+            seen.add(wid)
             if self._env.active_workers.includes(wid):
                 active.append((wid, fn))
         return active
@@ -155,40 +159,55 @@ class Harness(_BaseHarness):
 
     def worker(self, worker_id: WorkerId | int) -> Worker:
         """Create an unregistered :class:`Worker` bound to this harness's proxy and RPC."""
-        return Worker(worker_id, self.rpc, proxy_endpoint=self._env.proxy_addr)
+        return Worker(
+            worker_id,
+            self.rpc,
+            proxy_endpoint=self._env.proxy_addr,
+            proxy_url=self._env.proxy_url,
+        )
+
+    def run(self, *handlers: Callable[[Worker], T]) -> dict[int, T]:
+        """Pre-register and run auto-numbered (1-based) worker callbacks concurrently."""
+        return self.run_workers({idx: fn for idx, fn in enumerate(handlers, start=1)})
 
     def run_workers(self, handlers: Mapping[int, Callable[[Worker], T]]) -> dict[int, T]:
-        """Register and run active worker callbacks concurrently in threads.
+        """Pre-register all active workers and run their callbacks concurrently in threads.
 
-        Workers excluded by ``PGSIM_WORKERS`` are skipped. Every registered worker has
-        ``worker.done()`` invoked in a ``finally`` block, and any exception is propagated.
+        Workers excluded by ``PGSIM_WORKERS`` are skipped. Every active worker is registered
+        sequentially on the calling thread before any callback runs. Every registered worker
+        has ``worker.done()`` invoked in a ``finally`` block, and any exception is propagated.
         """
         active = self._select_active(handlers)
         if not active:
             return {}
 
-        def _execute(wid: WorkerId, fn: Callable[[Worker], T]) -> tuple[int, T]:
-            worker = self.worker(wid)
-            worker.register()
-            try:
-                return wid.value, fn(worker)
-            finally:
+        registered: list[tuple[Worker, Callable[[Worker], T]]] = []
+        results: dict[int, T] = {}
+        first_exc: BaseException | None = None
+        try:
+            for wid, fn in active:
+                worker = self.worker(wid)
+                worker.register()
+                registered.append((worker, fn))
+
+            def _execute(worker: Worker, fn: Callable[[Worker], T]) -> tuple[int, T]:
+                return worker.id, fn(worker)
+
+            with ThreadPoolExecutor(max_workers=len(registered)) as pool:
+                futures = [pool.submit(_execute, worker, fn) for worker, fn in registered]
+                for fut in as_completed(futures):
+                    try:
+                        wid_value, value = fut.result()
+                        results[wid_value] = value
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+        finally:
+            for worker, _ in registered:
                 try:
                     worker.done()
                 except Exception:
                     pass
-
-        results: dict[int, T] = {}
-        first_exc: BaseException | None = None
-        with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            futures = [pool.submit(_execute, wid, fn) for wid, fn in active]
-            for fut in as_completed(futures):
-                try:
-                    wid_value, value = fut.result()
-                    results[wid_value] = value
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
 
         if first_exc is not None:
             raise first_exc
@@ -238,44 +257,61 @@ class AsyncHarness(_BaseHarness):
 
     def worker(self, worker_id: WorkerId | int) -> AsyncWorker:
         """Create an unregistered :class:`AsyncWorker` bound to this harness."""
-        return AsyncWorker(worker_id, self.rpc, proxy_endpoint=self._env.proxy_addr)
+        return AsyncWorker(
+            worker_id,
+            self.rpc,
+            proxy_endpoint=self._env.proxy_addr,
+            proxy_url=self._env.proxy_url,
+        )
+
+    async def run(
+        self,
+        *handlers: Callable[[AsyncWorker], Awaitable[T]],
+    ) -> dict[int, T]:
+        """Pre-register and run auto-numbered (1-based) async worker callbacks concurrently."""
+        return await self.run_workers({idx: fn for idx, fn in enumerate(handlers, start=1)})
 
     async def run_workers(
         self,
         handlers: Mapping[int, Callable[[AsyncWorker], Awaitable[T]]],
     ) -> dict[int, T]:
-        """Register and run active async worker callbacks concurrently via ``asyncio.gather``."""
+        """Pre-register all active async workers and run callbacks via ``asyncio.gather``."""
         active = self._select_active(handlers)
         if not active:
             return {}
 
-        async def _execute(
-            wid: WorkerId,
-            fn: Callable[[AsyncWorker], Awaitable[T]],
-        ) -> tuple[int, T]:
-            worker = self.worker(wid)
-            await worker.register()
-            try:
-                return wid.value, await fn(worker)
-            finally:
+        registered: list[tuple[AsyncWorker, Callable[[AsyncWorker], Awaitable[T]]]] = []
+        results: dict[int, T] = {}
+        first_exc: BaseException | None = None
+        try:
+            for wid, fn in active:
+                worker = self.worker(wid)
+                await worker.register()
+                registered.append((worker, fn))
+
+            async def _execute(
+                worker: AsyncWorker,
+                fn: Callable[[AsyncWorker], Awaitable[T]],
+            ) -> tuple[int, T]:
+                return worker.id, await fn(worker)
+
+            outcomes = await asyncio.gather(
+                *(_execute(worker, fn) for worker, fn in registered),
+                return_exceptions=True,
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    if first_exc is None:
+                        first_exc = outcome
+                else:
+                    wid_value, value = outcome
+                    results[wid_value] = value
+        finally:
+            for worker, _ in registered:
                 try:
                     await worker.done()
                 except Exception:
                     pass
-
-        outcomes = await asyncio.gather(
-            *(_execute(wid, fn) for wid, fn in active),
-            return_exceptions=True,
-        )
-        results: dict[int, T] = {}
-        first_exc: BaseException | None = None
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                if first_exc is None:
-                    first_exc = outcome
-            else:
-                wid_value, value = outcome
-                results[wid_value] = value
 
         if first_exc is not None:
             raise first_exc

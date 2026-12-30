@@ -652,6 +652,7 @@ type ProxySidecar struct {
 	cmd             *exec.Cmd
 	rpc             *ControlRPCClient
 	rpcPtr          atomic.Pointer[ControlRPCClient]
+	upstream        Endpoint
 	readyEvent      ReadyEvent
 	shutdownTimeout time.Duration
 
@@ -737,6 +738,7 @@ func launchSidecar(ctx context.Context, cfg sidecarConfig) (*ProxySidecar, error
 	args := buildSidecarArgs(cfg, listen, rpcListen)
 
 	s := &ProxySidecar{
+		upstream:        cfg.upstream,
 		shutdownTimeout: cfg.shutdownTimeout,
 		waitCh:          make(chan error, 1),
 		stderr:          newTailBuffer(maxStderrTailBytes),
@@ -882,9 +884,10 @@ func (s *ProxySidecar) ConnectionURL(base Endpoint, appName string) Endpoint {
 	return base.Rewrite(s.readyEvent.ProxyEndpoint, appName)
 }
 
-// Worker returns an unregistered Worker handle bound to this sidecar's RPC client and proxy endpoint.
+// Worker returns an unregistered Worker handle bound to this sidecar's RPC client, proxy endpoint,
+// and upstream URL.
 func (s *ProxySidecar) Worker(id WorkerID) *Worker {
-	return NewWorker(id, s.rpc, s.readyEvent.ProxyEndpoint)
+	return NewWorkerWithURL(id, s.rpc, s.readyEvent.ProxyEndpoint, s.upstream)
 }
 
 // StartWorker constructs and registers a Worker with the broker using ctx.

@@ -29,8 +29,7 @@ if err != nil {
 }
 defer worker.Done(ctx)
 
-label, _ := pgsim.ParseCheckpointLabel("after_register")
-_ = worker.Checkpoint(ctx, label)
+_ = worker.Checkpoint(ctx, "after_register")
 mode, _ := pgsim.AnyChoice(ctx, worker, []string{"skip", "retry"})
 _ = mode
 
@@ -48,7 +47,7 @@ Use `pgsim.StartTestSidecar(t, ctx, upstream, opts...)` in Go tests to register 
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`pgsim.FromEnv(ctx)` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, filters active workers, registers and runs them concurrently, guarantees a bounded `Done`, and returns the first error:
+`pgsim.FromEnv(ctx)` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, filters active workers, pre-registers all active workers in sorted ID order before spawning goroutines, guarantees a bounded `Done`, and returns the first error. Each `*pgsim.Worker` created via `Harness.Worker` or `ProxySidecar.Worker` pre-binds its proxy connection URL at `w.URL()`.
 
 ```go
 harness, err := pgsim.FromEnv(ctx)
@@ -57,21 +56,43 @@ if err != nil {
 }
 defer harness.Close()
 
-err = harness.RunWorkers(ctx, map[pgsim.WorkerID]func(context.Context, *pgsim.Worker) error{
-	1: func(ctx context.Context, w *pgsim.Worker) error {
-		label, err := pgsim.ParseCheckpointLabel("start")
-		if err != nil {
-			return err
-		}
-		return w.Checkpoint(ctx, label)
+err = harness.Run(ctx,
+	func(ctx context.Context, w *pgsim.Worker) error {
+		connURL := w.URL()
+		_ = connURL
+		return w.Checkpoint(ctx, "start")
 	},
-	2: func(ctx context.Context, w *pgsim.Worker) error {
-		label, err := pgsim.ParseCheckpointLabel("peer")
-		if err != nil {
-			return err
-		}
-		return w.Checkpoint(ctx, label)
+	func(ctx context.Context, w *pgsim.Worker) error {
+		return w.Checkpoint(ctx, "peer")
 	},
+)
+```
+
+Use `harness.RunWorkers(ctx, map[pgsim.WorkerID]pgsim.WorkerFunc{...})` for explicit worker IDs.
+
+## Typed CLI Runners (`Explore`, `Sweep`)
+
+`pgsim.Explore` and `pgsim.Sweep` invoke `pgsim explore --json` and `pgsim sweep --json` using `ResolveBinary`. On domain failure (non-zero exit code with a valid `schema_version=1` JSON envelope), they return `(result, nil)` with `result.OK == false`; errors are reserved for invalid options, spawn/timeout failures, CLI error envelopes, or invalid JSON output.
+
+```go
+maxDpor := 16
+res, err := pgsim.Explore(ctx, []string{"./harness", "-scenario", "01-lost-update", "-mode", "fixed"}, pgsim.ExploreOptions{
+	Upstream:    os.Getenv("DATABASE_URL"),
+	ResetSQL:    "TRUNCATE accounts;",
+	MaxDporRuns: &maxDpor,
+})
+if err != nil {
+	panic(err)
+}
+if !res.OK {
+	panic(res.Reason)
+}
+
+sweepRes, err := pgsim.Sweep(ctx, []string{"./harness", "-scenario", "04-timeout-recovery", "-mode", "fixed"}, pgsim.SweepOptions{
+	Upstream:         os.Getenv("DATABASE_URL"),
+	ResetSQL:         "TRUNCATE jobs;",
+	FaultKinds:       []string{"statement_timeout"},
+	IncludeTxControl: false,
 })
 ```
 

@@ -1,6 +1,7 @@
 import { ParseError } from "./errors.ts";
 import { ControlRpcClient } from "./rpc.ts";
 import {
+  formatPostgresEndpoint,
   isWorkerActive as isWorkerIdActive,
   parseHarnessEnv,
   parseWorkerId,
@@ -31,7 +32,9 @@ export class Harness {
   readonly env: HarnessEnv;
   readonly proxyAddr: HostPort;
   readonly proxyUrl: PostgresEndpoint;
+  readonly proxyUrlString: string;
   readonly upstreamUrl: PostgresEndpoint;
+  readonly upstreamUrlString: string;
   readonly runIndex: number;
   readonly phase: string;
   readonly activeWorkers: ActiveWorkers;
@@ -41,7 +44,9 @@ export class Harness {
     this.env = env;
     this.proxyAddr = env.proxyAddr;
     this.proxyUrl = env.proxyUrl;
+    this.proxyUrlString = formatPostgresEndpoint(env.proxyUrl);
     this.upstreamUrl = env.upstreamUrl;
+    this.upstreamUrlString = formatPostgresEndpoint(env.upstreamUrl);
     this.runIndex = env.runIndex;
     this.phase = env.phase;
     this.activeWorkers = env.activeWorkers;
@@ -65,7 +70,19 @@ export class Harness {
   }
 
   worker(workerId: WorkerId | number): Worker {
-    return new Worker(parseWorkerId(workerId), this.rpc, { proxyEndpoint: this.proxyAddr });
+    return new Worker(parseWorkerId(workerId), this.rpc, {
+      proxyEndpoint: this.proxyAddr,
+      proxyUrl: this.proxyUrl,
+    });
+  }
+
+  async run<T>(...handlers: ReadonlyArray<WorkerHandler<T>>): Promise<Map<WorkerId, T>> {
+    const entries = new Map<WorkerId, WorkerHandler<T>>();
+    for (let i = 0; i < handlers.length; i += 1) {
+      entries.set(parseWorkerId(i + 1), handlers[i]);
+    }
+
+    return this.runWorkers(entries);
   }
 
   async runWorkers<T>(
@@ -102,26 +119,50 @@ export class Harness {
       return results;
     }
 
-    const outcomes = await Promise.allSettled(
-      active.map(async ([wid, fn]) => {
+    const registered: Array<{
+      readonly wid: WorkerId;
+      readonly worker: Worker;
+      readonly fn: WorkerHandler<T>;
+    }> = [];
+    let allSettledStarted = false;
+
+    try {
+      for (const [wid, fn] of active) {
         const w = this.worker(wid);
         await w.register();
-        try {
-          const val = await fn(w);
-          results.set(wid, val);
-        } finally {
+        registered.push({ wid, worker: w, fn });
+      }
+
+      allSettledStarted = true;
+      const outcomes = await Promise.allSettled(
+        registered.map(async ({ wid, worker, fn }) => {
           try {
-            await w.done();
+            const val = await fn(worker);
+            results.set(wid, val);
+          } finally {
+            try {
+              await worker.done();
+            } catch {
+              // Preserve primary callback error if proxy already stopped.
+            }
+          }
+        }),
+      );
+
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") {
+          throw outcome.reason;
+        }
+      }
+    } finally {
+      if (!allSettledStarted) {
+        for (const { worker } of registered) {
+          try {
+            await worker.done();
           } catch {
-            // Preserve primary callback error if proxy already stopped.
+            // Preserve primary registration error if proxy already stopped.
           }
         }
-      }),
-    );
-
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") {
-        throw outcome.reason;
       }
     }
 

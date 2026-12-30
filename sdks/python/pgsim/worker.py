@@ -67,6 +67,7 @@ class _BaseWorker:
         proxy_addr: HostPort | str | None = None,
         proxy_host: str | None = None,
         proxy_port: int | None = None,
+        proxy_url: PostgresEndpoint | str | None = None,
     ) -> None:
         self._id = WorkerId.coerce(worker_id)
         self._proxy_endpoint = _resolve_proxy_endpoint(
@@ -74,6 +75,9 @@ class _BaseWorker:
             proxy_addr=proxy_addr,
             proxy_host=proxy_host,
             proxy_port=proxy_port,
+        )
+        self._proxy_url = (
+            PostgresEndpoint.coerce(proxy_url) if proxy_url is not None else None
         )
 
     @property
@@ -95,6 +99,19 @@ class _BaseWorker:
     def application_name(self) -> str:
         """Canonical PostgreSQL ``application_name`` for this worker."""
         return self._id.application_name
+
+    @property
+    def url(self) -> str:
+        """Pre-rewritten proxy connection URL targeting this worker's ``application_name``."""
+        if self._proxy_url is None:
+            raise ValueError("Worker has no proxy_url configured")
+        if self._proxy_endpoint is None:
+            raise ValueError("Worker has no proxy endpoint configured")
+        return (
+            PostgresEndpoint.coerce(self._proxy_url)
+            .with_target(self._proxy_endpoint, self.application_name)
+            .to_url()
+        )
 
     def connection_url(self, base_url: PostgresEndpoint | str) -> str:
         """Rewrite ``base_url`` to route through the proxy with this worker's ``application_name``."""
@@ -119,6 +136,7 @@ class Worker(_BaseWorker):
         proxy_addr: HostPort | str | None = None,
         proxy_host: str | None = None,
         proxy_port: int | None = None,
+        proxy_url: PostgresEndpoint | str | None = None,
     ) -> None:
         super().__init__(
             worker_id,
@@ -126,6 +144,7 @@ class Worker(_BaseWorker):
             proxy_addr=proxy_addr,
             proxy_host=proxy_host,
             proxy_port=proxy_port,
+            proxy_url=proxy_url,
         )
         self._rpc = rpc
 
@@ -174,6 +193,7 @@ class AsyncWorker(_BaseWorker):
         proxy_addr: HostPort | str | None = None,
         proxy_host: str | None = None,
         proxy_port: int | None = None,
+        proxy_url: PostgresEndpoint | str | None = None,
     ) -> None:
         super().__init__(
             worker_id,
@@ -181,6 +201,7 @@ class AsyncWorker(_BaseWorker):
             proxy_addr=proxy_addr,
             proxy_host=proxy_host,
             proxy_port=proxy_port,
+            proxy_url=proxy_url,
         )
         self._rpc = rpc
 

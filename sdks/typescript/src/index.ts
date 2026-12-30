@@ -43,6 +43,16 @@ export {
   DEFAULT_RPC_TIMEOUT_MS,
 } from "./rpc.ts";
 export type { ControlRpcOptions, HelloOptions } from "./rpc.ts";
+export { explore, sweep } from "./runner.ts";
+export type {
+  ExploreOptions,
+  ExploreResult,
+  ExploreStatus,
+  SweepOptions,
+  SweepResult,
+  SweepSamplingStrategy,
+  SweepStatus,
+} from "./runner.ts";
 export {
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
   DEFAULT_STARTUP_TIMEOUT_MS,

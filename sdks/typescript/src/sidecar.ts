@@ -279,6 +279,7 @@ export class ProxySidecar {
   readonly rpcPort: number;
   readonly rpc: ControlRpcClient;
 
+  private readonly upstream: PostgresEndpoint;
   private readonly proc: ChildProcess;
   private readonly exitPromise: Promise<number | null>;
   private readonly stdioClosePromise: Promise<void>;
@@ -290,6 +291,7 @@ export class ProxySidecar {
   private state: SidecarState;
 
   private constructor(
+    upstream: PostgresEndpoint,
     proc: ChildProcess,
     exitPromise: Promise<number | null>,
     stdioClosePromise: Promise<void>,
@@ -303,6 +305,7 @@ export class ProxySidecar {
       readonly stderr: () => string;
     },
   ) {
+    this.upstream = upstream;
     this.proc = proc;
     this.exitPromise = exitPromise;
     this.stdioClosePromise = stdioClosePromise;
@@ -657,6 +660,7 @@ export class ProxySidecar {
     }
 
     return new ProxySidecar(
+      mode.upstream,
       proc,
       exitPromise,
       stdioClosePromise,
@@ -686,6 +690,7 @@ export class ProxySidecar {
     }
     const worker = new Worker(workerId, this.rpc, {
       proxyEndpoint: this.proxyEndpoint,
+      proxyUrl: this.upstream,
     });
     await worker.register();
     return worker;

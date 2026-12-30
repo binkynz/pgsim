@@ -139,6 +139,16 @@ func runHelperSidecar(mode string, args []string) int {
 		}
 		return 0
 
+	case "cli_json":
+		fmt.Println(os.Getenv("PGSIM_GO_HELPER_STDOUT"))
+		if rawCode := os.Getenv("PGSIM_GO_HELPER_EXIT_CODE"); rawCode != "" {
+			var code int
+			if _, err := fmt.Sscanf(rawCode, "%d", &code); err == nil {
+				return code
+			}
+		}
+		return 0
+
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		return 2
@@ -1095,20 +1105,33 @@ func TestWorkerHelpersAndValidation(t *testing.T) {
 	defer rpc.Close()
 
 	noProxy := NewWorker(9, rpc, HostPort{})
+	if noProxy.URL() != "" {
+		t.Fatalf("noProxy.URL() = %q, want empty", noProxy.URL())
+	}
 	if _, err := noProxy.ConnectionURL(mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app")); !errors.Is(err, ErrNoProxyEndpoint) {
 		t.Fatalf("noProxy.ConnectionURL err = %v, want ErrNoProxyEndpoint", err)
 	}
 
 	w := NewWorker(5, rpc, mustParseHostPort(t, "127.0.0.1:6432"))
-	if w.ID() != 5 || w.ApplicationName() != "pgsim:5" || w.Proxy().String() != "127.0.0.1:6432" {
-		t.Fatalf("unexpected worker metadata: id=%d app=%q proxy=%q", w.ID(), w.ApplicationName(), w.Proxy())
+	if w.ID() != 5 || w.ApplicationName() != "pgsim:5" || w.Proxy().String() != "127.0.0.1:6432" || w.URL() != "" {
+		t.Fatalf("unexpected worker metadata: id=%d app=%q proxy=%q url=%q", w.ID(), w.ApplicationName(), w.Proxy(), w.URL())
 	}
 
-	connURL, err := w.ConnectionURL(mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app?sslmode=disable"))
+	baseEP := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app?sslmode=disable")
+	wWithURL := NewWorkerWithURL(5, rpc, mustParseHostPort(t, "127.0.0.1:6432"), baseEP)
+	wantURL := "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:5"
+	if wWithURL.URL() != wantURL {
+		t.Fatalf("wWithURL.URL() = %q, want %q", wWithURL.URL(), wantURL)
+	}
+	zeroProxyWithURL := NewWorkerWithURL(5, rpc, HostPort{}, baseEP)
+	if zeroProxyWithURL.URL() != "" {
+		t.Fatalf("zeroProxyWithURL.URL() = %q, want empty", zeroProxyWithURL.URL())
+	}
+
+	connURL, err := w.ConnectionURL(baseEP)
 	if err != nil {
 		t.Fatalf("connection url: %v", err)
 	}
-	wantURL := "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:5"
 	if connURL.String() != wantURL {
 		t.Fatalf("ConnectionURL = %q, want %q", connURL, wantURL)
 	}
@@ -1116,8 +1139,14 @@ func TestWorkerHelpersAndValidation(t *testing.T) {
 	if err := w.Register(ctx); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if err := w.Checkpoint(ctx, mustParseLabel(t, "cp")); err != nil {
+	if err := w.Checkpoint(ctx, "cp"); err != nil {
 		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := w.Checkpoint(ctx, ""); !errors.Is(err, ErrInvalidCheckpointLabel) {
+		t.Fatalf("empty checkpoint err = %v, want ErrInvalidCheckpointLabel", err)
+	}
+	if err := w.Checkpoint(ctx, "bad\nlabel"); !errors.Is(err, ErrInvalidCheckpointLabel) {
+		t.Fatalf("control-char checkpoint err = %v, want ErrInvalidCheckpointLabel", err)
 	}
 	if err := w.Parked(ctx); err != nil {
 		t.Fatalf("parked: %v", err)
@@ -1172,18 +1201,19 @@ func TestHarnessRunWorkersFilteringAndSemantics(t *testing.T) {
 	if h.RunIndex() != 2 || h.Phase() != "shrink" || h.ProxyAddr().String() != "127.0.0.1:6432" || h.RPC() == nil {
 		t.Fatalf("unexpected harness getters: idx=%d phase=%q proxy=%q", h.RunIndex(), h.Phase(), h.ProxyAddr())
 	}
-	if h.Worker(1).ID() != 1 || h.Worker(1).Proxy().String() != "127.0.0.1:6432" {
-		t.Fatalf("Harness.Worker(1) mismatch")
+	wantWorker1URL := "postgres://postgres@127.0.0.1:6432/db?application_name=pgsim:1"
+	if h.Worker(1).ID() != 1 || h.Worker(1).Proxy().String() != "127.0.0.1:6432" || h.Worker(1).URL() != wantWorker1URL {
+		t.Fatalf("Harness.Worker(1) mismatch: id=%d proxy=%q url=%q", h.Worker(1).ID(), h.Worker(1).Proxy(), h.Worker(1).URL())
 	}
 
 	var mu sync.Mutex
 	seen := []WorkerID{}
-	err = h.RunWorkers(ctx, map[WorkerID]func(context.Context, *Worker) error{
+	err = h.RunWorkers(ctx, map[WorkerID]WorkerFunc{
 		1: func(ctx context.Context, w *Worker) error {
 			mu.Lock()
 			seen = append(seen, w.ID())
 			mu.Unlock()
-			return w.Checkpoint(ctx, mustParseLabel(t, "w1_cp"))
+			return w.Checkpoint(ctx, "w1_cp")
 		},
 		2: func(ctx context.Context, w *Worker) error {
 			mu.Lock()
@@ -1209,6 +1239,122 @@ func TestHarnessRunWorkersFilteringAndSemantics(t *testing.T) {
 	if _, err := DialHarness(ctx, HarnessEnv{}); !errors.Is(err, ErrInvalidEnv) {
 		t.Fatalf("DialHarness zero env err = %v, want ErrInvalidEnv", err)
 	}
+}
+
+func TestHarnessPreRegistrationOrderingAndCleanup(t *testing.T) {
+	t.Run("all_registered_before_callbacks_and_auto_numbered", func(t *testing.T) {
+		var mu sync.Mutex
+		var events []string
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			mu.Lock()
+			if req.Worker != nil {
+				events = append(events, fmt.Sprintf("%s:%d", req.Op, *req.Worker))
+			}
+			mu.Unlock()
+			return map[string]any{"status": "ok"}
+		})
+		defer srv.close()
+
+		envMap := map[string]string{
+			"PGSIM_RPC_ADDR":     srv.addr().String(),
+			"PGSIM_PROXY_ADDR":   "127.0.0.1:6432",
+			"PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+		}
+		ctx := context.Background()
+		h, err := FromEnvWithLookup(ctx, func(k string) (string, bool) {
+			v, ok := envMap[k]
+			return v, ok
+		})
+		if err != nil {
+			t.Fatalf("FromEnvWithLookup: %v", err)
+		}
+		defer h.Close()
+
+		var seenIDs []WorkerID
+		err = h.Run(ctx,
+			func(ctx context.Context, w *Worker) error {
+				mu.Lock()
+				events = append(events, fmt.Sprintf("cb:%d", w.ID()))
+				seenIDs = append(seenIDs, w.ID())
+				mu.Unlock()
+				return nil
+			},
+			func(ctx context.Context, w *Worker) error {
+				mu.Lock()
+				events = append(events, fmt.Sprintf("cb:%d", w.ID()))
+				seenIDs = append(seenIDs, w.ID())
+				mu.Unlock()
+				return nil
+			},
+			func(ctx context.Context, w *Worker) error {
+				mu.Lock()
+				events = append(events, fmt.Sprintf("cb:%d", w.ID()))
+				seenIDs = append(seenIDs, w.ID())
+				mu.Unlock()
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		slices.Sort(seenIDs)
+		if !reflect.DeepEqual(seenIDs, []WorkerID{1, 2, 3}) {
+			t.Fatalf("seenIDs = %v, want [1 2 3]", seenIDs)
+		}
+		if len(events) < 3 || !reflect.DeepEqual(events[:3], []string{"register:1", "register:2", "register:3"}) {
+			t.Fatalf("expected all active workers registered in sorted order before callbacks, got %v", events)
+		}
+	})
+
+	t.Run("failure_cleans_up_registered_workers", func(t *testing.T) {
+		var mu sync.Mutex
+		var events []string
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			mu.Lock()
+			if req.Worker != nil {
+				events = append(events, fmt.Sprintf("%s:%d", req.Op, *req.Worker))
+			}
+			mu.Unlock()
+			if req.Op == "register" && req.Worker != nil && *req.Worker == 3 {
+				return map[string]any{"status": "error", "message": "boom register 3"}
+			}
+			return map[string]any{"status": "ok"}
+		})
+		defer srv.close()
+
+		envMap := map[string]string{
+			"PGSIM_RPC_ADDR":     srv.addr().String(),
+			"PGSIM_PROXY_ADDR":   "127.0.0.1:6432",
+			"PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+		}
+		ctx := context.Background()
+		h, err := FromEnvWithLookup(ctx, func(k string) (string, bool) {
+			v, ok := envMap[k]
+			return v, ok
+		})
+		if err != nil {
+			t.Fatalf("FromEnvWithLookup: %v", err)
+		}
+		defer h.Close()
+
+		var cbRan atomic.Bool
+		err = h.Run(ctx,
+			func(ctx context.Context, w *Worker) error { cbRan.Store(true); return nil },
+			func(ctx context.Context, w *Worker) error { cbRan.Store(true); return nil },
+			func(ctx context.Context, w *Worker) error { cbRan.Store(true); return nil },
+		)
+		if err == nil || !strings.Contains(err.Error(), "boom register 3") {
+			t.Fatalf("expected registration error for worker 3, got %v", err)
+		}
+		if cbRan.Load() {
+			t.Fatal("expected no callbacks to run when pre-registration fails")
+		}
+		want := []string{"register:1", "register:2", "register:3", "done:1", "done:2"}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	})
 }
 
 func TestSidecarCloseBoundsShutdownTimeout(t *testing.T) {
@@ -1553,8 +1699,9 @@ func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
 		}
 		// Unregistered Worker returns consistent handle without registering.
 		unreg := sidecar.Worker(7)
-		if unreg.ID() != 7 || unreg.Proxy().String() != "127.0.0.1:6432" {
-			t.Fatalf("unexpected Worker handle: id=%d proxy=%q", unreg.ID(), unreg.Proxy())
+		wantUnregURL := "postgres://postgres@127.0.0.1:6432/db?application_name=pgsim:7"
+		if unreg.ID() != 7 || unreg.Proxy().String() != "127.0.0.1:6432" || unreg.URL() != wantUnregURL {
+			t.Fatalf("unexpected Worker handle: id=%d proxy=%q url=%q", unreg.ID(), unreg.Proxy(), unreg.URL())
 		}
 		// StartWorker explicitly registers with caller ctx.
 		reg, err := sidecar.StartWorker(context.Background(), 1)
@@ -1748,7 +1895,7 @@ func TestLiveProxySidecar(t *testing.T) {
 		_ = sidecar.Close()
 		t.Fatalf("sidecar.StartWorker: %v", err)
 	}
-	if err := worker.Checkpoint(ctx, mustParseLabel(t, "after_register")); err != nil {
+	if err := worker.Checkpoint(ctx, "after_register"); err != nil {
 		_ = sidecar.Close()
 		t.Fatalf("worker.Checkpoint: %v", err)
 	}
@@ -2218,4 +2365,181 @@ func TestEnsureBinarySecurityRejections(t *testing.T) {
 	if _, err := io.ReadAll(bdr); err == nil || !strings.Contains(err.Error(), "exceeded maximum size") {
 		t.Errorf("expected boundedDecompressReader overflow error, got %v", err)
 	}
+}
+
+func TestRunnerExploreAndSweep(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	u32Ptr := func(v uint32) *uint32 { return &v }
+	u64Ptr := func(v uint64) *uint64 { return &v }
+
+	t.Run("build_explore_args", func(t *testing.T) {
+		args, err := buildExploreArgs([]string{"./harness", "-mode", "fixed"}, ExploreOptions{
+			Upstream:       "postgres://postgres@127.0.0.1:5432/db",
+			ResetSQL:       "TRUNCATE accounts;",
+			TraceOut:       "/tmp/out.trace",
+			MaxChoiceDepth: intPtr(4),
+			MaxChoiceRuns:  intPtr(2),
+			MaxPreemptions: u32Ptr(3),
+			MaxDporRuns:    intPtr(16),
+			MaxSteps:       intPtr(200),
+		})
+		if err != nil {
+			t.Fatalf("buildExploreArgs: %v", err)
+		}
+		want := []string{
+			"explore",
+			"--upstream", "postgres://postgres@127.0.0.1:5432/db",
+			"--reset-sql", "TRUNCATE accounts;",
+			"--trace-out", "/tmp/out.trace",
+			"--max-choice-depth", "4",
+			"--max-choice-runs", "2",
+			"--max-preemptions", "3",
+			"--max-dpor-runs", "16",
+			"--max-steps", "200",
+			"--json",
+			"--",
+			"./harness", "-mode", "fixed",
+		}
+		if !reflect.DeepEqual(args, want) {
+			t.Fatalf("explore args = %v, want %v", args, want)
+		}
+
+		if _, err := buildExploreArgs(nil, ExploreOptions{Upstream: "postgres://postgres@127.0.0.1:5432/db"}); err == nil {
+			t.Error("expected error for empty command")
+		}
+		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{}); !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("expected ErrInvalidEndpoint for empty upstream, got %v", err)
+		}
+		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{Upstream: "postgres://127.0.0.1/db", MaxDporRuns: intPtr(0)}); err == nil {
+			t.Error("expected error for MaxDporRuns < 1")
+		}
+	})
+
+	t.Run("build_sweep_args", func(t *testing.T) {
+		args, err := buildSweepArgs([]string{"./harness", "-mode", "fixed"}, SweepOptions{
+			Upstream:         "postgres://postgres@127.0.0.1:5432/db",
+			Seed:             u64Ptr(9),
+			MaxPreemptions:   u32Ptr(2),
+			YieldBudget:      intPtr(5),
+			FaultKinds:       []string{"ambiguous_commit", "statement_timeout"},
+			FaultPolicy:      FaultPolicyPermissive,
+			MaxFaults:        intPtr(10),
+			Workers:          []WorkerID{1, 3},
+			SiteKinds:        []string{"commit_boundary"},
+			Fingerprints:     []string{"0xdeadbeef"},
+			Sampling:         "prefix",
+			IncludeTxControl: true,
+			ResetSQL:         "TRUNCATE jobs;",
+			TraceOut:         "/tmp/sweep.trace",
+		})
+		if err != nil {
+			t.Fatalf("buildSweepArgs: %v", err)
+		}
+		want := []string{
+			"sweep",
+			"--upstream", "postgres://postgres@127.0.0.1:5432/db",
+			"--seed", "9",
+			"--max-preemptions", "2",
+			"--yield-budget", "5",
+			"--fault-kind", "ambiguous_commit",
+			"--fault-kind", "statement_timeout",
+			"--fault-policy", "permissive",
+			"--max-faults", "10",
+			"--worker", "1",
+			"--worker", "3",
+			"--site-kind", "commit_boundary",
+			"--fingerprint", "0xdeadbeef",
+			"--sampling", "prefix",
+			"--include-tx-control",
+			"--reset-sql", "TRUNCATE jobs;",
+			"--trace-out", "/tmp/sweep.trace",
+			"--json",
+			"--",
+			"./harness", "-mode", "fixed",
+		}
+		if !reflect.DeepEqual(args, want) {
+			t.Fatalf("sweep args = %v, want %v", args, want)
+		}
+
+		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", FaultPolicy: FaultPolicy("bogus")}); err == nil {
+			t.Error("expected error for invalid FaultPolicy")
+		}
+		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: intPtr(0)}); err == nil {
+			t.Error("expected error for YieldBudget < 1")
+		}
+	})
+
+	t.Run("explore_pass_and_domain_failure", func(t *testing.T) {
+		passJSON := `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":12,"status":"all_passed","runs_executed":4,"pruned_branches":1,"diverged_branches":0,"choices":[],"observed_site_count":6,"deadlocks":[],"coverage_features":5}`
+		res, err := Explore(context.Background(), []string{"./h"}, ExploreOptions{
+			Upstream: "postgres://postgres@127.0.0.1:5432/db",
+			Binary:   testExecutable(t),
+			Env:      []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=" + passJSON, "PGSIM_GO_HELPER_EXIT_CODE=0"},
+		})
+		if err != nil {
+			t.Fatalf("Explore pass err: %v", err)
+		}
+		if !res.OK || res.ExitCode != 0 || res.Outcome != "all_passed" || res.Status != "all_passed" || res.RunsExecuted != 4 || res.CoverageFeatures != 5 {
+			t.Fatalf("unexpected Explore pass result: %+v", res)
+		}
+		if res.PrunedBranches == nil || *res.PrunedBranches != 1 {
+			t.Fatalf("expected PrunedBranches=1, got %v", res.PrunedBranches)
+		}
+
+		failJSON := `{"schema_version":1,"command":"explore","outcome":"failure_found","duration_ms":25,"status":"failure_found","runs_executed":3,"run_index":2,"reason":"lost update","choices":[{"index":0,"worker":1,"domain":2,"value":1}],"trace_out":"/tmp/f.trace","observed_site_count":4,"deadlocks":[[1,2]],"coverage_features":7,"harness_exit_code":1,"harness_stderr_tail":"boom"}`
+		failRes, err := Explore(context.Background(), []string{"./h"}, ExploreOptions{
+			Upstream: "postgres://postgres@127.0.0.1:5432/db",
+			Binary:   testExecutable(t),
+			Env:      []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=" + failJSON, "PGSIM_GO_HELPER_EXIT_CODE=1"},
+		})
+		if err != nil {
+			t.Fatalf("Explore domain failure should return nil error, got: %v", err)
+		}
+		if failRes.OK || failRes.ExitCode != 1 || failRes.Status != "failure_found" || failRes.Reason != "lost update" || failRes.TraceOut != "/tmp/f.trace" {
+			t.Fatalf("unexpected Explore failure result: %+v", failRes)
+		}
+		if len(failRes.Choices) != 1 || failRes.Choices[0].Worker != 1 || failRes.Choices[0].Value != 1 {
+			t.Fatalf("unexpected choices: %+v", failRes.Choices)
+		}
+		if failRes.HarnessStderrTail != "boom" || failRes.HarnessExitCode == nil || *failRes.HarnessExitCode != 1 {
+			t.Fatalf("unexpected harness diagnostics: %+v", failRes)
+		}
+	})
+
+	t.Run("sweep_domain_failure_and_errors", func(t *testing.T) {
+		failJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":30,"status":"failure_found","faults_tested":2,"reason":"duplicate ledger","fault":{"worker":1,"site_index":2,"kind":"AmbiguousCommit"},"triggered_fault":{"worker":1,"site_index":2,"kind":"AmbiguousCommit","site_kind":"CommitBoundary","sql_fingerprint":42,"isolation":"ReadCommitted"},"observed_site_count":3,"faults_fired":[{"worker":1,"site_index":2,"kind":"AmbiguousCommit"}],"deadlocks":[],"coverage_features":4}`
+		res, err := Sweep(context.Background(), []string{"./h"}, SweepOptions{
+			Upstream: "postgres://postgres@127.0.0.1:5432/db",
+			Binary:   testExecutable(t),
+			Env:      []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=" + failJSON, "PGSIM_GO_HELPER_EXIT_CODE=1"},
+		})
+		if err != nil {
+			t.Fatalf("Sweep domain failure should return nil error, got: %v", err)
+		}
+		if res.OK || res.ExitCode != 1 || res.Status != "failure_found" || res.FaultsTested != 2 || res.Reason != "duplicate ledger" {
+			t.Fatalf("unexpected Sweep failure result: %+v", res)
+		}
+		if res.TriggeredFault == nil || res.TriggeredFault.SiteKind != "CommitBoundary" || res.TriggeredFault.SQLFingerprint == nil || *res.TriggeredFault.SQLFingerprint != 42 {
+			t.Fatalf("unexpected TriggeredFault: %+v", res.TriggeredFault)
+		}
+
+		// Invalid JSON returns error.
+		if _, err := Sweep(context.Background(), []string{"./h"}, SweepOptions{
+			Upstream: "postgres://postgres@127.0.0.1:5432/db",
+			Binary:   testExecutable(t),
+			Env:      []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=not-json", "PGSIM_GO_HELPER_EXIT_CODE=3"},
+		}); err == nil {
+			t.Error("expected error for invalid JSON stdout")
+		}
+
+		// Error envelope returns error.
+		errEnv := `{"schema_version":1,"command":"sweep","outcome":"error","error":{"code":"pg_unreachable","message":"refused"}}`
+		if _, err := Sweep(context.Background(), []string{"./h"}, SweepOptions{
+			Upstream: "postgres://postgres@127.0.0.1:5432/db",
+			Binary:   testExecutable(t),
+			Env:      []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=" + errEnv, "PGSIM_GO_HELPER_EXIT_CODE=3"},
+		}); err == nil || !strings.Contains(err.Error(), "pg_unreachable") {
+			t.Errorf("expected pg_unreachable error, got %v", err)
+		}
+	})
 }

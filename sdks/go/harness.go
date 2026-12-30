@@ -87,14 +87,30 @@ func (h *Harness) IsWorkerActive(id WorkerID) bool {
 	return h.env.workers.Allows(id)
 }
 
-// Worker constructs an unregistered Worker bound to this harness's proxy and RPC client.
+// Worker constructs an unregistered Worker bound to this harness's proxy, proxy URL, and RPC client.
 func (h *Harness) Worker(id WorkerID) *Worker {
-	return NewWorker(id, h.rpc, h.env.proxyAddr)
+	return NewWorkerWithURL(id, h.rpc, h.env.proxyAddr, h.env.proxyURL)
 }
 
-// RunWorkers registers and runs all active handlers concurrently, honoring PGSIM_WORKERS,
-// guaranteeing a bounded Done call for each registered worker, and returning the first error.
-func (h *Harness) RunWorkers(ctx context.Context, handlers map[WorkerID]func(context.Context, *Worker) error) error {
+// Run assigns worker IDs 1..=len(fns) and delegates to RunWorkers.
+func (h *Harness) Run(ctx context.Context, fns ...WorkerFunc) error {
+	if len(fns) == 0 {
+		return nil
+	}
+	handlers := make(map[WorkerID]WorkerFunc, len(fns))
+	for i, fn := range fns {
+		handlers[WorkerID(i+1)] = fn
+	}
+	return h.RunWorkers(ctx, handlers)
+}
+
+// RunWorkers pre-registers all active workers in sorted ID order before spawning goroutines,
+// honoring PGSIM_WORKERS, guaranteeing a bounded Done call for each registered worker,
+// and returning the first error.
+//
+// If registration of worker k fails, Done is called (with DefaultDoneTimeout) on workers
+// 0..k-1 and the registration error is returned without running any worker callbacks.
+func (h *Harness) RunWorkers(ctx context.Context, handlers map[WorkerID]WorkerFunc) error {
 	active := make([]WorkerID, 0, len(handlers))
 	for id := range handlers {
 		if h.IsWorkerActive(id) {
@@ -105,6 +121,20 @@ func (h *Harness) RunWorkers(ctx context.Context, handlers map[WorkerID]func(con
 		return nil
 	}
 	slices.Sort(active)
+
+	registered := make([]*Worker, 0, len(active))
+	for _, id := range active {
+		w := h.Worker(id)
+		if err := w.Register(ctx); err != nil {
+			for _, rw := range registered {
+				doneCtx, doneCancel := context.WithTimeout(context.Background(), DefaultDoneTimeout)
+				_ = rw.Done(doneCtx)
+				doneCancel()
+			}
+			return err
+		}
+		registered = append(registered, w)
+	}
 
 	var (
 		wg       sync.WaitGroup
@@ -122,25 +152,19 @@ func (h *Harness) RunWorkers(ctx context.Context, handlers map[WorkerID]func(con
 		errMu.Unlock()
 	}
 
-	for _, id := range active {
-		fn := handlers[id]
+	for _, w := range registered {
+		fn := handlers[w.ID()]
 		wg.Add(1)
-		go func(workerID WorkerID, cb func(context.Context, *Worker) error) {
+		go func(worker *Worker, cb WorkerFunc) {
 			defer wg.Done()
-
-			w := h.Worker(workerID)
-			if err := w.Register(ctx); err != nil {
-				recordErr(err)
-				return
-			}
 			defer func() {
 				doneCtx, doneCancel := context.WithTimeout(context.Background(), DefaultDoneTimeout)
 				defer doneCancel()
-				_ = w.Done(doneCtx)
+				_ = worker.Done(doneCtx)
 			}()
 
-			recordErr(cb(ctx, w))
-		}(id, fn)
+			recordErr(cb(ctx, worker))
+		}(w, fn)
 	}
 
 	wg.Wait()

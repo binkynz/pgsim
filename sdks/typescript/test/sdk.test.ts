@@ -24,6 +24,7 @@ import {
   buildSidecarArgs,
   choiceRange,
   encodeRpcRequestLine,
+  explore,
   formatHostPort,
   formatPostgresEndpoint,
   isWorkerActive,
@@ -42,6 +43,7 @@ import {
   resolveBinary,
   rewriteEndpointWithAppName,
   rewritePostgresEndpoint,
+  sweep,
   workerApplicationName,
 } from "../src/index.ts";
 import type { RpcRequest } from "../src/index.ts";
@@ -707,10 +709,40 @@ test("Worker validates eagerly and infers literal tuple types on anyChoice", asy
       const worker = new Worker(5, rpc, { proxyEndpoint: { host: "127.0.0.1", port: 6432 } });
       assert.equal(worker.id, 5);
       assert.equal(worker.applicationName, "pgsim:5");
+      assert.throws(() => worker.url, ParseError);
       assert.equal(
         worker.connectionUrl("postgres://postgres@127.0.0.1:5432/app?sslmode=disable"),
         "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:5",
       );
+      assert.equal(
+        worker.connectionUrl(
+          parsePostgresEndpoint("postgres://postgres@127.0.0.1:5432/app?sslmode=disable"),
+        ),
+        "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:5",
+      );
+
+      const urlWorkerStr = new Worker(6, rpc, {
+        proxyEndpoint: "127.0.0.1:6432",
+        proxyUrl: "postgres://postgres@127.0.0.1:5432/app?sslmode=disable",
+      });
+      assert.equal(
+        urlWorkerStr.url,
+        "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:6",
+      );
+
+      const urlWorkerEp = new Worker(7, rpc, {
+        proxyEndpoint: "127.0.0.1:6432",
+        proxyUrl: parsePostgresEndpoint("postgres://postgres@127.0.0.1:5432/app?options=-csearch_path=s1"),
+      });
+      assert.equal(
+        urlWorkerEp.url,
+        "postgres://postgres@127.0.0.1:6432/app?options=-csearch_path=s1&application_name=pgsim:7",
+      );
+
+      const noEndpointWorker = new Worker(8, rpc, {
+        proxyUrl: "postgres://postgres@127.0.0.1:5432/app",
+      });
+      assert.throws(() => noEndpointWorker.url, ParseError);
       await worker.register();
       await worker.parked();
       await worker.unparked();
@@ -774,6 +806,12 @@ test("Harness.fromEnv validates eagerly and runWorkers rejects invalid worker ke
       assert.equal(harness.phase, "shrink");
       assert.equal(harness.isWorkerActive(1), true);
       assert.equal(harness.isWorkerActive(2), false);
+      assert.equal(harness.proxyUrlString, "postgres://postgres@127.0.0.1:5432/db");
+      assert.equal(harness.upstreamUrlString, "postgres://postgres@127.0.0.1:5432/db");
+      assert.equal(
+        harness.worker(1).url,
+        "postgres://postgres@127.0.0.1:6432/db?application_name=pgsim:1",
+      );
 
       for (const badKey of ["1abc", "-5", " 1", "1 ", "01", "00", "4294967296", ""]) {
         await assert.rejects(
@@ -834,6 +872,329 @@ test("Harness.fromEnv validates eagerly and runWorkers rejects invalid worker ke
     }
   } finally {
     await mock.close();
+  }
+});
+
+test("Harness pre-registers all active workers, cleans up on registration failure, and supports run()", async () => {
+  const events: string[] = [];
+  let failRegisterWorker: number | null = null;
+  const mock = await startMockRpcServer((req) => {
+    if (req.op === "register") {
+      events.push(`register:${req.worker}`);
+      if (failRegisterWorker === req.worker) {
+        return { status: "error", message: `register failed for ${req.worker}` };
+      }
+      return { status: "ok" };
+    }
+    if (req.op === "checkpoint") {
+      events.push(`checkpoint:${req.worker}:${req.label}`);
+      return { status: "ok" };
+    }
+    if (req.op === "done") {
+      events.push(`done:${req.worker}`);
+      return { status: "ok" };
+    }
+    return { status: "ok" };
+  });
+
+  try {
+    const harness = await Harness.fromEnv({
+      PGSIM_RPC_ADDR: mock.addr,
+      PGSIM_PROXY_ADDR: "127.0.0.1:6432",
+      PGSIM_PROXY_URL: "postgres://postgres@127.0.0.1:6432/db?options=-csearch_path=s1",
+      PGSIM_UPSTREAM_URL: "postgres://postgres@127.0.0.1:5432/db?options=-csearch_path=s1",
+    });
+    try {
+      assert.equal(
+        harness.proxyUrlString,
+        "postgres://postgres@127.0.0.1:6432/db?options=-csearch_path=s1",
+      );
+      assert.equal(
+        harness.upstreamUrlString,
+        "postgres://postgres@127.0.0.1:5432/db?options=-csearch_path=s1",
+      );
+
+      // All active workers register sequentially before any callback starts.
+      const res = await harness.run(
+        async (w) => {
+          assert.equal(
+            w.url,
+            "postgres://postgres@127.0.0.1:6432/db?options=-csearch_path=s1&application_name=pgsim:1",
+          );
+          await w.checkpoint("start");
+          return "a";
+        },
+        async (w) => {
+          assert.equal(
+            w.url,
+            "postgres://postgres@127.0.0.1:6432/db?options=-csearch_path=s1&application_name=pgsim:2",
+          );
+          await w.checkpoint("start");
+          return "b";
+        },
+        async (w) => {
+          await w.checkpoint("start");
+          return "c";
+        },
+      );
+      assert.equal(res.get(parseWorkerId(1)), "a");
+      assert.equal(res.get(parseWorkerId(2)), "b");
+      assert.equal(res.get(parseWorkerId(3)), "c");
+      assert.deepEqual(events.slice(0, 3), ["register:1", "register:2", "register:3"]);
+      assert.deepEqual(
+        events.filter((e) => e.startsWith("done:")).sort(),
+        ["done:1", "done:2", "done:3"],
+      );
+
+      // If registration of worker 2 fails, worker 1 is still cleaned up via done() and no callbacks run.
+      events.length = 0;
+      failRegisterWorker = 2;
+      await assert.rejects(
+        () =>
+          harness.run(
+            async (w) => {
+              events.push(`callback:${w.id}`);
+              return "one";
+            },
+            async (w) => {
+              events.push(`callback:${w.id}`);
+              return "two";
+            },
+          ),
+        /register failed for 2/,
+      );
+      assert.deepEqual(events, ["register:1", "register:2", "done:1"]);
+    } finally {
+      harness.close();
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
+test("explore and sweep runners handle args, domain failures, invalid JSON, errors, and timeouts", async () => {
+  await assert.rejects(
+    () => explore([], { upstream: "postgres://postgres@127.0.0.1:5432/db" }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => explore(["true"], { upstream: "http://not-postgres/db" }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => explore(["true"], { upstream: "postgres://postgres@127.0.0.1:5432/db", maxChoiceRuns: 0 }),
+    ParseError,
+  );
+  await assert.rejects(
+    () => sweep(["true"], { upstream: "postgres://postgres@127.0.0.1:5432/db", sampling: "bad" as never }),
+    ParseError,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-runner-"));
+  try {
+    const argsFile = path.join(tmpDir, "args.json");
+    const makeScript = (name: string, body: string): string => {
+      const p = path.join(tmpDir, name);
+      fs.writeFileSync(p, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+      return p;
+    };
+
+    const explorePassScript = makeScript(
+      "explore-pass.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "explore",
+  outcome: "all_passed",
+  status: "all_passed",
+  duration_ms: 12,
+  runs_executed: 4,
+  pruned_branches: 1,
+  diverged_branches: 0,
+  choices: [],
+  observed_site_count: 6,
+  deadlocks: [],
+  coverage_features: 3
+}));`,
+    );
+    const expPass = await explore(["node", "app.js"], {
+      binary: explorePassScript,
+      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      resetSql: "TRUNCATE t;",
+      maxChoiceRuns: 1,
+      maxDporRuns: 16,
+    });
+    assert.equal(expPass.ok, true);
+    assert.equal(expPass.exitCode, 0);
+    assert.equal(expPass.status, "all_passed");
+    assert.equal(expPass.runsExecuted, 4);
+    assert.equal(expPass.prunedBranches, 1);
+    assert.equal(expPass.observedSiteCount, 6);
+    const recordedExploreArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert.deepEqual(recordedExploreArgs, [
+      "explore",
+      "--max-choice-runs",
+      "1",
+      "--max-dpor-runs",
+      "16",
+      "--upstream",
+      "postgres://postgres@127.0.0.1:5432/db",
+      "--reset-sql",
+      "TRUNCATE t;",
+      "--json",
+      "--",
+      "node",
+      "app.js",
+    ]);
+
+    const exploreFailScript = makeScript(
+      "explore-fail.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "explore",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 20,
+  runs_executed: 2,
+  run_index: 1,
+  reason: "lost update",
+  choices: [],
+  observed_site_count: 5,
+  deadlocks: [[1, 2]],
+  coverage_features: 4
+}));
+process.exitCode = 1;`,
+    );
+    const expFail = await explore(["node", "app.js"], {
+      binary: exploreFailScript,
+      upstream: "postgres://postgres@127.0.0.1:5432/db",
+    });
+    assert.equal(expFail.ok, false);
+    assert.equal(expFail.exitCode, 1);
+    assert.equal(expFail.status, "failure_found");
+    assert.equal(expFail.reason, "lost update");
+    assert.equal(expFail.runIndex, 1);
+    assert.deepEqual(expFail.deadlocks, [[1, 2]]);
+
+    const sweepFailScript = makeScript(
+      "sweep-fail.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "failure_found",
+  status: "failure_found",
+  duration_ms: 15,
+  faults_tested: 1,
+  reason: "duplicate ledger entry",
+  fault: { worker: 1, site_index: 2, kind: "AmbiguousCommit" },
+  observed_site_count: 3,
+  faults_fired: [{ worker: 1, site_index: 2, kind: "AmbiguousCommit" }],
+  deadlocks: [],
+  coverage_features: 2
+}));
+process.exitCode = 1;`,
+    );
+    const swFail = await sweep(["node", "app.js"], {
+      binary: sweepFailScript,
+      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      faultKinds: ["ambiguous_commit"],
+      siteKinds: ["commit_boundary"],
+      includeTxControl: true,
+      resetSql: "TRUNCATE t;",
+    });
+    assert.equal(swFail.ok, false);
+    assert.equal(swFail.exitCode, 1);
+    assert.equal(swFail.status, "failure_found");
+    assert.equal(swFail.faultsTested, 1);
+    assert.equal(swFail.reason, "duplicate ledger entry");
+    assert.equal(swFail.faultsFired.length, 1);
+    const recordedSweepArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert(recordedSweepArgs.includes("--include-tx-control"));
+    assert(recordedSweepArgs.includes("--fault-kind"));
+    assert(recordedSweepArgs.includes("ambiguous_commit"));
+    assert(recordedSweepArgs.includes("--site-kind"));
+    assert(recordedSweepArgs.includes("commit_boundary"));
+    assert(recordedSweepArgs.includes("--json"));
+
+    const sweepNoTxScript = makeScript(
+      "sweep-notx.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "all_passed",
+  status: "all_passed",
+  duration_ms: 5,
+  faults_tested: 2,
+  observed_site_count: 2,
+  faults_fired: [],
+  deadlocks: [],
+  coverage_features: 1
+}));`,
+    );
+    const swPass = await sweep(["node", "app.js"], {
+      binary: sweepNoTxScript,
+      upstream: "postgres://postgres@127.0.0.1:5432/db",
+    });
+    assert.equal(swPass.ok, true);
+    const recordedNoTxArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert(!recordedNoTxArgs.includes("--include-tx-control"));
+
+    const badJsonScript = makeScript("bad-json.mjs", `process.stdout.write("not-json");`);
+    await assert.rejects(
+      () =>
+        explore(["true"], {
+          binary: badJsonScript,
+          upstream: "postgres://postgres@127.0.0.1:5432/db",
+        }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+    );
+
+    const errEnvScript = makeScript(
+      "err-env.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "sweep",
+  outcome: "error",
+  error: { code: "invalid_arg", message: "bad flag" }
+}));
+process.exitCode = 2;`,
+    );
+    await assert.rejects(
+      () =>
+        sweep(["true"], {
+          binary: errEnvScript,
+          upstream: "postgres://postgres@127.0.0.1:5432/db",
+        }),
+      (err: unknown) =>
+        err instanceof SidecarError && err.code === "PROCESS_EXITED" && err.errorCode === "invalid_arg",
+    );
+
+    await assert.rejects(
+      () =>
+        explore(["true"], {
+          binary: path.join(tmpDir, "does-not-exist"),
+          upstream: "postgres://postgres@127.0.0.1:5432/db",
+        }),
+      (err: unknown) => err instanceof SidecarError && err.code === "STARTUP_FAILED",
+    );
+
+    const hangScript = makeScript("hang.mjs", `setTimeout(() => {}, 30000);`);
+    await assert.rejects(
+      () =>
+        sweep(["true"], {
+          binary: hangScript,
+          upstream: "postgres://postgres@127.0.0.1:5432/db",
+          timeoutMs: 80,
+        }),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROCESS_EXITED",
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -991,6 +1352,11 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
       startupTimeoutMs: 2_000,
       shutdownTimeoutMs: 200,
     });
+    const sidecarWorker = await sidecar.worker(1);
+    assert.equal(
+      sidecarWorker.url,
+      "postgres://postgres@127.0.0.1:1/db?application_name=pgsim:1",
+    );
     const [c1, c2] = await Promise.all([sidecar.close(), sidecar.close()]);
     assert(c1 !== null && c2 !== null);
     assert.equal(c1, c2);

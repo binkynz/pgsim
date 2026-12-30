@@ -28,7 +28,7 @@ with ProxySidecar(upstream, seed=42, reset_sql="TRUNCATE items;") as sidecar:
     worker.checkpoint("after_register")
     mode = worker.any_choice(["skip", "retry"])
 
-    with psycopg.connect(worker.connection_url(upstream), autocommit=True) as conn:
+    with psycopg.connect(worker.url, autocommit=True) as conn:
         conn.execute("SELECT %s::text", (mode,))
     worker.done()
 
@@ -37,11 +37,11 @@ with ProxySidecar.replay("/tmp/fail.trace", upstream=upstream, reset_sql="TRUNCA
     w.done()
 ```
 
-Use `AsyncProxySidecar`, `AsyncControlRpcClient`, `AsyncWorker`, and `AsyncHarness` for `asyncio` workloads.
+Use `worker.connection_url(custom_url)` when overriding the connection URL. Use `AsyncProxySidecar`, `AsyncControlRpcClient`, `AsyncWorker`, and `AsyncHarness` for `asyncio` workloads.
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, registers them, runs callbacks concurrently, guarantees `done()`, and propagates errors:
+`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors:
 
 ```python
 from pgsim import Harness
@@ -51,8 +51,35 @@ with Harness.from_env() as harness:
         worker.checkpoint("start")
         return worker.any_choice(["a", "b"])
 
-    harness.run_workers({1: w1, 2: lambda w: w.checkpoint("peer")})
+    harness.run(w1, lambda w: w.checkpoint("peer"))
 ```
+
+Use `harness.run_workers({1: w1, 2: w2})` when you need explicit worker IDs.
+
+## Typed CLI Runners (`explore` / `sweep`)
+
+```python
+from pgsim import explore, sweep
+
+res = explore(
+    ["python3", "-B", "app.py"],
+    upstream=upstream,
+    reset_sql="TRUNCATE items;",
+    max_choice_runs=1,
+    max_dpor_runs=16,
+)
+assert res.ok, res.reason
+
+sw = sweep(
+    ["python3", "-B", "app.py"],
+    upstream=upstream,
+    fault_kinds=("statement_timeout",),
+    reset_sql="TRUNCATE items;",
+)
+assert sw.ok, f"{sw.fault}: {sw.reason}"
+```
+
+`explore()` and `sweep()` return `ExploreResult` / `SweepResult` with `ok=False` on domain failures (valid `--json` output with non-zero exit), and raise `RuntimeError` only on spawn, timeout, or invalid JSON errors.
 
 Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers`.
 
