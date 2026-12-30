@@ -1,0 +1,183 @@
+{
+  "parse_host_port": [
+    {
+      "name": "ipv4",
+      "addr": "127.0.0.1:6432",
+      "ok": true,
+      "host": "127.0.0.1",
+      "port": 6432
+    },
+    {
+      "name": "hostname",
+      "addr": "db.internal:5432",
+      "ok": true,
+      "host": "db.internal",
+      "port": 5432
+    },
+    {
+      "name": "ipv6_bracketed",
+      "addr": "[::1]:6433",
+      "ok": true,
+      "host": "::1",
+      "port": 6433
+    },
+    {
+      "name": "empty",
+      "addr": "",
+      "ok": false
+    },
+    {
+      "name": "missing_port",
+      "addr": "127.0.0.1",
+      "ok": false
+    },
+    {
+      "name": "unbracketed_ipv6",
+      "addr": "::1:6432",
+      "ok": false
+    },
+    {
+      "name": "unclosed_ipv6_bracket",
+      "addr": "[::1:6432",
+      "ok": false
+    },
+    {
+      "name": "ipv6_missing_port",
+      "addr": "[::1]",
+      "ok": false
+    },
+    {
+      "name": "missing_host",
+      "addr": ":6432",
+      "ok": false
+    },
+    {
+      "name": "port_zero",
+      "addr": "127.0.0.1:0",
+      "ok": false
+    },
+    {
+      "name": "port_overflow",
+      "addr": "127.0.0.1:65536",
+      "ok": false
+    },
+    {
+      "name": "port_non_numeric",
+      "addr": "127.0.0.1:pg",
+      "ok": false
+    }
+  ],
+  "rewrite_endpoint": [
+    {
+      "name": "ipv4_userinfo_encoded_password_and_query",
+      "url": "postgres://alice:p%40ss%3Aword@127.0.0.1:5439/app?sslmode=disable&connect_timeout=5",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:7",
+      "ok": true,
+      "expected": "postgres://alice:p%40ss%3Aword@127.0.0.1:6432/app?sslmode=disable&connect_timeout=5&application_name=pgsim:7"
+    },
+    {
+      "name": "ipv6_source_missing_port_and_ipv6_target",
+      "url": "postgresql://postgres@[::1]/postgres?sslmode=disable",
+      "host": "::1",
+      "port": 6433,
+      "app_name": "pgsim:2",
+      "ok": true,
+      "expected": "postgresql://postgres@[::1]:6433/postgres?sslmode=disable&application_name=pgsim:2"
+    },
+    {
+      "name": "hostname_missing_port_preserves_options",
+      "url": "postgres://appuser@db.example.local/mydb?options=-c%20search_path%3Dpublic",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:4",
+      "ok": true,
+      "expected": "postgres://appuser@127.0.0.1:6432/mydb?options=-c%20search_path%3Dpublic&application_name=pgsim:4"
+    },
+    {
+      "name": "replaces_duplicate_application_name",
+      "url": "postgres://postgres@localhost:5432/db?application_name=old&sslmode=disable&application_name=dup",
+      "host": "127.0.0.1",
+      "port": 7000,
+      "app_name": "pgsim:3",
+      "ok": true,
+      "expected": "postgres://postgres@127.0.0.1:7000/db?sslmode=disable&application_name=pgsim:3"
+    },
+    {
+      "name": "preserves_fragment_without_query",
+      "url": "postgres://postgres@127.0.0.1:5432/db#frag",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": true,
+      "expected": "postgres://postgres@127.0.0.1:6432/db?application_name=pgsim:1#frag"
+    },
+    {
+      "name": "preserves_fragment_with_query",
+      "url": "postgres://postgres@127.0.0.1:5432/db?sslmode=disable&application_name=old#frag",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": true,
+      "expected": "postgres://postgres@127.0.0.1:6432/db?sslmode=disable&application_name=pgsim:1#frag"
+    },
+    {
+      "name": "percent_encodes_app_name_special_chars",
+      "url": "postgres://postgres@127.0.0.1:5432/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "a b:c~d-e_f.g!h'i(j)k*l=m,n",
+      "ok": true,
+      "expected": "postgres://postgres@127.0.0.1:6432/db?application_name=a%20b:c~d-e_f.g%21h%27i%28j%29k%2Al%3Dm%2Cn"
+    },
+    {
+      "name": "invalid_scheme",
+      "url": "http://127.0.0.1:5432/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    },
+    {
+      "name": "invalid_unbracketed_ipv6",
+      "url": "postgres://2001:db8::1/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    },
+    {
+      "name": "invalid_unclosed_ipv6",
+      "url": "postgres://[::1/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    },
+    {
+      "name": "invalid_port_out_of_range",
+      "url": "postgres://127.0.0.1:99999/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    },
+    {
+      "name": "invalid_missing_host",
+      "url": "postgres:///db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    },
+    {
+      "name": "invalid_trailing_after_ipv6",
+      "url": "postgres://[::1]junk/db",
+      "host": "127.0.0.1",
+      "port": 6432,
+      "app_name": "pgsim:1",
+      "ok": false
+    }
+  ]
+}

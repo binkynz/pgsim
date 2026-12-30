@@ -1,0 +1,55 @@
+{
+  "name": "@pgsim/sdk",
+  "version": "0.1.0-dev",
+  "description": "Zero-dependency TypeScript SDK for pgsim deterministic PostgreSQL simulation",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/binkynz/pgsim.git",
+    "directory": "sdks/typescript"
+  },
+  "homepage": "https://github.com/binkynz/pgsim#readme",
+  "bugs": {
+    "url": "https://github.com/binkynz/pgsim/issues"
+  },
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "simulation",
+    "testing",
+    "deterministic"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node scripts/fix-dts-extensions.mjs",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "typecheck:dist": "tsc -p tsconfig.dist.json",
+    "prepack": "npm run build",
+    "test": "node --experimental-strip-types --test test/sdk.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "license": "MIT OR Apache-2.0"
+}

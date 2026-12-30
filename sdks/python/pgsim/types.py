@@ -1,0 +1,487 @@
+"""Frozen, slotted proof-carrying value types for the ``pgsim`` Python SDK."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final, Literal
+from urllib.parse import quote
+
+APP_NAME_PREFIX: Final[str] = "pgsim:"
+DEFAULT_POSTGRES_PORT: Final[int] = 5432
+MAX_CHECKPOINT_LABEL_BYTES: Final[int] = 128
+MAX_WORKER_ID: Final[int] = 0xFFFF_FFFF
+MIN_TCP_PORT: Final[int] = 1
+MAX_TCP_PORT: Final[int] = 65535
+_MAX_ASCII_CONTROL_BYTE: Final[int] = 0x1F
+_DEL_CONTROL_BYTE: Final[int] = 0x7F
+_APP_NAME_SAFE_CHARS: Final[str] = ":-_.~"
+_ASCII_WHITESPACE: Final[str] = " \t\r\n\f\v"
+
+__all__ = [
+    "APP_NAME_PREFIX",
+    "ActiveWorkers",
+    "CheckpointLabel",
+    "ChoiceDomain",
+    "DEFAULT_POSTGRES_PORT",
+    "HarnessEnv",
+    "HostPort",
+    "MAX_CHECKPOINT_LABEL_BYTES",
+    "MAX_TCP_PORT",
+    "MAX_WORKER_ID",
+    "MIN_TCP_PORT",
+    "PostgresEndpoint",
+    "WorkerId",
+]
+
+
+def _validate_non_bool_int(raw: object, name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{name} must be an integer, got {raw!r}")
+    return raw
+
+
+def _parse_strict_uint_str(raw: str, name: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"invalid {name} {raw!r}")
+    return int(raw)
+
+
+def _parse_port_str(raw: str, context: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"invalid TCP port {raw!r} in {context!r}")
+    port = int(raw)
+    if port < MIN_TCP_PORT or port > MAX_TCP_PORT:
+        raise ValueError(f"TCP port out of range ({port}) in {context!r}")
+    return port
+
+
+def _normalize_host(host: str, context: str) -> str:
+    if not isinstance(host, str) or not host:
+        raise ValueError(f"invalid host in {context!r}: must be a non-empty string")
+    normalized = host
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if not normalized:
+        raise ValueError(f"invalid host in {context!r}: must be a non-empty string")
+    if "[" in normalized or "]" in normalized:
+        raise ValueError(f"invalid host in {context!r}: unmatched IPv6 bracket")
+    return normalized
+
+
+def _parse_url_host_port(host_port: str, original_url: str) -> HostPort:
+    if host_port.startswith("["):
+        closing = host_port.find("]")
+        if closing == -1:
+            raise ValueError(f"invalid postgres URL {original_url!r}: unclosed IPv6 bracket")
+        host = host_port[1:closing]
+        after = host_port[closing + 1 :]
+        if after == "":
+            port = DEFAULT_POSTGRES_PORT
+        elif after.startswith(":"):
+            port = _parse_port_str(after[1:], original_url)
+        else:
+            raise ValueError(
+                f"invalid postgres URL {original_url!r}: unexpected characters after IPv6 host"
+            )
+    elif ":" in host_port:
+        host, port_str = host_port.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"invalid postgres URL {original_url!r}: IPv6 host must be bracketed")
+        port = _parse_port_str(port_str, original_url)
+    else:
+        host = host_port
+        port = DEFAULT_POSTGRES_PORT
+
+    if not host:
+        raise ValueError(f"invalid postgres URL {original_url!r}: missing host")
+
+    return HostPort(host=host, port=port)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerId:
+    """Validated unsigned 32-bit logical worker identifier (``0..=4294967295``)."""
+
+    value: int
+
+    def __post_init__(self) -> None:
+        checked = _validate_non_bool_int(self.value, "worker_id")
+        if checked < 0 or checked > MAX_WORKER_ID:
+            raise ValueError(f"worker_id must be in 0..={MAX_WORKER_ID}, got {checked}")
+
+    @classmethod
+    def parse(cls, raw: int | str) -> WorkerId:
+        """Parse an integer or strict ASCII decimal string into a :class:`WorkerId`."""
+        if isinstance(raw, str):
+            value = _parse_strict_uint_str(raw, "worker_id")
+        else:
+            value = _validate_non_bool_int(raw, "worker_id")
+        return cls(value)
+
+    @classmethod
+    def coerce(cls, raw: WorkerId | int) -> WorkerId:
+        """Return ``raw`` if already a :class:`WorkerId`, otherwise parse it."""
+        if isinstance(raw, WorkerId):
+            return raw
+        return cls.parse(raw)
+
+    @property
+    def application_name(self) -> str:
+        """Canonical PostgreSQL ``application_name`` for this worker."""
+        return f"{APP_NAME_PREFIX}{self.value}"
+
+
+@dataclass(frozen=True, slots=True)
+class ChoiceDomain:
+    """Validated positive cardinality for a deterministic ``choose`` operation."""
+
+    length: int
+
+    def __post_init__(self) -> None:
+        checked = _validate_non_bool_int(self.length, "domain_len")
+        if checked < 1:
+            raise ValueError(f"domain_len must be >= 1, got {checked}")
+
+    @classmethod
+    def parse(cls, raw: int) -> ChoiceDomain:
+        """Validate and construct a :class:`ChoiceDomain` from a positive non-bool integer."""
+        return cls(_validate_non_bool_int(raw, "domain_len"))
+
+    @classmethod
+    def coerce(cls, raw: ChoiceDomain | int) -> ChoiceDomain:
+        """Return ``raw`` if already a :class:`ChoiceDomain`, otherwise parse it."""
+        if isinstance(raw, ChoiceDomain):
+            return raw
+        return cls.parse(raw)
+
+    @classmethod
+    def from_range(cls, start: int, stop: int) -> tuple[int, ChoiceDomain]:
+        """Validate a half-open integer range ``[start, stop)`` and return ``(start, domain)``."""
+        checked_start = _validate_non_bool_int(start, "start")
+        checked_stop = _validate_non_bool_int(stop, "stop")
+        if checked_stop <= checked_start:
+            raise ValueError(
+                f"any_range requires stop > start, got [{checked_start}, {checked_stop})"
+            )
+        return checked_start, cls(checked_stop - checked_start)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointLabel:
+    """Validated non-secret developer checkpoint label (1..=128 UTF-8 bytes, no controls)."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.value, str):
+            raise ValueError(
+                f"checkpoint label must be a str, got {type(self.value).__name__}"
+            )
+        if not self.value:
+            raise ValueError("checkpoint label must not be empty")
+        encoded = self.value.encode("utf-8")
+        if len(encoded) > MAX_CHECKPOINT_LABEL_BYTES:
+            raise ValueError(
+                f"checkpoint label exceeds {MAX_CHECKPOINT_LABEL_BYTES} UTF-8 bytes "
+                f"({len(encoded)})"
+            )
+        if any(b <= _MAX_ASCII_CONTROL_BYTE or b == _DEL_CONTROL_BYTE for b in encoded):
+            raise ValueError("checkpoint label must not contain ASCII control characters")
+
+    @classmethod
+    def parse(cls, raw: str) -> CheckpointLabel:
+        """Validate ``raw`` and construct a :class:`CheckpointLabel`."""
+        return cls(raw)
+
+    @classmethod
+    def coerce(cls, raw: CheckpointLabel | str) -> CheckpointLabel:
+        """Return ``raw`` if already a :class:`CheckpointLabel`, otherwise parse it."""
+        if isinstance(raw, CheckpointLabel):
+            return raw
+        return cls.parse(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class HostPort:
+    """Validated TCP endpoint with normalized unbracketed host and port in ``1..=65535``."""
+
+    host: str
+    port: int
+
+    def __post_init__(self) -> None:
+        normalized = _normalize_host(self.host, f"{self.host}:{self.port}")
+        object.__setattr__(self, "host", normalized)
+        checked_port = _validate_non_bool_int(self.port, "port")
+        if checked_port < MIN_TCP_PORT or checked_port > MAX_TCP_PORT:
+            raise ValueError(
+                f"TCP port must be in {MIN_TCP_PORT}..={MAX_TCP_PORT}, got {checked_port}"
+            )
+
+    @classmethod
+    def parse(cls, addr: str) -> HostPort:
+        """Parse an IPv4/hostname ``host:port`` or bracketed IPv6 ``[host]:port`` string."""
+        if not isinstance(addr, str) or not addr:
+            raise ValueError("socket address must not be empty")
+
+        if addr.startswith("["):
+            closing = addr.find("]")
+            if closing == -1:
+                raise ValueError(f"invalid socket address {addr!r}: unclosed IPv6 bracket")
+            host = addr[1:closing]
+            after = addr[closing + 1 :]
+            if not after.startswith(":"):
+                raise ValueError(f"invalid socket address {addr!r}: missing port")
+            port = _parse_port_str(after[1:], addr)
+        else:
+            if ":" not in addr:
+                raise ValueError(f"invalid socket address {addr!r}: missing port")
+            host, port_str = addr.rsplit(":", 1)
+            if ":" in host:
+                raise ValueError(f"invalid socket address {addr!r}: IPv6 host must be bracketed")
+            port = _parse_port_str(port_str, addr)
+
+        if not host:
+            raise ValueError(f"invalid socket address {addr!r}: missing host")
+
+        return cls(host=host, port=port)
+
+    @classmethod
+    def coerce(cls, raw: HostPort | str) -> HostPort:
+        """Return ``raw`` if already a :class:`HostPort`, otherwise parse it."""
+        if isinstance(raw, HostPort):
+            return raw
+        return cls.parse(raw)
+
+    def format_authority(self) -> str:
+        """Format as ``host:port``, bracketing IPv6 literals without re-validating."""
+        if ":" in self.host:
+            return f"[{self.host}]:{self.port}"
+        return f"{self.host}:{self.port}"
+
+
+@dataclass(frozen=True, slots=True)
+class PostgresEndpoint:
+    """Parsed ``postgres://`` or ``postgresql://`` connection URL."""
+
+    scheme: Literal["postgres", "postgresql"]
+    userinfo: str | None
+    endpoint: HostPort
+    path: str
+    query_params: tuple[str, ...]
+    fragment: str | None
+
+    def __post_init__(self) -> None:
+        if self.scheme not in ("postgres", "postgresql"):
+            raise ValueError(
+                f"invalid postgres URL scheme {self.scheme!r}: expected 'postgres' or 'postgresql'"
+            )
+        if not isinstance(self.endpoint, HostPort):
+            raise ValueError(f"endpoint must be a HostPort, got {self.endpoint!r}")
+        if self.userinfo is not None and not isinstance(self.userinfo, str):
+            raise ValueError(f"userinfo must be str or None, got {self.userinfo!r}")
+        if not isinstance(self.path, str) or (self.path and not self.path.startswith("/")):
+            raise ValueError(f"path must be empty or start with '/', got {self.path!r}")
+        if not isinstance(self.query_params, tuple) or not all(
+            isinstance(param, str) for param in self.query_params
+        ):
+            raise ValueError("query_params must be a tuple of strings")
+        if self.fragment is not None and not isinstance(self.fragment, str):
+            raise ValueError(f"fragment must be str or None, got {self.fragment!r}")
+
+    @classmethod
+    def parse(cls, url: str) -> PostgresEndpoint:
+        """Parse and validate a ``postgres://`` or ``postgresql://`` connection URL."""
+        if not isinstance(url, str):
+            raise ValueError(f"postgres URL must be a str, got {type(url).__name__}")
+        scheme: Literal["postgres", "postgresql"]
+        if url.startswith("postgres://"):
+            scheme = "postgres"
+            rest = url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            scheme = "postgresql"
+            rest = url[len("postgresql://") :]
+        else:
+            raise ValueError(
+                f"invalid postgres URL {url!r}: expected postgres:// or postgresql:// scheme"
+            )
+
+        if "#" in rest:
+            before_fragment, fragment = rest.split("#", 1)
+        else:
+            before_fragment, fragment = rest, None
+
+        if "?" in before_fragment:
+            before_query, query = before_fragment.split("?", 1)
+        else:
+            before_query, query = before_fragment, None
+
+        if "/" in before_query:
+            authority, path_rest = before_query.split("/", 1)
+            path = f"/{path_rest}"
+        else:
+            authority, path = before_query, ""
+
+        if "@" in authority:
+            userinfo, host_port = authority.rsplit("@", 1)
+        else:
+            userinfo, host_port = None, authority
+
+        endpoint = _parse_url_host_port(host_port, url)
+        params = tuple(pair for pair in query.split("&") if pair) if query is not None else ()
+
+        return cls(
+            scheme=scheme,
+            userinfo=userinfo,
+            endpoint=endpoint,
+            path=path,
+            query_params=params,
+            fragment=fragment,
+        )
+
+    @classmethod
+    def coerce(cls, raw: PostgresEndpoint | str) -> PostgresEndpoint:
+        """Return ``raw`` if already a :class:`PostgresEndpoint`, otherwise parse it."""
+        if isinstance(raw, PostgresEndpoint):
+            return raw
+        return cls.parse(raw)
+
+    def with_target(self, target: HostPort, app_name: str) -> PostgresEndpoint:
+        """Return a copy targeting ``target`` with ``application_name`` set to ``app_name``."""
+        if not isinstance(target, HostPort):
+            raise ValueError(f"target must be a HostPort, got {target!r}")
+        if not isinstance(app_name, str):
+            raise ValueError(f"app_name must be a str, got {type(app_name).__name__}")
+
+        kept = [
+            pair for pair in self.query_params if pair.split("=", 1)[0] != "application_name"
+        ]
+        encoded_app_name = quote(app_name, safe=_APP_NAME_SAFE_CHARS)
+        kept.append(f"application_name={encoded_app_name}")
+
+        return PostgresEndpoint(
+            scheme=self.scheme,
+            userinfo=self.userinfo,
+            endpoint=target,
+            path=self.path,
+            query_params=tuple(kept),
+            fragment=self.fragment,
+        )
+
+    def to_url(self) -> str:
+        """Serialize this endpoint back to a ``postgres://`` or ``postgresql://`` URL string."""
+        prefix = f"{self.scheme}://"
+        if self.userinfo is not None:
+            prefix += f"{self.userinfo}@"
+
+        rebuilt = f"{prefix}{self.endpoint.format_authority()}{self.path}"
+        if self.query_params:
+            rebuilt += f"?{'&'.join(self.query_params)}"
+        if self.fragment is not None:
+            rebuilt += f"#{self.fragment}"
+        return rebuilt
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveWorkers:
+    """Parsed ``PGSIM_WORKERS`` filter where ``subset=None`` means all workers are active."""
+
+    subset: frozenset[WorkerId] | None
+
+    def __post_init__(self) -> None:
+        if self.subset is None:
+            return
+        if not isinstance(self.subset, frozenset) or not all(
+            isinstance(wid, WorkerId) for wid in self.subset
+        ):
+            raise ValueError("ActiveWorkers.subset must be a frozenset[WorkerId] or None")
+        if len(self.subset) == 0:
+            raise ValueError("ActiveWorkers.subset must not be empty when specified")
+
+    @classmethod
+    def parse(cls, raw: str | None) -> ActiveWorkers:
+        """Parse ``PGSIM_WORKERS`` matching ``spec/vectors/env-parse.json``."""
+        if raw is None:
+            return cls(None)
+        if not isinstance(raw, str):
+            raise ValueError(f"PGSIM_WORKERS must be a str or None, got {type(raw).__name__}")
+        if not raw.strip(_ASCII_WHITESPACE):
+            raise ValueError("PGSIM_WORKERS must not be empty or whitespace-only")
+
+        workers: set[WorkerId] = set()
+        for part in raw.split(","):
+            token = part.strip(_ASCII_WHITESPACE)
+            if not token or not token.isascii() or not token.isdigit():
+                raise ValueError(f"invalid worker id {part!r} in PGSIM_WORKERS={raw!r}")
+            try:
+                workers.add(WorkerId.parse(token))
+            except ValueError as exc:
+                raise ValueError(
+                    f"worker id out of range ({token}) in PGSIM_WORKERS={raw!r}"
+                ) from exc
+
+        return cls(frozenset(workers))
+
+    def includes(self, wid: WorkerId) -> bool:
+        """Return ``True`` when ``wid`` is active under this filter."""
+        if self.subset is None:
+            return True
+        return wid in self.subset
+
+    @property
+    def is_all(self) -> bool:
+        """Return ``True`` when no worker subset restriction is active."""
+        return self.subset is None
+
+
+def _require_env(env: Mapping[str, str], key: str) -> str:
+    value = env.get(key)
+    if not value:
+        raise ValueError(f"missing required environment variable {key}")
+    return value
+
+
+def _parse_run_index(env: Mapping[str, str]) -> int:
+    raw = env.get("PGSIM_RUN_INDEX", "0")
+    return _parse_strict_uint_str(raw, "PGSIM_RUN_INDEX")
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessEnv:
+    """Validated bundle of ``PGSIM_*`` environment variables for harness runs."""
+
+    rpc_addr: HostPort
+    proxy_addr: HostPort
+    upstream_url: PostgresEndpoint
+    proxy_url: PostgresEndpoint
+    run_index: int
+    phase: str
+    active_workers: ActiveWorkers
+
+    def __post_init__(self) -> None:
+        checked_index = _validate_non_bool_int(self.run_index, "run_index")
+        if checked_index < 0:
+            raise ValueError(f"run_index must be >= 0, got {checked_index}")
+
+    @classmethod
+    def from_mapping(cls, env: Mapping[str, str] | None = None) -> HarnessEnv:
+        """Parse and eagerly validate ``PGSIM_*`` variables from ``env`` (or ``os.environ``)."""
+        source = os.environ if env is None else env
+        rpc_addr = HostPort.parse(_require_env(source, "PGSIM_RPC_ADDR"))
+        proxy_addr = HostPort.parse(_require_env(source, "PGSIM_PROXY_ADDR"))
+        upstream_url = PostgresEndpoint.parse(_require_env(source, "PGSIM_UPSTREAM_URL"))
+        raw_proxy_url = source.get("PGSIM_PROXY_URL")
+        proxy_url = PostgresEndpoint.parse(raw_proxy_url) if raw_proxy_url else upstream_url
+        run_index = _parse_run_index(source)
+        phase = source.get("PGSIM_PHASE", "")
+        active_workers = ActiveWorkers.parse(source.get("PGSIM_WORKERS"))
+        return cls(
+            rpc_addr=rpc_addr,
+            proxy_addr=proxy_addr,
+            upstream_url=upstream_url,
+            proxy_url=proxy_url,
+            run_index=run_index,
+            phase=phase,
+            active_workers=active_workers,
+        )

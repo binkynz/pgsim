@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgsim"
+version = "0.1.0-dev"
+description = "Zero-dependency Python SDK for pgsim deterministic PostgreSQL simulation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+keywords = ["postgres", "postgresql", "simulation", "testing", "deterministic"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/binkynz/pgsim"
+Repository = "https://github.com/binkynz/pgsim"
+Issues = "https://github.com/binkynz/pgsim/issues"
+
+[project.optional-dependencies]
+bin = ["pgsim-bin==0.1.0-dev"]
+psycopg = ["psycopg[binary]>=3.2"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pgsim*"]
+
+[tool.setuptools.package-data]
+pgsim = ["py.typed"]

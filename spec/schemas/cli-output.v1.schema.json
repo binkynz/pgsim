@@ -1,0 +1,556 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/binkynz/pgsim/spec/schemas/cli-output.v1.schema.json",
+  "title": "pgsim CLI JSON / NDJSON Output v1",
+  "description": "Canonical schema_version=1 envelopes emitted by crates/pgsim-cli/src/output.rs.",
+  "oneOf": [
+    { "$ref": "#/$defs/commandEnvelope" },
+    { "$ref": "#/$defs/errorEnvelope" },
+    { "$ref": "#/$defs/serverEventEnvelope" }
+  ],
+  "$defs": {
+    "errorDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" }
+      }
+    },
+    "nextCommands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inspect", "replay", "shrink"],
+      "properties": {
+        "inspect": { "type": "string" },
+        "replay": { "type": "string" },
+        "shrink": { "type": "string" }
+      }
+    },
+    "isolationLevel": {
+      "type": "string",
+      "enum": ["ReadUncommitted", "ReadCommitted", "RepeatableRead", "Serializable"]
+    },
+    "siteKind": {
+      "type": "string",
+      "enum": ["ExecutableQuery", "CommitBoundary", "AutocommitDml"]
+    },
+    "faultKind": {
+      "type": "string",
+      "enum": [
+        "AmbiguousCommit",
+        "SerializationFailure",
+        "DeadlockDetected",
+        "LockNotAvailable",
+        "StatementTimeout",
+        "ReadOnlyTransaction",
+        "Disconnect"
+      ]
+    },
+    "scheduledFault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker", "site_index", "kind"],
+      "properties": {
+        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "site_index": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/faultKind" }
+      }
+    },
+    "faultSite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker", "index", "kind"],
+      "properties": {
+        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "index": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/siteKind" },
+        "sql_fingerprint": { "type": "integer", "minimum": 0 },
+        "isolation": { "$ref": "#/$defs/isolationLevel" }
+      }
+    },
+    "triggeredFault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker", "site_index", "kind"],
+      "properties": {
+        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "site_index": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/faultKind" },
+        "site_kind": { "$ref": "#/$defs/siteKind" },
+        "sql_fingerprint": { "type": "integer", "minimum": 0 },
+        "isolation": { "$ref": "#/$defs/isolationLevel" }
+      }
+    },
+    "choiceDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "worker", "domain", "value"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "domain": { "type": "integer", "minimum": 1 },
+        "value": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "waitCycle": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+    },
+    "eventDivergence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Modified"],
+          "properties": {
+            "Modified": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["index", "left", "right"],
+              "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "left": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" },
+                "right": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["LeftExtra"],
+          "properties": {
+            "LeftExtra": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["index", "event"],
+              "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "event": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["RightExtra"],
+          "properties": {
+            "RightExtra": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["index", "event"],
+              "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "event": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "traceDiff": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Identical"],
+          "properties": {
+            "Identical": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["event_count"],
+              "properties": {
+                "event_count": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Different"],
+          "properties": {
+            "Different": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "seed_diff",
+                "mode_diff",
+                "workers_diff",
+                "faults_diff",
+                "left_event_count",
+                "right_event_count",
+                "first_event_divergence"
+              ],
+              "properties": {
+                "seed_diff": {
+                  "oneOf": [
+                    { "type": "null" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["left", "right"],
+                      "properties": {
+                        "left": { "type": "integer", "minimum": 0 },
+                        "right": { "type": "integer", "minimum": 0 }
+                      }
+                    }
+                  ]
+                },
+                "mode_diff": {
+                  "oneOf": [
+                    { "type": "null" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["left", "right"],
+                      "properties": {
+                        "left": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" },
+                        "right": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" }
+                      }
+                    }
+                  ]
+                },
+                "workers_diff": {
+                  "oneOf": [
+                    { "type": "null" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["left", "right"],
+                      "properties": {
+                        "left": {
+                          "type": "array",
+                          "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+                        },
+                        "right": {
+                          "type": "array",
+                          "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "faults_diff": {
+                  "oneOf": [
+                    { "type": "null" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["left", "right"],
+                      "properties": {
+                        "left": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+                        "right": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } }
+                      }
+                    }
+                  ]
+                },
+                "left_event_count": { "type": "integer", "minimum": 0 },
+                "right_event_count": { "type": "integer", "minimum": 0 },
+                "first_event_divergence": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/eventDivergence" }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "evolutionInput": {
+      "type": "object",
+      "required": [
+        "seed",
+        "max_preemptions",
+        "yield_budget",
+        "faults",
+        "choice_prefix",
+        "preemption_overrides"
+      ],
+      "properties": {
+        "seed": { "type": "integer", "minimum": 0 },
+        "max_preemptions": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "yield_budget": { "type": "integer", "minimum": 1 },
+        "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+        "choice_prefix": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "preemption_overrides": {
+          "type": "object",
+          "propertyNames": { "pattern": "^(0|[1-9][0-9]*)$" },
+          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+        }
+      }
+    },
+    "commandEnvelope": {
+      "type": "object",
+      "required": ["schema_version", "command", "outcome", "duration_ms"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "command": {
+          "type": "string",
+          "enum": ["doctor", "inspect", "diff", "sweep", "shrink", "explore", "fuzz"]
+        },
+        "outcome": { "type": "string", "minLength": 1 },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "harness_stdout_tail": { "type": "string" },
+        "harness_stderr_tail": { "type": "string" },
+        "harness_exit_code": { "type": "integer" },
+        "next_commands": { "$ref": "#/$defs/nextCommands" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "command": { "const": "doctor" } } },
+          "then": {
+            "required": ["healthy", "detected_isolation", "checks"],
+            "properties": {
+              "healthy": { "type": "boolean" },
+              "detected_isolation": { "$ref": "#/$defs/isolationLevel" },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "status", "detail"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pass", "warn", "fail", "unknown"] },
+                    "detail": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "inspect" } } },
+          "then": {
+            "required": ["format_version", "seed", "mode", "workers", "faults", "events"],
+            "properties": {
+              "format_version": { "const": 1 },
+              "seed": { "type": "integer", "minimum": 0 },
+              "mode": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" },
+              "workers": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              },
+              "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+              "events": {
+                "type": "array",
+                "items": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "diff" } } },
+          "then": {
+            "required": ["diff"],
+            "properties": {
+              "diff": { "$ref": "#/$defs/traceDiff" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "sweep" } } },
+          "then": {
+            "required": [
+              "status",
+              "faults_tested",
+              "observed_site_count",
+              "faults_fired",
+              "deadlocks",
+              "coverage_features"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["all_passed", "baseline_failed", "failure_found"]
+              },
+              "faults_tested": { "type": "integer", "minimum": 0 },
+              "reason": { "type": "string" },
+              "fault": { "$ref": "#/$defs/scheduledFault" },
+              "triggered_fault": { "$ref": "#/$defs/triggeredFault" },
+              "trace_out": { "type": "string" },
+              "observed_site_count": { "type": "integer", "minimum": 0 },
+              "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
+              "coverage_features": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "shrink" } } },
+          "then": {
+            "required": [
+              "reproduced",
+              "initial_size",
+              "final_size",
+              "evaluations",
+              "workers",
+              "faults",
+              "preemptions",
+              "choices"
+            ],
+            "properties": {
+              "reproduced": { "type": "boolean" },
+              "initial_size": { "type": "integer", "minimum": 0 },
+              "final_size": { "type": "integer", "minimum": 0 },
+              "evaluations": { "type": "integer", "minimum": 0 },
+              "workers": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              },
+              "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+              "preemptions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["step", "next_worker"],
+                  "properties": {
+                    "step": { "type": "integer", "minimum": 0 },
+                    "next_worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+                  }
+                }
+              },
+              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
+              "trace_out": { "type": "string" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "explore" } } },
+          "then": {
+            "required": [
+              "status",
+              "runs_executed",
+              "choices",
+              "observed_site_count",
+              "deadlocks",
+              "coverage_features"
+            ],
+            "properties": {
+              "status": { "type": "string", "enum": ["all_passed", "failure_found"] },
+              "runs_executed": { "type": "integer", "minimum": 0 },
+              "pruned_branches": { "type": "integer", "minimum": 0 },
+              "diverged_branches": { "type": "integer", "minimum": 0 },
+              "run_index": { "type": "integer", "minimum": 0 },
+              "reason": { "type": "string" },
+              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
+              "trace_out": { "type": "string" },
+              "observed_site_count": { "type": "integer", "minimum": 0 },
+              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
+              "coverage_features": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "command": { "const": "fuzz" } } },
+          "then": {
+            "required": [
+              "status",
+              "runs_executed",
+              "runs_attempted",
+              "total_features",
+              "observed_site_count",
+              "faults_fired",
+              "deadlocks",
+              "choices"
+            ],
+            "properties": {
+              "status": { "type": "string", "enum": ["all_passed", "failure_found"] },
+              "runs_executed": { "type": "integer", "minimum": 0 },
+              "runs_attempted": { "type": "integer", "minimum": 0 },
+              "corpus_size": { "type": "integer", "minimum": 0 },
+              "total_features": { "type": "integer", "minimum": 0 },
+              "run_index": { "type": "integer", "minimum": 0 },
+              "reason": { "type": "string" },
+              "input": { "$ref": "#/$defs/evolutionInput" },
+              "trace_out": { "type": "string" },
+              "observed_site_count": { "type": "integer", "minimum": 0 },
+              "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
+              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } }
+            }
+          }
+        }
+      ]
+    },
+    "errorEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "command", "outcome", "error"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "outcome": { "const": "error" },
+        "error": { "$ref": "#/$defs/errorDetail" }
+      }
+    },
+    "serverEventEnvelope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "event",
+            "protocol_version",
+            "pgsim_version",
+            "proxy_listen",
+            "rpc_listen"
+          ],
+          "properties": {
+            "schema_version": { "const": 1 },
+            "event": { "const": "ready" },
+            "protocol_version": { "type": "integer", "minimum": 0 },
+            "pgsim_version": { "type": "string" },
+            "proxy_listen": { "type": "string" },
+            "rpc_listen": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "event",
+            "trace",
+            "observed_sites",
+            "faults_fired",
+            "deadlocks",
+            "choices",
+            "coverage_features",
+            "duration_ms"
+          ],
+          "properties": {
+            "schema_version": { "const": 1 },
+            "event": { "const": "completed" },
+            "trace": { "$ref": "./trace.v1.schema.json" },
+            "observed_sites": { "type": "array", "items": { "$ref": "#/$defs/faultSite" } },
+            "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
+            "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
+            "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
+            "coverage_features": { "type": "integer", "minimum": 0 },
+            "duration_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "event", "error"],
+          "properties": {
+            "schema_version": { "const": 1 },
+            "event": { "const": "error" },
+            "error": { "$ref": "#/$defs/errorDetail" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,121 @@
+{
+  "protocol_version": 1,
+  "requests": [
+    {
+      "name": "hello",
+      "payload": {
+        "op": "hello",
+        "protocol_version": 1,
+        "sdk": "python",
+        "sdk_version": "0.1.0-dev"
+      }
+    },
+    {
+      "name": "hello_minimal",
+      "payload": {
+        "op": "hello",
+        "protocol_version": 1,
+        "sdk": null,
+        "sdk_version": null
+      }
+    },
+    {
+      "name": "register",
+      "payload": {
+        "op": "register",
+        "worker": 1
+      }
+    },
+    {
+      "name": "checkpoint",
+      "payload": {
+        "op": "checkpoint",
+        "worker": 1,
+        "label": "after_begin"
+      }
+    },
+    {
+      "name": "parked",
+      "payload": {
+        "op": "parked",
+        "worker": 1
+      }
+    },
+    {
+      "name": "unparked",
+      "payload": {
+        "op": "unparked",
+        "worker": 1
+      }
+    },
+    {
+      "name": "done",
+      "payload": {
+        "op": "done",
+        "worker": 1
+      }
+    },
+    {
+      "name": "choose",
+      "payload": {
+        "op": "choose",
+        "worker": 1,
+        "domain_len": 4
+      }
+    },
+    {
+      "name": "status",
+      "payload": {
+        "op": "status"
+      }
+    },
+    {
+      "name": "shutdown",
+      "payload": {
+        "op": "shutdown"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "name": "hello",
+      "payload": {
+        "status": "hello",
+        "protocol_version": 1,
+        "pgsim_version": "0.1.0-dev",
+        "capabilities": ["checkpoint", "reset_sql", "replay"]
+      }
+    },
+    {
+      "name": "ok",
+      "payload": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "choice",
+      "payload": {
+        "status": "choice",
+        "value": 2
+      }
+    },
+    {
+      "name": "status",
+      "payload": {
+        "status": "status",
+        "workers": {
+          "1": "runnable",
+          "2": "done"
+        },
+        "step": 14
+      }
+    },
+    {
+      "name": "error",
+      "payload": {
+        "status": "error",
+        "message": "unsupported control RPC protocol_version 999 (expected 1)"
+      }
+    }
+  ]
+}

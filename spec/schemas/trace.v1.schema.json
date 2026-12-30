@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/binkynz/pgsim/spec/schemas/trace.v1.schema.json",
+  "title": "pgsim .trace v1 Format",
+  "description": "Validated redacted simulation trace emitted and accepted by crates/pgsim-core/src/trace.rs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "seed", "mode", "workers", "faults", "events"],
+  "properties": {
+    "format_version": { "const": 1 },
+    "seed": { "type": "integer", "minimum": 0 },
+    "mode": { "$ref": "#/$defs/explorationMode" },
+    "workers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/workerId" },
+      "uniqueItems": true
+    },
+    "faults": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/scheduledFault" }
+    },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/traceEvent" }
+    }
+  },
+  "$defs": {
+    "workerId": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "stepIndex": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "siteIndex": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "explorationMode": {
+      "type": "string",
+      "enum": [
+        "ExhaustiveFaults",
+        "BoundedExhaustive",
+        "Pct",
+        "CoverageGuided",
+        "Scripted"
+      ]
+    },
+    "faultKind": {
+      "type": "string",
+      "enum": [
+        "AmbiguousCommit",
+        "SerializationFailure",
+        "DeadlockDetected",
+        "LockNotAvailable",
+        "StatementTimeout",
+        "ReadOnlyTransaction",
+        "Disconnect"
+      ]
+    },
+    "scheduledFault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker", "site_index", "kind"],
+      "properties": {
+        "worker": { "$ref": "#/$defs/workerId" },
+        "site_index": { "$ref": "#/$defs/siteIndex" },
+        "kind": { "$ref": "#/$defs/faultKind" }
+      }
+    },
+    "rowCountBucket": {
+      "type": "string",
+      "enum": ["Zero", "One", "Many"]
+    },
+    "commandBucket": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["Begin", "Commit", "Rollback", "Savepoint", "Release", "Other"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "Insert": { "$ref": "#/$defs/rowCountBucket" },
+            "Update": { "$ref": "#/$defs/rowCountBucket" },
+            "Delete": { "$ref": "#/$defs/rowCountBucket" },
+            "Merge": { "$ref": "#/$defs/rowCountBucket" },
+            "Select": { "$ref": "#/$defs/rowCountBucket" },
+            "Copy": { "$ref": "#/$defs/rowCountBucket" }
+          }
+        }
+      ]
+    },
+    "txStatus": {
+      "type": "string",
+      "enum": ["Idle", "InTransaction", "Failed"]
+    },
+    "sqlState": {
+      "type": "string",
+      "pattern": "^[0-9A-Z]{5}$"
+    },
+    "stepMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/commandBucket" }
+        },
+        "tx_status": { "$ref": "#/$defs/txStatus" },
+        "sqlstate": { "$ref": "#/$defs/sqlState" },
+        "sql_fingerprint": { "type": "integer", "minimum": 0 },
+        "blocked_by": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/workerId" }
+        }
+      }
+    },
+    "checkpointLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+      "description": "Validated non-secret developer tag; UTF-8 byte length must be <= 128."
+    },
+    "traceEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Step"],
+          "properties": {
+            "Step": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "worker"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "worker": { "$ref": "#/$defs/workerId" },
+                "meta": {
+                  "oneOf": [
+                    { "$ref": "#/$defs/stepMetadata" },
+                    { "type": "null" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Checkpoint"],
+          "properties": {
+            "Checkpoint": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "worker", "label"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "worker": { "$ref": "#/$defs/workerId" },
+                "label": { "$ref": "#/$defs/checkpointLabel" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["FaultInjected"],
+          "properties": {
+            "FaultInjected": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "worker", "site_index", "kind"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "worker": { "$ref": "#/$defs/workerId" },
+                "site_index": { "$ref": "#/$defs/siteIndex" },
+                "kind": { "$ref": "#/$defs/faultKind" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["WakeupObserved"],
+          "properties": {
+            "WakeupObserved": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "worker"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "worker": { "$ref": "#/$defs/workerId" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["DeadlockObserved"],
+          "properties": {
+            "DeadlockObserved": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "cycle"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "cycle": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "$ref": "#/$defs/workerId" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["TeardownCompleted"],
+          "properties": {
+            "TeardownCompleted": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "worker"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "worker": { "$ref": "#/$defs/workerId" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ChoiceMade"],
+          "properties": {
+            "ChoiceMade": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["step", "index", "worker", "domain_len", "value"],
+              "properties": {
+                "step": { "$ref": "#/$defs/stepIndex" },
+                "index": { "type": "integer", "minimum": 0 },
+                "worker": { "$ref": "#/$defs/workerId" },
+                "domain_len": { "type": "integer", "minimum": 1 },
+                "value": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

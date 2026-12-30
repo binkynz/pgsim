@@ -1,0 +1,2221 @@
+package pgsim
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const helperModeEnv = "PGSIM_GO_HELPER_MODE"
+
+func TestMain(m *testing.M) {
+	if mode := os.Getenv(helperModeEnv); mode != "" {
+		os.Exit(runHelperSidecar(mode, os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+func runHelperSidecar(mode string, args []string) int {
+	switch mode {
+	case "wedged_rpc":
+		rpcAddr := os.Getenv("PGSIM_GO_HELPER_RPC_ADDR")
+		fmt.Printf(`{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:1","rpc_listen":%q}`+"\n", rpcAddr)
+		time.Sleep(30 * time.Second)
+		return 0
+
+	case "stdout_line":
+		fmt.Println(os.Getenv("PGSIM_GO_HELPER_LINE"))
+		time.Sleep(5 * time.Second)
+		return 0
+
+	case "stderr_exit":
+		fmt.Fprintln(os.Stderr, "startup-boom-line")
+		return 1
+
+	case "record_args":
+		outPath := os.Getenv("PGSIM_GO_HELPER_ARGS_FILE")
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		if err := os.WriteFile(outPath, encoded, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		return 1
+
+	case "bad_proto":
+		fmt.Println(`{"schema_version":1,"event":"ready","protocol_version":9,"pgsim_version":"9.9.9","proxy_listen":"127.0.0.1:1","rpc_listen":"127.0.0.1:2"}`)
+		time.Sleep(5 * time.Second)
+		return 0
+
+	case "error_event_pre_ready":
+		fmt.Println(`{"schema_version":1,"event":"error","error":{"code":"upstream_unreachable","message":"connection refused"}}`)
+		time.Sleep(5 * time.Second)
+		return 0
+
+	case "error_event_mid_flight":
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		defer ln.Close()
+
+		fmt.Printf(`{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:6432","rpc_listen":%q}`+"\n", ln.Addr().String())
+		_ = os.Stdout.Sync()
+
+		conn, err := ln.Accept()
+		if err != nil {
+			return 1
+		}
+		defer conn.Close()
+
+		// Read one request and emit an error event instead of replying.
+		scanner := bufio.NewScanner(conn)
+		if scanner.Scan() {
+			fmt.Println(`{"schema_version":1,"event":"error","error":{"code":"mid_flight_fail","message":"boom mid flight"}}`)
+			_ = os.Stdout.Sync()
+		}
+		time.Sleep(10 * time.Second)
+		return 0
+
+	case "mock_ok", "error_event_post_ready":
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		defer ln.Close()
+
+		fmt.Printf(`{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:6432","rpc_listen":%q}`+"\n", ln.Addr().String())
+		_ = os.Stdout.Sync()
+
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return 1
+			}
+			shutdown := handleHelperRPCConn(conn)
+			_ = conn.Close()
+			if shutdown {
+				break
+			}
+		}
+
+		if mode == "error_event_post_ready" {
+			fmt.Println(`{"schema_version":1,"event":"error","error":{"code":"runtime_fail","message":"boom after ready"}}`)
+			return 0
+		}
+
+		if custom := os.Getenv("PGSIM_GO_HELPER_COMPLETED_LINE"); custom != "" {
+			fmt.Println(custom)
+		} else {
+			fmt.Println(`{"schema_version":1,"event":"completed","trace":{"format_version":1},"observed_sites":[],"faults_fired":[],"deadlocks":[[1,2]],"choices":[],"coverage_features":3,"duration_ms":42}`)
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
+		return 2
+	}
+}
+
+func handleHelperRPCConn(conn net.Conn) bool {
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		var req typedMockRequest
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			return false
+		}
+		_, _ = conn.Write([]byte(`{"status":"ok"}` + "\n"))
+		if req.Op == "shutdown" {
+			return true
+		}
+	}
+	return false
+}
+
+func testExecutable(t testing.TB) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return exe
+}
+
+func mustParseEndpoint(t testing.TB, raw string) Endpoint {
+	t.Helper()
+	ep, err := ParseEndpoint(raw)
+	if err != nil {
+		t.Fatalf("ParseEndpoint(%q): %v", raw, err)
+	}
+	return ep
+}
+
+func mustParseHostPort(t testing.TB, raw string) HostPort {
+	t.Helper()
+	hp, err := ParseHostPort(raw)
+	if err != nil {
+		t.Fatalf("ParseHostPort(%q): %v", raw, err)
+	}
+	return hp
+}
+
+func mustParseLabel(t testing.TB, raw string) CheckpointLabel {
+	t.Helper()
+	label, err := ParseCheckpointLabel(raw)
+	if err != nil {
+		t.Fatalf("ParseCheckpointLabel(%q): %v", raw, err)
+	}
+	return label
+}
+
+func mustNewDomain(t testing.TB, n int) ChoiceDomain {
+	t.Helper()
+	d, err := NewChoiceDomain(n)
+	if err != nil {
+		t.Fatalf("NewChoiceDomain(%d): %v", n, err)
+	}
+	return d
+}
+
+type typedMockRequest struct {
+	Op              string    `json:"op"`
+	ProtocolVersion *uint32   `json:"protocol_version,omitempty"`
+	SDK             *string   `json:"sdk,omitempty"`
+	SDKVersion      *string   `json:"sdk_version,omitempty"`
+	Worker          *WorkerID `json:"worker,omitempty"`
+	Label           *string   `json:"label,omitempty"`
+	DomainLen       *int      `json:"domain_len,omitempty"`
+	Raw             []byte    `json:"-"`
+}
+
+type mockRPCServer struct {
+	listener net.Listener
+	mu       sync.Mutex
+	requests []typedMockRequest
+	wg       sync.WaitGroup
+}
+
+func startMockRPCServer(t *testing.T, handler func(req typedMockRequest) any) *mockRPCServer {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock rpc: %v", err)
+	}
+	srv := &mockRPCServer{listener: ln}
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srv.wg.Add(1)
+			go func(c net.Conn) {
+				defer srv.wg.Done()
+				defer c.Close()
+				scanner := bufio.NewScanner(c)
+				for scanner.Scan() {
+					line := bytes.TrimSpace(scanner.Bytes())
+					if len(line) == 0 {
+						continue
+					}
+					var req typedMockRequest
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					req.Raw = bytes.Clone(line)
+					srv.mu.Lock()
+					srv.requests = append(srv.requests, req)
+					srv.mu.Unlock()
+					resp := handler(req)
+					if resp == nil {
+						continue
+					}
+					var out []byte
+					if raw, ok := resp.(json.RawMessage); ok {
+						out = bytes.Clone(raw)
+					} else {
+						out, err = json.Marshal(resp)
+						if err != nil {
+							return
+						}
+					}
+					out = append(out, '\n')
+					if _, err := c.Write(out); err != nil {
+						return
+					}
+					if req.Op == "shutdown" {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return srv
+}
+
+func (s *mockRPCServer) addr() HostPort {
+	hp, err := ParseHostPort(s.listener.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	return hp
+}
+
+func (s *mockRPCServer) ops() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.requests))
+	for _, r := range s.requests {
+		out = append(out, r.Op)
+	}
+	return out
+}
+
+func (s *mockRPCServer) rawRequests() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]byte, len(s.requests))
+	for i, r := range s.requests {
+		out[i] = bytes.Clone(r.Raw)
+	}
+	return out
+}
+
+func (s *mockRPCServer) close() {
+	_ = s.listener.Close()
+	s.wg.Wait()
+}
+
+func TestHostPortParsingAndRoundTrip(t *testing.T) {
+	var zero HostPort
+	if !zero.IsZero() || zero.String() != "" {
+		t.Fatalf("zero HostPort mismatch: isZero=%v str=%q", zero.IsZero(), zero.String())
+	}
+
+	hp := mustParseHostPort(t, "127.0.0.1:6432")
+	if hp.Host() != "127.0.0.1" || hp.Port() != 6432 || hp.String() != "127.0.0.1:6432" || hp.IsZero() {
+		t.Fatalf("unexpected ipv4 HostPort: %+v", hp)
+	}
+
+	hpV6 := mustParseHostPort(t, "[::1]:6433")
+	if hpV6.Host() != "::1" || hpV6.Port() != 6433 || hpV6.String() != "[::1]:6433" {
+		t.Fatalf("unexpected ipv6 HostPort: %+v", hpV6)
+	}
+
+	bracketed, err := NewHostPort("[::1]", 7000)
+	if err != nil || bracketed.String() != "[::1]:7000" {
+		t.Fatalf("NewHostPort([::1], 7000) = (%q, %v)", bracketed, err)
+	}
+
+	for _, bad := range []string{"", "127.0.0.1", "::1:6432", "[::1:6432", "[::1]", ":6432", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:pg"} {
+		if _, err := ParseHostPort(bad); !errors.Is(err, ErrInvalidHostPort) {
+			t.Errorf("ParseHostPort(%q) err = %v, want ErrInvalidHostPort", bad, err)
+		}
+	}
+	for _, tc := range []struct {
+		host string
+		port int
+	}{
+		{"", 5432},
+		{"[]", 5432},
+		{"127.0.0.1", 0},
+		{"127.0.0.1", 65536},
+	} {
+		if _, err := NewHostPort(tc.host, tc.port); !errors.Is(err, ErrInvalidHostPort) {
+			t.Errorf("NewHostPort(%q, %d) err = %v, want ErrInvalidHostPort", tc.host, tc.port, err)
+		}
+	}
+}
+
+func TestEndpointParsingAndRewrite(t *testing.T) {
+	var zero Endpoint
+	if !zero.IsZero() || zero.String() != "" {
+		t.Fatalf("zero Endpoint mismatch: isZero=%v str=%q", zero.IsZero(), zero.String())
+	}
+
+	orig := mustParseEndpoint(t, "postgres://alice:p%40ss%3Aword@127.0.0.1:5439/app?sslmode=disable&application_name=old#frag")
+	if orig.HostPort().String() != "127.0.0.1:5439" {
+		t.Fatalf("orig.HostPort = %q, want 127.0.0.1:5439", orig.HostPort())
+	}
+	if orig.String() != "postgres://alice:p%40ss%3Aword@127.0.0.1:5439/app?sslmode=disable&application_name=old#frag" {
+		t.Fatalf("roundtrip mismatch: %q", orig.String())
+	}
+
+	rewritten := orig.Rewrite(mustParseHostPort(t, "127.0.0.1:6432"), "pgsim:7")
+	want := "postgres://alice:p%40ss%3Aword@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:7#frag"
+	if rewritten.String() != want {
+		t.Fatalf("rewritten = %q, want %q", rewritten.String(), want)
+	}
+	// Ensure original Endpoint was not mutated.
+	if orig.HostPort().Port() != 5439 || !strings.Contains(orig.String(), "application_name=old") {
+		t.Fatalf("orig mutated after Rewrite: %q", orig.String())
+	}
+
+	defaultPort := mustParseEndpoint(t, "postgresql://postgres@[::1]/postgres")
+	if defaultPort.HostPort().String() != "[::1]:5432" {
+		t.Fatalf("default port mismatch: %q", defaultPort.HostPort())
+	}
+
+	for _, bad := range []string{
+		"http://127.0.0.1:5432/db",
+		"postgres://2001:db8::1/db",
+		"postgres://[::1/db",
+		"postgres://127.0.0.1:99999/db",
+		"postgres:///db",
+	} {
+		if _, err := ParseEndpoint(bad); !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("ParseEndpoint(%q) err = %v, want ErrInvalidEndpoint", bad, err)
+		}
+		if _, err := RewriteEndpointWithAppName(bad, "127.0.0.1", 6432, "pgsim:1"); !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("RewriteEndpointWithAppName(%q) err = %v, want ErrInvalidEndpoint", bad, err)
+		}
+	}
+}
+
+func TestSpecVectorURLRewrite(t *testing.T) {
+	rawURL, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "url-rewrite.json"))
+	if err != nil {
+		t.Fatalf("read url-rewrite.json: %v", err)
+	}
+	var urlDoc struct {
+		ParseHostPort []struct {
+			Name string `json:"name"`
+			Addr string `json:"addr"`
+			OK   bool   `json:"ok"`
+			Host string `json:"host"`
+			Port int    `json:"port"`
+		} `json:"parse_host_port"`
+		RewriteEndpoint []struct {
+			Name     string `json:"name"`
+			URL      string `json:"url"`
+			Host     string `json:"host"`
+			Port     int    `json:"port"`
+			AppName  string `json:"app_name"`
+			OK       bool   `json:"ok"`
+			Expected string `json:"expected"`
+		} `json:"rewrite_endpoint"`
+	}
+	if err := json.Unmarshal(rawURL, &urlDoc); err != nil {
+		t.Fatalf("unmarshal url-rewrite.json: %v", err)
+	}
+
+	for _, c := range urlDoc.ParseHostPort {
+		hp, err := ParseHostPort(c.Addr)
+		if c.OK {
+			if err != nil || hp.Host() != c.Host || hp.Port() != c.Port {
+				t.Errorf("parse_host_port/%s: got (%+v, %v), want (%q, %d, nil)", c.Name, hp, err, c.Host, c.Port)
+			}
+		} else if !errors.Is(err, ErrInvalidHostPort) {
+			t.Errorf("parse_host_port/%s: err = %v, want ErrInvalidHostPort", c.Name, err)
+		}
+	}
+
+	for _, c := range urlDoc.RewriteEndpoint {
+		got, err := RewriteEndpointWithAppName(c.URL, c.Host, c.Port, c.AppName)
+		if c.OK {
+			if err != nil || got != c.Expected {
+				t.Errorf("rewrite_endpoint/%s: got (%q, %v), want (%q, nil)", c.Name, got, err, c.Expected)
+			}
+		} else if !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("rewrite_endpoint/%s: err = %v, want ErrInvalidEndpoint", c.Name, err)
+		}
+	}
+}
+
+func TestSpecVectorEnvParse(t *testing.T) {
+	rawEnv, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "env-parse.json"))
+	if err != nil {
+		t.Fatalf("read env-parse.json: %v", err)
+	}
+	var envDoc struct {
+		PgsimWorkers []struct {
+			Name    string     `json:"name"`
+			Raw     *string    `json:"raw"`
+			OK      bool       `json:"ok"`
+			Workers []WorkerID `json:"workers"`
+		} `json:"pgsim_workers"`
+	}
+	if err := json.Unmarshal(rawEnv, &envDoc); err != nil {
+		t.Fatalf("unmarshal env-parse.json: %v", err)
+	}
+
+	for _, c := range envDoc.PgsimWorkers {
+		lookup := func(key string) (string, bool) {
+			if key == "PGSIM_WORKERS" && c.Raw != nil {
+				return *c.Raw, true
+			}
+			return "", false
+		}
+		filter, err := ParseWorkerFilterEnv(lookup)
+		if !c.OK {
+			if !errors.Is(err, ErrInvalidEnv) {
+				t.Errorf("env-parse/%s: err = %v, want ErrInvalidEnv", c.Name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("env-parse/%s: unexpected error: %v", c.Name, err)
+			continue
+		}
+		if c.Workers == nil {
+			if !filter.IsAll() || filter.IDs() != nil || !filter.Allows(42) {
+				t.Errorf("env-parse/%s: expected IsAll=true", c.Name)
+			}
+			continue
+		}
+		if filter.IsAll() {
+			t.Errorf("env-parse/%s: expected IsAll=false", c.Name)
+			continue
+		}
+		ids := filter.IDs()
+		if !reflect.DeepEqual(ids, c.Workers) {
+			t.Errorf("env-parse/%s: got %v, want %v", c.Name, ids, c.Workers)
+		}
+		// Verify IDs returns a defensive copy.
+		if len(ids) > 0 {
+			ids[0] = 999999
+			if filter.IDs()[0] == 999999 {
+				t.Errorf("env-parse/%s: IDs() did not return defensive copy", c.Name)
+			}
+		}
+	}
+}
+
+func TestSpecVectorRPCFraming(t *testing.T) {
+	rawRPC, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "rpc-framing.json"))
+	if err != nil {
+		t.Fatalf("read rpc-framing.json: %v", err)
+	}
+	var rpcDoc struct {
+		ProtocolVersion uint32 `json:"protocol_version"`
+		Requests        []struct {
+			Name    string          `json:"name"`
+			Payload json.RawMessage `json:"payload"`
+		} `json:"requests"`
+		Responses []struct {
+			Name    string          `json:"name"`
+			Payload json.RawMessage `json:"payload"`
+		} `json:"responses"`
+	}
+	if err := json.Unmarshal(rawRPC, &rpcDoc); err != nil {
+		t.Fatalf("unmarshal rpc-framing.json: %v", err)
+	}
+	if rpcDoc.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("rpc-framing protocol_version = %d, want %d", rpcDoc.ProtocolVersion, ProtocolVersion)
+	}
+
+	respByName := make(map[string]json.RawMessage, len(rpcDoc.Responses))
+	for _, entry := range rpcDoc.Responses {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, entry.Payload); err != nil {
+			t.Fatalf("compact response %s: %v", entry.Name, err)
+		}
+		respByName[entry.Name] = compact.Bytes()
+	}
+
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		switch req.Op {
+		case "hello":
+			if req.SDK == nil {
+				return respByName["error"]
+			}
+			return respByName["hello"]
+		case "choose":
+			return respByName["choice"]
+		case "status":
+			return respByName["status"]
+		default:
+			return respByName["ok"]
+		}
+	})
+	defer srv.close()
+
+	ctx := context.Background()
+	rpc, err := DialControlRPC(ctx, srv.addr())
+	if err != nil {
+		t.Fatalf("DialControlRPC: %v", err)
+	}
+	defer rpc.Close()
+
+	wantRaw := make([]map[string]any, 0, len(rpcDoc.Requests))
+	for _, entry := range rpcDoc.Requests {
+		var wantObj map[string]any
+		if err := json.Unmarshal(entry.Payload, &wantObj); err != nil {
+			t.Fatalf("unmarshal want payload %s: %v", entry.Name, err)
+		}
+		wantRaw = append(wantRaw, wantObj)
+
+		var req typedMockRequest
+		if err := json.Unmarshal(entry.Payload, &req); err != nil {
+			t.Fatalf("unmarshal request vector %s: %v", entry.Name, err)
+		}
+		switch entry.Name {
+		case "hello":
+			hello, err := rpc.Hello(ctx, *req.SDK, *req.SDKVersion)
+			if err != nil || hello.ProtocolVersion != ProtocolVersion || hello.PgsimVersion != "0.1.0-dev" {
+				t.Fatalf("rpc vector hello = (%+v, %v)", hello, err)
+			}
+		case "hello_minimal":
+			_, err := rpc.Hello(ctx, "", "")
+			var rpcErr *ControlRPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Op != "hello" || rpcErr.Status != "error" || !strings.Contains(rpcErr.Message, "999") {
+				t.Fatalf("rpc vector hello_minimal err = %v", err)
+			}
+		case "register":
+			if err := rpc.Register(ctx, *req.Worker); err != nil {
+				t.Fatalf("rpc vector register: %v", err)
+			}
+		case "checkpoint":
+			if err := rpc.Checkpoint(ctx, *req.Worker, mustParseLabel(t, *req.Label)); err != nil {
+				t.Fatalf("rpc vector checkpoint: %v", err)
+			}
+		case "parked":
+			if err := rpc.Parked(ctx, *req.Worker); err != nil {
+				t.Fatalf("rpc vector parked: %v", err)
+			}
+		case "unparked":
+			if err := rpc.Unparked(ctx, *req.Worker); err != nil {
+				t.Fatalf("rpc vector unparked: %v", err)
+			}
+		case "done":
+			if err := rpc.Done(ctx, *req.Worker); err != nil {
+				t.Fatalf("rpc vector done: %v", err)
+			}
+		case "choose":
+			got, err := rpc.Choose(ctx, *req.Worker, mustNewDomain(t, *req.DomainLen))
+			if err != nil || got != 2 {
+				t.Fatalf("rpc vector choose = (%d, %v), want (2, nil)", got, err)
+			}
+		case "status":
+			st, err := rpc.Status(ctx)
+			if err != nil || st.Step != 14 || st.Workers[1] != WorkerStateRunnable || st.Workers[2] != WorkerStateDone {
+				t.Fatalf("rpc vector status = (%+v, %v)", st, err)
+			}
+		case "shutdown":
+			if err := rpc.Shutdown(ctx); err != nil {
+				t.Fatalf("rpc vector shutdown: %v", err)
+			}
+		default:
+			t.Fatalf("unhandled rpc-framing request vector %q", entry.Name)
+		}
+	}
+
+	rawReqs := srv.rawRequests()
+	if len(rawReqs) != len(wantRaw) {
+		t.Fatalf("got %d requests, want %d", len(rawReqs), len(wantRaw))
+	}
+	for i, raw := range rawReqs {
+		var gotObj map[string]any
+		if err := json.Unmarshal(raw, &gotObj); err != nil {
+			t.Fatalf("unmarshal got[%d]: %v", i, err)
+		}
+		if !reflect.DeepEqual(gotObj, wantRaw[i]) {
+			t.Fatalf("request[%d] = %#v, want %#v", i, gotObj, wantRaw[i])
+		}
+	}
+}
+
+func TestWorkerIDAndFilterTypes(t *testing.T) {
+	id, err := ParseWorkerID("4294967295")
+	if err != nil || id != math.MaxUint32 || id.ApplicationName() != "pgsim:4294967295" || id.String() != "4294967295" {
+		t.Fatalf("ParseWorkerID max u32 = (%v, %v)", id, err)
+	}
+	for _, bad := range []string{"", " 1", "1 ", "+1", "-1", "w1", "4294967296"} {
+		if _, err := ParseWorkerID(bad); !errors.Is(err, ErrInvalidWorkerID) {
+			t.Errorf("ParseWorkerID(%q) err = %v, want ErrInvalidWorkerID", bad, err)
+		}
+	}
+	if _, err := ParseWorkerFilter("1, w2"); !errors.Is(err, ErrInvalidEnv) || !errors.Is(err, ErrInvalidWorkerID) {
+		t.Errorf("ParseWorkerFilter err = %v, want ErrInvalidEnv + ErrInvalidWorkerID", err)
+	}
+}
+
+func TestHarnessEnvParsing(t *testing.T) {
+	envMap := map[string]string{
+		"PGSIM_RPC_ADDR":     "127.0.0.1:9001",
+		"PGSIM_PROXY_ADDR":   "127.0.0.1:6432",
+		"PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+		"PGSIM_RUN_INDEX":    "2",
+		"PGSIM_PHASE":        "shrink",
+		"PGSIM_WORKERS":      "3, 1",
+	}
+	env, err := ParseHarnessEnv(func(k string) (string, bool) {
+		v, ok := envMap[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("ParseHarnessEnv: %v", err)
+	}
+	if env.RPCAddr().String() != "127.0.0.1:9001" || env.ProxyAddr().String() != "127.0.0.1:6432" {
+		t.Fatalf("unexpected addrs: %s / %s", env.RPCAddr(), env.ProxyAddr())
+	}
+	if env.UpstreamURL().String() != "postgres://postgres@127.0.0.1:5432/db" || env.ProxyURL().String() != env.UpstreamURL().String() {
+		t.Fatalf("unexpected urls: %s / %s", env.UpstreamURL(), env.ProxyURL())
+	}
+	if env.RunIndex() != 2 || env.Phase() != "shrink" || !reflect.DeepEqual(env.Workers().IDs(), []WorkerID{1, 3}) {
+		t.Fatalf("unexpected metadata: idx=%d phase=%q workers=%v", env.RunIndex(), env.Phase(), env.Workers().IDs())
+	}
+
+	for _, badIdx := range []string{"", "+1", "-1", "1_0", " 1"} {
+		badEnv := map[string]string{
+			"PGSIM_RPC_ADDR":     "127.0.0.1:9001",
+			"PGSIM_PROXY_ADDR":   "127.0.0.1:6432",
+			"PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+			"PGSIM_RUN_INDEX":    badIdx,
+		}
+		if _, err := ParseHarnessEnv(func(k string) (string, bool) {
+			v, ok := badEnv[k]
+			return v, ok
+		}); !errors.Is(err, ErrInvalidEnv) {
+			t.Errorf("PGSIM_RUN_INDEX=%q err = %v, want ErrInvalidEnv", badIdx, err)
+		}
+	}
+
+	if _, err := ParseHarnessEnv(func(k string) (string, bool) {
+		return "", false
+	}); !errors.Is(err, ErrInvalidEnv) {
+		t.Fatalf("missing env err = %v, want ErrInvalidEnv", err)
+	}
+}
+
+func TestEnumValidation(t *testing.T) {
+	for _, valid := range []FaultPolicy{FaultPolicyStrict, FaultPolicyPermissive} {
+		got, err := ParseFaultPolicy(valid.String())
+		if err != nil || got != valid || !got.Valid() {
+			t.Errorf("ParseFaultPolicy(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	if _, err := ParseFaultPolicy("loose"); err == nil {
+		t.Error("expected error for invalid FaultPolicy")
+	}
+
+	for _, valid := range []DivergenceMode{DivergenceStrict, DivergenceFallback} {
+		got, err := ParseDivergenceMode(valid.String())
+		if err != nil || got != valid || !got.Valid() {
+			t.Errorf("ParseDivergenceMode(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	if _, err := ParseDivergenceMode("ignore"); err == nil {
+		t.Error("expected error for invalid DivergenceMode")
+	}
+
+	for _, valid := range []WorkerState{
+		WorkerStateRunnable,
+		WorkerStateInFlight,
+		WorkerStateBlocked,
+		WorkerStateParked,
+		WorkerStateTerminating,
+		WorkerStateDone,
+	} {
+		got, err := ParseWorkerState(valid.String())
+		if err != nil || got != valid || !got.Valid() {
+			t.Errorf("ParseWorkerState(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	if _, err := ParseWorkerState("mystery"); err == nil {
+		t.Error("expected error for invalid WorkerState")
+	}
+}
+
+func TestCheckpointLabelAndChoiceDomain(t *testing.T) {
+	label := mustParseLabel(t, "after_begin")
+	if label.String() != "after_begin" || label.IsZero() {
+		t.Fatalf("unexpected label: %+v", label)
+	}
+	for _, bad := range []string{"", "a\nb", "a\x00b", "a\x7fb", strings.Repeat("x", MaxCheckpointLabelBytes+1)} {
+		if _, err := ParseCheckpointLabel(bad); !errors.Is(err, ErrInvalidCheckpointLabel) {
+			t.Errorf("ParseCheckpointLabel(%q) err = %v, want ErrInvalidCheckpointLabel", bad, err)
+		}
+	}
+
+	if _, err := NewChoiceDomain(0); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Errorf("NewChoiceDomain(0) err = %v, want ErrInvalidChoiceDomain", err)
+	}
+	if _, _, err := NewChoiceRange(5, 5); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Errorf("NewChoiceRange(5, 5) err = %v, want ErrInvalidChoiceDomain", err)
+	}
+	if _, _, err := NewChoiceRange(7, 2); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Errorf("NewChoiceRange(7, 2) err = %v, want ErrInvalidChoiceDomain", err)
+	}
+	if _, _, err := NewChoiceRange(math.MinInt, 10); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Errorf("NewChoiceRange overflow err = %v, want ErrInvalidChoiceDomain", err)
+	}
+}
+
+func TestControlRPCRoundtrip(t *testing.T) {
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		switch req.Op {
+		case "choose":
+			if req.DomainLen == nil {
+				return map[string]any{"status": "error", "message": "missing domain_len"}
+			}
+			dlen := *req.DomainLen
+			if dlen == 99 {
+				return map[string]any{"status": "error", "message": "simulated failure"}
+			}
+			return map[string]any{"status": "choice", "value": dlen - 1}
+		case "status":
+			return map[string]any{
+				"status":  "status",
+				"workers": map[string]string{"1": "runnable", "2": "done"},
+				"step":    14,
+			}
+		default:
+			return map[string]any{"status": "ok"}
+		}
+	})
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rpc, err := DialControlRPC(ctx, srv.addr())
+	if err != nil {
+		t.Fatalf("dial rpc: %v", err)
+	}
+	defer rpc.Close()
+
+	if err := rpc.Register(ctx, 1); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := rpc.Parked(ctx, 1); err != nil {
+		t.Fatalf("parked: %v", err)
+	}
+	if err := rpc.Unparked(ctx, 1); err != nil {
+		t.Fatalf("unparked: %v", err)
+	}
+	choice, err := rpc.Choose(ctx, 1, mustNewDomain(t, 3))
+	if err != nil || choice != 2 {
+		t.Fatalf("choose = (%d, %v), want (2, nil)", choice, err)
+	}
+	status, err := rpc.Status(ctx)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status.Step != 14 {
+		t.Fatalf("status.Step = %d, want 14", status.Step)
+	}
+	wantWorkers := map[WorkerID]WorkerState{1: WorkerStateRunnable, 2: WorkerStateDone}
+	if !reflect.DeepEqual(status.Workers, wantWorkers) {
+		t.Fatalf("status.Workers = %v, want %v", status.Workers, wantWorkers)
+	}
+
+	_, err = rpc.Choose(ctx, 1, mustNewDomain(t, 99))
+	var rpcErr *ControlRPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Op != "choose" || rpcErr.Status != "error" || !strings.Contains(rpcErr.Message, "simulated failure") {
+		t.Fatalf("expected ControlRPCError with Status='error' and simulated failure, got %v", err)
+	}
+
+	if err := rpc.Done(ctx, 1); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if err := rpc.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	wantOps := []string{"register", "parked", "unparked", "choose", "status", "choose", "done", "shutdown"}
+	if got := srv.ops(); !reflect.DeepEqual(got, wantOps) {
+		t.Fatalf("ops = %v, want %v", got, wantOps)
+	}
+}
+
+func TestControlRPCProtocolVersionMismatch(t *testing.T) {
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		return map[string]any{
+			"status":           "hello",
+			"protocol_version": 999,
+			"pgsim_version":    "9.9.9",
+			"capabilities":     []string{},
+		}
+	})
+	defer srv.close()
+
+	ctx := context.Background()
+	rpc, err := DialControlRPC(ctx, srv.addr())
+	if err != nil {
+		t.Fatalf("DialControlRPC: %v", err)
+	}
+	defer rpc.Close()
+
+	_, err = rpc.Hello(ctx, "go", SDKVersion)
+	var protoErr *ProtocolVersionError
+	var rpcErr *ControlRPCError
+	if !errors.As(err, &rpcErr) || !errors.As(err, &protoErr) {
+		t.Fatalf("expected ControlRPCError wrapping ProtocolVersionError, got %T: %v", err, err)
+	}
+	if protoErr.ServerVersion != 999 || protoErr.ExpectedVersion != ProtocolVersion || protoErr.Source != "rpc" {
+		t.Fatalf("unexpected ProtocolVersionError: %+v", protoErr)
+	}
+}
+
+func TestControlRPCValidationAndOptions(t *testing.T) {
+	if _, err := DialControlRPC(context.Background(), HostPort{}); !errors.Is(err, ErrInvalidHostPort) {
+		t.Fatalf("zero addr err = %v, want ErrInvalidHostPort", err)
+	}
+	if _, err := DialControlRPC(context.Background(), mustParseHostPort(t, "127.0.0.1:1"), WithRPCMaxLineBytes(0)); err == nil {
+		t.Fatal("expected error for WithRPCMaxLineBytes(0)")
+	}
+	if _, err := DialControlRPC(context.Background(), mustParseHostPort(t, "127.0.0.1:1"), WithRPCTimeout(-time.Second)); err == nil {
+		t.Fatal("expected error for negative WithRPCTimeout")
+	}
+
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		if req.Op == "status" {
+			return map[string]any{
+				"status":  "status",
+				"workers": map[string]string{"1": "invalid_state"},
+				"step":    1,
+			}
+		}
+		return map[string]any{"status": "ok"}
+	})
+	defer srv.close()
+
+	ctx := context.Background()
+	rpc, err := DialControlRPC(ctx, srv.addr(), WithRPCTimeout(time.Second), WithRPCMaxLineBytes(1024*1024))
+	if err != nil {
+		t.Fatalf("DialControlRPC: %v", err)
+	}
+	defer rpc.Close()
+
+	if err := rpc.SetTimeout(-time.Millisecond); err == nil {
+		t.Error("expected error for negative SetTimeout")
+	}
+	if err := rpc.SetMaxLineBytes(0); err == nil {
+		t.Error("expected error for SetMaxLineBytes(0)")
+	}
+	if err := rpc.Checkpoint(ctx, 1, CheckpointLabel{}); !errors.Is(err, ErrInvalidCheckpointLabel) {
+		t.Errorf("zero label err = %v, want ErrInvalidCheckpointLabel", err)
+	}
+	if _, err := rpc.Choose(ctx, 1, ChoiceDomain{}); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Errorf("zero domain err = %v, want ErrInvalidChoiceDomain", err)
+	}
+	if _, err := rpc.Status(ctx); err == nil || !strings.Contains(err.Error(), "invalid worker state") {
+		t.Errorf("invalid status worker state err = %v", err)
+	}
+}
+
+func TestControlRPCPoisonsConnectionOnTimeout(t *testing.T) {
+	calls := 0
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		calls++
+		if calls == 1 {
+			time.Sleep(120 * time.Millisecond)
+			return map[string]any{"status": "choice", "value": 0}
+		}
+		return map[string]any{"status": "choice", "value": 4}
+	})
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rpc, err := DialControlRPC(ctx, srv.addr(), WithRPCTimeout(30*time.Millisecond))
+	if err != nil {
+		t.Fatalf("dial rpc: %v", err)
+	}
+	defer rpc.Close()
+
+	_, err = rpc.Choose(ctx, 1, mustNewDomain(t, 2))
+	var rpcErr *ControlRPCError
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("expected ControlRPCError on timeout, got %T: %v", err, err)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	_ = rpc.SetTimeout(time.Second)
+	_, err = rpc.Choose(ctx, 1, mustNewDomain(t, 5))
+	if !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("expected ErrClientClosed after timeout poisoning, got %v", err)
+	}
+}
+
+func TestControlRPCPoisonsStream(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		maxLineBytes int
+		reply        string
+	}{
+		{name: "bad_json", maxLineBytes: 0, reply: "not-json\n"},
+		{name: "null_json", maxLineBytes: 0, reply: "null\n"},
+		{name: "oversized_line", maxLineBytes: 64, reply: strings.Repeat("x", 128) + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			defer ln.Close()
+
+			go func() {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				_, _ = reader.ReadString('\n')
+				_, _ = conn.Write([]byte(tc.reply))
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var opts []RPCOption
+			if tc.maxLineBytes > 0 {
+				opts = append(opts, WithRPCMaxLineBytes(tc.maxLineBytes))
+			}
+			rpc, err := DialControlRPC(ctx, mustParseHostPort(t, ln.Addr().String()), opts...)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer rpc.Close()
+
+			_, err = rpc.Status(ctx)
+			var rpcErr *ControlRPCError
+			if !errors.As(err, &rpcErr) {
+				t.Fatalf("expected ControlRPCError for %s, got %v", tc.name, err)
+			}
+			_, err = rpc.Status(ctx)
+			if !errors.Is(err, ErrClientClosed) {
+				t.Fatalf("expected ErrClientClosed after %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestControlRPCCancelWithoutDeadlinePoisonsClient(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return map[string]any{"status": "ok"}
+	})
+	defer func() {
+		close(release)
+		srv.close()
+	}()
+
+	rpc, err := DialControlRPC(context.Background(), srv.addr(), WithRPCTimeout(0))
+	if err != nil {
+		t.Fatalf("DialControlRPC: %v", err)
+	}
+	defer rpc.Close()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- rpc.Register(cancelCtx, 1)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("mock server never received request")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case err = <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Register ignored mid-flight context cancellation without deadline")
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatalf("cancellation took too long: %v", time.Since(start))
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
+	}
+
+	_ = rpc.SetTimeout(time.Second)
+	err = rpc.Register(context.Background(), 2)
+	if !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("expected ErrClientClosed after cancellation, got %v", err)
+	}
+}
+
+func TestWorkerHelpersAndValidation(t *testing.T) {
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		if req.Op == "choose" && req.DomainLen != nil {
+			val := 0
+			if *req.DomainLen > 1 {
+				val = 1
+			}
+			return map[string]any{"status": "choice", "value": val}
+		}
+		return map[string]any{"status": "ok"}
+	})
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rpc, err := DialControlRPC(ctx, srv.addr())
+	if err != nil {
+		t.Fatalf("dial rpc: %v", err)
+	}
+	defer rpc.Close()
+
+	noProxy := NewWorker(9, rpc, HostPort{})
+	if _, err := noProxy.ConnectionURL(mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app")); !errors.Is(err, ErrNoProxyEndpoint) {
+		t.Fatalf("noProxy.ConnectionURL err = %v, want ErrNoProxyEndpoint", err)
+	}
+
+	w := NewWorker(5, rpc, mustParseHostPort(t, "127.0.0.1:6432"))
+	if w.ID() != 5 || w.ApplicationName() != "pgsim:5" || w.Proxy().String() != "127.0.0.1:6432" {
+		t.Fatalf("unexpected worker metadata: id=%d app=%q proxy=%q", w.ID(), w.ApplicationName(), w.Proxy())
+	}
+
+	connURL, err := w.ConnectionURL(mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app?sslmode=disable"))
+	if err != nil {
+		t.Fatalf("connection url: %v", err)
+	}
+	wantURL := "postgres://postgres@127.0.0.1:6432/app?sslmode=disable&application_name=pgsim:5"
+	if connURL.String() != wantURL {
+		t.Fatalf("ConnectionURL = %q, want %q", connURL, wantURL)
+	}
+
+	if err := w.Register(ctx); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := w.Checkpoint(ctx, mustParseLabel(t, "cp")); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := w.Parked(ctx); err != nil {
+		t.Fatalf("parked: %v", err)
+	}
+	if err := w.Unparked(ctx); err != nil {
+		t.Fatalf("unparked: %v", err)
+	}
+
+	val, err := w.AnyRange(ctx, 10, 13)
+	if err != nil || val != 11 {
+		t.Fatalf("AnyRange(10, 13) = (%d, %v), want (11, nil)", val, err)
+	}
+	chosen, err := AnyChoice(ctx, w, []string{"alpha", "beta", "gamma"})
+	if err != nil || chosen != "beta" {
+		t.Fatalf("AnyChoice = (%q, %v), want (beta, nil)", chosen, err)
+	}
+	if _, err := w.AnyRange(ctx, 5, 5); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Error("expected ErrInvalidChoiceDomain for empty AnyRange(5, 5)")
+	}
+	if _, err := AnyChoice(ctx, w, []string{}); !errors.Is(err, ErrInvalidChoiceDomain) {
+		t.Error("expected ErrInvalidChoiceDomain for empty AnyChoice")
+	}
+	if err := w.Done(ctx); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+}
+
+func TestHarnessRunWorkersFilteringAndSemantics(t *testing.T) {
+	srv := startMockRPCServer(t, func(req typedMockRequest) any {
+		return map[string]any{"status": "ok"}
+	})
+	defer srv.close()
+
+	ctx := context.Background()
+	envMap := map[string]string{
+		"PGSIM_RPC_ADDR":     srv.addr().String(),
+		"PGSIM_PROXY_ADDR":   "127.0.0.1:6432",
+		"PGSIM_UPSTREAM_URL": "postgres://postgres@127.0.0.1:5432/db",
+		"PGSIM_RUN_INDEX":    "2",
+		"PGSIM_PHASE":        "shrink",
+		"PGSIM_WORKERS":      "1, 3",
+	}
+	h, err := FromEnvWithLookup(ctx, func(k string) (string, bool) {
+		v, ok := envMap[k]
+		return v, ok
+	}, WithRPCTimeout(2*time.Second))
+	if err != nil {
+		t.Fatalf("FromEnvWithLookup: %v", err)
+	}
+	defer h.Close()
+
+	if h.RunIndex() != 2 || h.Phase() != "shrink" || h.ProxyAddr().String() != "127.0.0.1:6432" || h.RPC() == nil {
+		t.Fatalf("unexpected harness getters: idx=%d phase=%q proxy=%q", h.RunIndex(), h.Phase(), h.ProxyAddr())
+	}
+	if h.Worker(1).ID() != 1 || h.Worker(1).Proxy().String() != "127.0.0.1:6432" {
+		t.Fatalf("Harness.Worker(1) mismatch")
+	}
+
+	var mu sync.Mutex
+	seen := []WorkerID{}
+	err = h.RunWorkers(ctx, map[WorkerID]func(context.Context, *Worker) error{
+		1: func(ctx context.Context, w *Worker) error {
+			mu.Lock()
+			seen = append(seen, w.ID())
+			mu.Unlock()
+			return w.Checkpoint(ctx, mustParseLabel(t, "w1_cp"))
+		},
+		2: func(ctx context.Context, w *Worker) error {
+			mu.Lock()
+			seen = append(seen, w.ID())
+			mu.Unlock()
+			return nil
+		},
+		3: func(ctx context.Context, w *Worker) error {
+			mu.Lock()
+			seen = append(seen, w.ID())
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunWorkers: %v", err)
+	}
+	slices.Sort(seen)
+	if !reflect.DeepEqual(seen, []WorkerID{1, 3}) {
+		t.Fatalf("seen workers = %v, want [1 3]", seen)
+	}
+
+	if _, err := DialHarness(ctx, HarnessEnv{}); !errors.Is(err, ErrInvalidEnv) {
+		t.Fatalf("DialHarness zero env err = %v, want ErrInvalidEnv", err)
+	}
+}
+
+func TestSidecarCloseBoundsShutdownTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	sidecar, err := StartSidecar(
+		context.Background(),
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		WithBinary(testExecutable(t)),
+		WithEnv(helperModeEnv+"=wedged_rpc", "PGSIM_GO_HELPER_RPC_ADDR="+ln.Addr().String()),
+		WithStartupTimeout(2*time.Second),
+		WithShutdownTimeout(150*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("start sidecar: %v", err)
+	}
+
+	start := time.Now()
+	_ = sidecar.Close()
+	elapsed := time.Since(start)
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected Close to honor ShutdownTimeout instead of 30s RPC default, took %v", elapsed)
+	}
+}
+
+func TestSidecarRejectsMalformedReadyEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{name: "null", line: "null"},
+		{name: "missing_event", line: "{}"},
+		{name: "number_event", line: `{"event":123}`},
+		{name: "missing_schema_version", line: `{"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:1","rpc_listen":"127.0.0.1:2"}`},
+		{name: "wrong_schema_version", line: `{"schema_version":2,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:1","rpc_listen":"127.0.0.1:2"}`},
+		{name: "bad_proxy_listen", line: `{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"bad","rpc_listen":"127.0.0.1:2"}`},
+		{name: "bad_rpc_listen", line: `{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:1","rpc_listen":"127.0.0.1:0"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			_, err := StartSidecar(
+				context.Background(),
+				mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+				WithBinary(testExecutable(t)),
+				WithEnv(helperModeEnv+"=stdout_line", "PGSIM_GO_HELPER_LINE="+tc.line),
+				WithStartupTimeout(2*time.Second),
+			)
+			elapsed := time.Since(start)
+			var se *SidecarError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected *SidecarError for line %q, got %T: %v", tc.line, err, err)
+			}
+			if elapsed >= 1500*time.Millisecond {
+				t.Fatalf("expected fast failure before startup timeout, took %v (err=%v)", elapsed, err)
+			}
+		})
+	}
+}
+
+func TestSidecarHandlesErrorEvents(t *testing.T) {
+	t.Run("pre_ready", func(t *testing.T) {
+		start := time.Now()
+		_, err := StartSidecar(
+			context.Background(),
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(helperModeEnv+"=error_event_pre_ready"),
+			WithStartupTimeout(2*time.Second),
+		)
+		elapsed := time.Since(start)
+		var se *SidecarError
+		if !errors.As(err, &se) || !strings.Contains(se.Message, "connection refused") {
+			t.Fatalf("expected SidecarError with 'connection refused', got %T: %v", err, err)
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Fatalf("expected fast failure on event=error, took %v", elapsed)
+		}
+	})
+
+	t.Run("post_ready", func(t *testing.T) {
+		sidecar, err := StartSidecar(
+			context.Background(),
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(helperModeEnv+"=error_event_post_ready"),
+			WithStartupTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		closeErr := sidecar.Close()
+		var se *SidecarError
+		if !errors.As(closeErr, &se) || !strings.Contains(se.Message, "boom after ready") {
+			t.Fatalf("expected SidecarError with 'boom after ready' on Close, got %T: %v", closeErr, closeErr)
+		}
+	})
+
+	t.Run("post_ready_mid_flight", func(t *testing.T) {
+		sidecar, err := StartSidecar(
+			context.Background(),
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(helperModeEnv+"=error_event_mid_flight"),
+			WithStartupTimeout(2*time.Second),
+			WithShutdownTimeout(1*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		start := time.Now()
+		_, rpcErr := sidecar.RPC().Status(context.Background())
+		elapsed := time.Since(start)
+		if rpcErr == nil {
+			t.Fatal("expected in-flight RPC error on mid-flight error event")
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("expected mid-flight error event to interrupt RPC promptly, took %v", elapsed)
+		}
+		closeErr := sidecar.Close()
+		var se *SidecarError
+		if !errors.As(closeErr, &se) || !strings.Contains(se.Message, "boom mid flight") {
+			t.Fatalf("expected SidecarError with 'boom mid flight' on Close, got %T: %v", closeErr, closeErr)
+		}
+	})
+}
+
+func TestControlRPCStrictValidationAndCancelableWait(t *testing.T) {
+	// Strict response validation rejects leading-zero worker keys, missing capabilities,
+	// missing error message, and extra fields.
+	badResponses := []string{
+		`{"status":"ok","extra":1}`,
+		`{"status":"hello","protocol_version":1,"pgsim_version":"0.1.0-dev"}`,
+		`{"status":"hello","protocol_version":1,"pgsim_version":"0.1.0-dev","capabilities":[null]}`,
+		`{"status":"status","workers":{"01":"runnable"},"step":0}`,
+		`{"status":"error"}`,
+		`{"status":"error","message":"x","extra":1}`,
+	}
+	for _, raw := range badResponses {
+		t.Run(raw, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			defer ln.Close()
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				sc := bufio.NewScanner(conn)
+				if sc.Scan() {
+					_, _ = conn.Write([]byte(raw + "\n"))
+				}
+			}()
+			client, err := DialControlRPC(context.Background(), mustParseHostPort(t, ln.Addr().String()))
+			if err != nil {
+				t.Fatalf("DialControlRPC: %v", err)
+			}
+			defer client.Close()
+			switch {
+			case strings.Contains(raw, `"status":"hello"`):
+				_, err = client.Hello(context.Background(), "go", SDKVersion)
+			case strings.Contains(raw, `"status":"status"`):
+				_, err = client.Status(context.Background())
+			default:
+				err = client.Register(context.Background(), 1)
+			}
+			if err == nil {
+				t.Fatalf("expected error for invalid response %s", raw)
+			}
+		})
+	}
+
+	// Second caller waiting while first caller is wedged returns promptly when its ctx expires.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		<-release
+	}()
+	client, err := DialControlRPC(
+		context.Background(),
+		mustParseHostPort(t, ln.Addr().String()),
+		WithRPCTimeout(0),
+	)
+	if err != nil {
+		t.Fatalf("DialControlRPC: %v", err)
+	}
+	defer client.Close()
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = client.Status(context.Background())
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = client.Shutdown(waitCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while first RPC wedged, got %v", err)
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatalf("Shutdown blocked too long behind wedged RPC: %v", time.Since(start))
+	}
+	_ = client.Close()
+	<-firstDone
+}
+
+func TestStrictEventAndBracketValidation(t *testing.T) {
+	// CompletedEvent rejects null deadlock entry, non-object array entries, and extra keys.
+	badCompleted := []string{
+		`{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],"faults_fired":[],"deadlocks":[[1,null]],"choices":[],"coverage_features":0,"duration_ms":0}`,
+		`{"schema_version":1,"event":"completed","trace":{},"observed_sites":[123],"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"duration_ms":0}`,
+		`{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],"faults_fired":["bad"],"deadlocks":[],"choices":[],"coverage_features":0,"duration_ms":0}`,
+		`{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],"faults_fired":[],"deadlocks":[],"choices":[null],"coverage_features":0,"duration_ms":0}`,
+		`{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"duration_ms":0,"extra":1}`,
+	}
+	for _, line := range badCompleted {
+		if _, err := parseCompletedEvent([]byte(line)); err == nil {
+			t.Errorf("expected parseCompletedEvent error for %s", line)
+		}
+	}
+
+	// ErrorEvent requires schema_version, non-empty code, string message, and no extra fields.
+	badErrors := []string{
+		`{"event":"error","error":{"code":"x","message":"y"}}`,
+		`{"schema_version":1,"event":"error","error":{"code":"","message":"y"}}`,
+		`{"schema_version":1,"event":"error","error":{"code":"x"}}`,
+		`{"schema_version":1,"event":"error","error":{"code":"x","message":"y","extra":1}}`,
+		`{"schema_version":1,"event":"error","error":{"code":"x","message":"y"},"extra":1}`,
+	}
+	for _, line := range badErrors {
+		se := parseErrorEvent([]byte(line))
+		if !strings.Contains(se.Message, "malformed") && !strings.Contains(se.Message, "unexpected field") {
+			t.Errorf("expected malformed error for %s, got %q", line, se.Message)
+		}
+	}
+
+	// stdoutEventWriter reports oversized line on EOF without trailing newline and records post-ready errors.
+	readyCh := make(chan readyResult, 1)
+	w := &stdoutEventWriter{maxLine: 16, readyCh: readyCh}
+	_, _ = w.Write([]byte(strings.Repeat("a", 32)))
+	w.finish()
+	res := <-readyCh
+	if res.err == nil || !strings.Contains(res.err.Error(), "exceeded 16 bytes") {
+		t.Fatalf("expected oversized EOF error, got %v", res.err)
+	}
+
+	var gotPostReady *SidecarError
+	readyCh2 := make(chan readyResult, 1)
+	w2 := &stdoutEventWriter{
+		maxLine: 1024,
+		readyCh: readyCh2,
+		onError: func(err *SidecarError) { gotPostReady = err },
+	}
+	_, _ = w2.Write([]byte(`{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:1","rpc_listen":"127.0.0.1:2"}` + "\n"))
+	_, _ = w2.Write([]byte("not-json\n"))
+	if gotPostReady == nil {
+		t.Fatal("expected post-ready invalid JSON to trigger onError")
+	}
+
+	// Unmatched/nested IPv6 brackets rejected.
+	for _, bad := range []string{"[::1", "::1]", "[[::1]]"} {
+		if _, err := NewHostPort(bad, 5432); !errors.Is(err, ErrInvalidHostPort) {
+			t.Errorf("NewHostPort(%q) = %v, want ErrInvalidHostPort", bad, err)
+		}
+	}
+	if _, err := ParseHostPort("[a[b]:5432"); !errors.Is(err, ErrInvalidHostPort) {
+		t.Errorf("ParseHostPort nested bracket = %v, want ErrInvalidHostPort", err)
+	}
+}
+
+func TestSidecarDrainsStderrOnEarlyExit(t *testing.T) {
+	_, err := StartSidecar(
+		context.Background(),
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		WithBinary(testExecutable(t)),
+		WithEnv(helperModeEnv+"=stderr_exit"),
+		WithStartupTimeout(2*time.Second),
+	)
+	var se *SidecarError
+	if !errors.As(err, &se) || !strings.Contains(se.Stderr, "startup-boom-line") {
+		t.Fatalf("expected SidecarError with stderr detail, got %T: %v", err, err)
+	}
+}
+
+func TestSidecarProtocolVersionMismatch(t *testing.T) {
+	_, err := StartSidecar(
+		context.Background(),
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		WithBinary(testExecutable(t)),
+		WithEnv(helperModeEnv+"=bad_proto"),
+		WithStartupTimeout(2*time.Second),
+	)
+	var se *SidecarError
+	var protoErr *ProtocolVersionError
+	if !errors.As(err, &se) || !errors.As(err, &protoErr) {
+		t.Fatalf("expected SidecarError wrapping ProtocolVersionError, got %T: %v", err, err)
+	}
+	if protoErr.ServerVersion != 9 || protoErr.ExpectedVersion != ProtocolVersion || protoErr.Source != "sidecar" {
+		t.Fatalf("unexpected ProtocolVersionError: %+v", protoErr)
+	}
+}
+
+func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		sidecar, err := StartSidecar(
+			context.Background(),
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(helperModeEnv+"=mock_ok"),
+			WithStartupTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		// Unregistered Worker returns consistent handle without registering.
+		unreg := sidecar.Worker(7)
+		if unreg.ID() != 7 || unreg.Proxy().String() != "127.0.0.1:6432" {
+			t.Fatalf("unexpected Worker handle: id=%d proxy=%q", unreg.ID(), unreg.Proxy())
+		}
+		// StartWorker explicitly registers with caller ctx.
+		reg, err := sidecar.StartWorker(context.Background(), 1)
+		if err != nil || reg.ID() != 1 {
+			t.Fatalf("StartWorker = (%v, %v)", reg, err)
+		}
+		if err := sidecar.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		ev1, err := sidecar.CompletedEvent()
+		if err != nil || ev1 == nil {
+			t.Fatalf("CompletedEvent = (%v, %v)", ev1, err)
+		}
+		ev2, err := sidecar.CompletedEvent()
+		if err != nil || ev1 != ev2 {
+			t.Fatalf("expected CompletedEvent to return cached pre-parsed event pointer, got %p vs %p (err=%v)", ev1, ev2, err)
+		}
+		if ev1.CoverageFeatures != 3 || ev1.DurationMS != 42 || !reflect.DeepEqual(ev1.Deadlocks, [][]WorkerID{{1, 2}}) {
+			t.Fatalf("unexpected CompletedEvent: %+v", ev1)
+		}
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		sidecar, err := StartSidecar(
+			context.Background(),
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(
+				helperModeEnv+"=mock_ok",
+				`PGSIM_GO_HELPER_COMPLETED_LINE={"schema_version":1,"event":"completed","trace":[],"observed_sites":[],"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"duration_ms":1}`,
+			),
+			WithStartupTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		if err := sidecar.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_, err = sidecar.CompletedEvent()
+		var se *SidecarError
+		if !errors.As(err, &se) || !strings.Contains(se.Message, "trace must be a JSON object") {
+			t.Fatalf("expected SidecarError for malformed completed event, got %T: %v", err, err)
+		}
+	})
+}
+
+func TestSidecarReplayArgs(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args.json")
+	_, err := ReplaySidecar(
+		context.Background(),
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"/tmp/fail.trace",
+		WithBinary(testExecutable(t)),
+		WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+		WithFaultPolicy(FaultPolicyPermissive),
+		WithResetSQL("TRUNCATE t;"),
+		WithDivergence(DivergenceFallback),
+	)
+	if err == nil {
+		t.Fatal("expected ReplaySidecar failure from recorder")
+	}
+
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read argsFile: %v", err)
+	}
+	var got []string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal args: %v", err)
+	}
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{"replay\n/tmp/fail.trace", "--fault-policy\npermissive", "--reset-sql\nTRUNCATE t;", "--divergence\nfallback"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("replay args missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestStartTestSidecar(t *testing.T) {
+	var captured *ProxySidecar
+	t.Run("cleanup_closes_sidecar", func(t *testing.T) {
+		ctx := context.Background()
+		captured = StartTestSidecar(
+			t,
+			ctx,
+			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			WithBinary(testExecutable(t)),
+			WithEnv(helperModeEnv+"=mock_ok"),
+			WithStartupTimeout(2*time.Second),
+		)
+		if captured.ProxyEndpoint().String() != "127.0.0.1:6432" {
+			t.Fatalf("unexpected proxy endpoint: %q", captured.ProxyEndpoint())
+		}
+	})
+
+	if err := captured.RPC().Register(context.Background(), 1); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("expected t.Cleanup to close sidecar RPC, got %v", err)
+	}
+	if _, err := captured.StartWorker(context.Background(), 1); !errors.Is(err, ErrSidecarClosed) {
+		t.Fatalf("expected StartWorker after Close to return ErrSidecarClosed, got %v", err)
+	}
+	ev, err := captured.CompletedEvent()
+	if err != nil || ev == nil {
+		t.Fatalf("expected clean completed event after t.Cleanup, got (%v, %v)", ev, err)
+	}
+}
+
+func TestSidecarCanceledContextBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := StartSidecar(
+		ctx,
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		WithBinary(testExecutable(t)),
+		WithEnv(helperModeEnv+"=mock_ok"),
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled before cmd.Start, got %v", err)
+	}
+}
+
+func TestSidecarOptionValidation(t *testing.T) {
+	ep := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db")
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		opt  ProxyOption
+	}{
+		{"invalid_listen", WithListenAddr("bad")},
+		{"invalid_rpc_listen", WithRPCListenAddr("127.0.0.1:99999")},
+		{"zero_startup_timeout", WithStartupTimeout(0)},
+		{"zero_shutdown_timeout", WithShutdownTimeout(0)},
+		{"zero_max_line_bytes", WithMaxLineBytes(0)},
+		{"zero_yield_budget", WithYieldBudget(0)},
+		{"invalid_fault_policy", WithFaultPolicy(FaultPolicy("bogus"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := StartSidecar(ctx, ep, tc.opt); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	if _, err := ReplaySidecar(ctx, ep, "/tmp/a.trace", WithDivergence(DivergenceMode("bogus"))); err == nil {
+		t.Error("expected error for invalid divergence mode")
+	}
+	if _, err := ReplaySidecar(ctx, ep, ""); err == nil {
+		t.Error("expected error for empty tracePath")
+	}
+	if _, err := StartSidecar(ctx, Endpoint{}); !errors.Is(err, ErrInvalidEndpoint) {
+		t.Errorf("expected ErrInvalidEndpoint for zero upstream")
+	}
+}
+
+func TestLiveProxySidecar(t *testing.T) {
+	binary := os.Getenv("PGSIM_BIN")
+	dbURL := os.Getenv("PGSIM_TEST_DATABASE_URL")
+	if binary == "" || dbURL == "" {
+		t.Skip("PGSIM_BIN and PGSIM_TEST_DATABASE_URL are required for live test")
+	}
+
+	upstream := mustParseEndpoint(t, dbURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sidecar, err := StartSidecar(ctx, upstream,
+		WithBinary(binary),
+		WithSeed(77),
+		WithResetSQL("SELECT 1;"),
+	)
+	if err != nil {
+		t.Fatalf("StartSidecar: %v", err)
+	}
+
+	hello, err := sidecar.RPC().Hello(ctx, "go", SDKVersion)
+	if err != nil {
+		_ = sidecar.Close()
+		t.Fatalf("Hello: %v", err)
+	}
+	if hello.ProtocolVersion != ProtocolVersion {
+		_ = sidecar.Close()
+		t.Fatalf("hello ProtocolVersion = %d, want %d", hello.ProtocolVersion, ProtocolVersion)
+	}
+
+	worker, err := sidecar.StartWorker(ctx, 1)
+	if err != nil {
+		_ = sidecar.Close()
+		t.Fatalf("sidecar.StartWorker: %v", err)
+	}
+	if err := worker.Checkpoint(ctx, mustParseLabel(t, "after_register")); err != nil {
+		_ = sidecar.Close()
+		t.Fatalf("worker.Checkpoint: %v", err)
+	}
+	if worker.ApplicationName() != "pgsim:1" {
+		_ = sidecar.Close()
+		t.Fatalf("ApplicationName = %q, want pgsim:1", worker.ApplicationName())
+	}
+
+	picked, err := worker.AnyRange(ctx, 10, 15)
+	if err != nil || picked < 10 || picked >= 15 {
+		_ = sidecar.Close()
+		t.Fatalf("AnyRange(10, 15) = (%d, %v)", picked, err)
+	}
+
+	chosen, err := AnyChoice(ctx, worker, []string{"a", "b", "c"})
+	if err != nil || (chosen != "a" && chosen != "b" && chosen != "c") {
+		_ = sidecar.Close()
+		t.Fatalf("AnyChoice = (%q, %v)", chosen, err)
+	}
+
+	status, err := sidecar.RPC().Status(ctx)
+	if err != nil {
+		_ = sidecar.Close()
+		t.Fatalf("RPC Status: %v", err)
+	}
+	if _, ok := status.Workers[1]; !ok {
+		_ = sidecar.Close()
+		t.Fatalf("worker 1 missing from status: %v", status.Workers)
+	}
+
+	if err := worker.Done(ctx); err != nil {
+		_ = sidecar.Close()
+		t.Fatalf("worker.Done: %v", err)
+	}
+
+	if err := sidecar.Close(); err != nil {
+		t.Fatalf("sidecar.Close: %v", err)
+	}
+	if len(sidecar.CompletedEventJSON()) == 0 {
+		t.Fatal("expected completed event from pgsim proxy")
+	}
+	parsed, err := sidecar.CompletedEvent()
+	if err != nil || parsed == nil {
+		t.Fatalf("CompletedEvent = (%v, %v)", parsed, err)
+	}
+}
+
+func makeTestTarGz(t *testing.T, entries []struct {
+	name     string
+	body     []byte
+	typeflag byte
+	linkname string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     0o755,
+			Size:     int64(len(e.body)),
+			Typeflag: tf,
+			Linkname: e.linkname,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar WriteHeader(%s): %v", e.name, err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatalf("tar Write(%s): %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestZip(t *testing.T, entries []struct {
+	name string
+	body []byte
+	mode os.FileMode
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{
+			Name:   e.name,
+			Method: zip.Deflate,
+		}
+		if e.mode != 0 {
+			hdr.SetMode(e.mode)
+		} else {
+			hdr.SetMode(0o755)
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("zip CreateHeader(%s): %v", e.name, err)
+		}
+		if len(e.body) > 0 {
+			if _, err := w.Write(e.body); err != nil {
+				t.Fatalf("zip Write(%s): %v", e.name, err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestResolveBinaryPrecedenceAndValidation(t *testing.T) {
+	t.Setenv("PGSIM_BIN", "/env/pgsim")
+	got, err := ResolveBinary("/explicit/pgsim")
+	if err != nil || got != "/explicit/pgsim" {
+		t.Fatalf("explicit = (%q, %v), want /explicit/pgsim", got, err)
+	}
+
+	got, err = ResolveBinary("")
+	if err != nil || got != "/env/pgsim" {
+		t.Fatalf("env = (%q, %v), want /env/pgsim", got, err)
+	}
+
+	if _, err := ResolveBinary("   "); err == nil {
+		t.Fatal("expected error for whitespace explicit path")
+	}
+
+	t.Setenv("PGSIM_BIN", "")
+	if _, err := ResolveBinary(""); err == nil {
+		t.Fatal("expected error for empty PGSIM_BIN")
+	}
+	if _, err := ResolveBinary("   "); err == nil {
+		t.Fatal("expected error for whitespace explicit path when PGSIM_BIN empty")
+	}
+
+	t.Setenv("PGSIM_BIN", "   ")
+	if _, err := ResolveBinary(""); err == nil {
+		t.Fatal("expected error for whitespace PGSIM_BIN")
+	}
+
+	// Empty WithBinary("") passed explicitly to StartSidecar must fail.
+	t.Setenv("PGSIM_BIN", "/env/pgsim")
+	if _, err := StartSidecar(
+		context.Background(),
+		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		WithBinary(""),
+	); err == nil {
+		t.Fatal("expected error for explicit empty WithBinary")
+	}
+
+	// Unset PGSIM_BIN discovers cached binary under XDG_CACHE_HOME/HOME, or falls back to "pgsim".
+	if runtime.GOOS == "linux" {
+		cacheRoot := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", cacheRoot)
+		if err := os.Unsetenv("PGSIM_BIN"); err != nil {
+			t.Fatalf("Unsetenv: %v", err)
+		}
+		got, err = ResolveBinary("")
+		if err != nil || got != "pgsim" {
+			t.Fatalf("fallback = (%q, %v), want pgsim", got, err)
+		}
+
+		cached := cachedBinaryPath(cacheRoot, SDKVersion, runtime.GOOS)
+		if err := writeExecutableAtomic(cached, []byte("#!/bin/sh\n")); err != nil {
+			t.Fatalf("write cached binary: %v", err)
+		}
+		got, err = ResolveBinary("")
+		if err != nil || got != cached {
+			t.Fatalf("cached = (%q, %v), want %q", got, err, cached)
+		}
+	}
+}
+
+func TestEnsureBinaryTarGzAndCacheHit(t *testing.T) {
+	spec, _, err := releaseArchiveSpec("linux", "amd64", "0.1.0-dev")
+	if err != nil {
+		t.Fatalf("releaseArchiveSpec: %v", err)
+	}
+	payload := []byte("#!/bin/sh\necho pgsim-tar-ok\n")
+	archive := makeTestTarGz(t, []struct {
+		name     string
+		body     []byte
+		typeflag byte
+		linkname string
+	}{
+		{name: "pgsim-0.1.0-dev-x86_64-unknown-linux-gnu/pgsim", body: payload},
+	})
+	sums := fmt.Sprintf("%s  %s\n", sha256Hex(archive), spec.name)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/v0.1.0-dev/SHA256SUMS":
+			_, _ = w.Write([]byte(sums))
+		case "/v0.1.0-dev/" + spec.name:
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	path1, err := EnsureBinary(
+		context.Background(),
+		WithBinaryVersion("v0.1.0-dev"),
+		WithBinaryCacheDir(cacheDir),
+		WithBinaryBaseURL(srv.URL),
+		WithBinaryHTTPClient(srv.Client()),
+		WithBinaryPlatform("linux", "amd64"),
+	)
+	if err != nil {
+		t.Fatalf("EnsureBinary(tar.gz): %v", err)
+	}
+	got, err := os.ReadFile(path1)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("cached binary mismatch: err=%v got=%q", err, got)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 HTTP requests on cache miss, got %d", hits.Load())
+	}
+
+	path2, err := EnsureBinary(
+		context.Background(),
+		WithBinaryVersion("0.1.0-dev"),
+		WithBinaryCacheDir(cacheDir),
+		WithBinaryBaseURL(srv.URL),
+		WithBinaryHTTPClient(srv.Client()),
+		WithBinaryPlatform("linux", "amd64"),
+	)
+	if err != nil || path2 != path1 {
+		t.Fatalf("cache hit = (%q, %v), want %q", path2, err, path1)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected no HTTP requests on cache hit, got %d", hits.Load())
+	}
+}
+
+func TestEnsureBinaryZip(t *testing.T) {
+	spec, _, err := releaseArchiveSpec("windows", "amd64", "0.1.0-dev")
+	if err != nil {
+		t.Fatalf("releaseArchiveSpec: %v", err)
+	}
+	payload := []byte("MZ-stub-pgsim-exe")
+	archive := makeTestZip(t, []struct {
+		name string
+		body []byte
+		mode os.FileMode
+	}{
+		{name: "pgsim.exe", body: payload},
+	})
+	sums := fmt.Sprintf("%s *%s\n", strings.ToUpper(sha256Hex(archive)), spec.name)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0.1.0-dev/SHA256SUMS":
+			_, _ = w.Write([]byte(sums))
+		case "/v0.1.0-dev/" + spec.name:
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	binPath, err := EnsureBinary(
+		context.Background(),
+		WithBinaryVersion("0.1.0-dev"),
+		WithBinaryCacheDir(cacheDir),
+		WithBinaryBaseURL(srv.URL),
+		WithBinaryHTTPClient(srv.Client()),
+		WithBinaryPlatform("windows", "amd64"),
+	)
+	if err != nil {
+		t.Fatalf("EnsureBinary(zip): %v", err)
+	}
+	if filepath.Base(binPath) != "pgsim.exe" {
+		t.Fatalf("expected pgsim.exe, got %q", binPath)
+	}
+	got, err := os.ReadFile(binPath)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("zip extracted payload mismatch: err=%v got=%q", err, got)
+	}
+}
+
+func TestEnsureBinarySecurityRejections(t *testing.T) {
+	linuxSpec, _, _ := releaseArchiveSpec("linux", "amd64", "0.1.0-dev")
+	winSpec, _, _ := releaseArchiveSpec("windows", "amd64", "0.1.0-dev")
+
+	badTarTraversal := makeTestTarGz(t, []struct {
+		name     string
+		body     []byte
+		typeflag byte
+		linkname string
+	}{
+		{name: "../pgsim", body: []byte("evil")},
+	})
+	badTarSymlink := makeTestTarGz(t, []struct {
+		name     string
+		body     []byte
+		typeflag byte
+		linkname string
+	}{
+		{name: "pgsim", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+	})
+	badZipSlip := makeTestZip(t, []struct {
+		name string
+		body []byte
+		mode os.FileMode
+	}{
+		{name: "../../pgsim.exe", body: []byte("evil")},
+	})
+	validTar := makeTestTarGz(t, []struct {
+		name     string
+		body     []byte
+		typeflag byte
+		linkname string
+	}{
+		{name: "pgsim", body: []byte("ok")},
+	})
+
+	cases := []struct {
+		name    string
+		goos    string
+		spec    string
+		archive []byte
+		sums    string
+		wantErr string
+	}{
+		{
+			name:    "sha256_mismatch",
+			goos:    "linux",
+			spec:    linuxSpec.name,
+			archive: validTar,
+			sums:    strings.Repeat("0", 64) + "  " + linuxSpec.name + "\n",
+			wantErr: "SHA-256 mismatch",
+		},
+		{
+			name:    "missing_checksum_entry",
+			goos:    "linux",
+			spec:    linuxSpec.name,
+			archive: validTar,
+			sums:    sha256Hex(validTar) + "  other.tar.gz\n",
+			wantErr: "missing entry",
+		},
+		{
+			name:    "tar_traversal",
+			goos:    "linux",
+			spec:    linuxSpec.name,
+			archive: badTarTraversal,
+			sums:    sha256Hex(badTarTraversal) + "  " + linuxSpec.name + "\n",
+			wantErr: "path traversal",
+		},
+		{
+			name:    "tar_symlink",
+			goos:    "linux",
+			spec:    linuxSpec.name,
+			archive: badTarSymlink,
+			sums:    sha256Hex(badTarSymlink) + "  " + linuxSpec.name + "\n",
+			wantErr: "disallowed link",
+		},
+		{
+			name:    "zip_slip",
+			goos:    "windows",
+			spec:    winSpec.name,
+			archive: badZipSlip,
+			sums:    sha256Hex(badZipSlip) + "  " + winSpec.name + "\n",
+			wantErr: "path traversal",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v0.1.0-dev/SHA256SUMS":
+					_, _ = w.Write([]byte(tc.sums))
+				case "/v0.1.0-dev/" + tc.spec:
+					_, _ = w.Write(tc.archive)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			_, err := EnsureBinary(
+				context.Background(),
+				WithBinaryVersion("0.1.0-dev"),
+				WithBinaryCacheDir(t.TempDir()),
+				WithBinaryBaseURL(srv.URL),
+				WithBinaryHTTPClient(srv.Client()),
+				WithBinaryPlatform(tc.goos, "amd64"),
+			)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// Option validation.
+	for _, badVer := range []string{"", "../1.0.0", "0.3", "0.1.0-dev/evil", "0.1.0-dev-", "0.1.0-dev+"} {
+		if _, err := EnsureBinary(context.Background(), WithBinaryVersion(badVer)); err == nil {
+			t.Errorf("expected error for version %q", badVer)
+		}
+	}
+	for _, goodVer := range []string{"0.1.0-dev", "v0.1.0-dev", "0.1.0-dev-rc.1", "0.1.0-dev+build.1", "0.1.0-dev-rc.1+build.2"} {
+		if _, err := normalizeBinaryVersion(goodVer); err != nil {
+			t.Errorf("unexpected error for valid version %q: %v", goodVer, err)
+		}
+	}
+	for _, badURL := range []string{
+		"ftp://example.com",
+		"http://example.com/releases",
+		"https://example.com/releases?foo=bar",
+		"https://example.com/releases#frag",
+		"https://user:pass@example.com/releases",
+	} {
+		if _, err := EnsureBinary(context.Background(), WithBinaryBaseURL(badURL)); err == nil {
+			t.Errorf("expected error for base URL %q", badURL)
+		}
+	}
+	for _, goodURL := range []string{
+		"https://example.com/releases",
+		"http://127.0.0.1:8080/releases",
+		"http://[::1]:8080/releases",
+		"http://localhost:8080/releases",
+	} {
+		if err := validateBaseURL(goodURL); err != nil {
+			t.Errorf("unexpected error for valid base URL %q: %v", goodURL, err)
+		}
+	}
+	client := defaultBinaryHTTPClient()
+	if client.Timeout <= 0 {
+		t.Error("expected positive timeout on default binary HTTP client")
+	}
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://example.com/a", nil)
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://example.com/b", nil)
+	if err := client.CheckRedirect(httpReq, []*http.Request{httpsReq}); err == nil {
+		t.Error("expected default client to reject https-to-http redirect downgrade")
+	}
+	if _, err := EnsureBinary(context.Background(), WithBinaryPlatform("plan9", "amd64")); err == nil {
+		t.Error("expected error for unsupported platform")
+	}
+
+	// Verify bounded decompression reader rejects streams exceeding limit.
+	bdr := &boundedDecompressReader{
+		r:     bytes.NewReader(bytes.Repeat([]byte("a"), 16)),
+		limit: 8,
+	}
+	if _, err := io.ReadAll(bdr); err == nil || !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Errorf("expected boundedDecompressReader overflow error, got %v", err)
+	}
+}
