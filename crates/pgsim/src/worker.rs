@@ -1,0 +1,177 @@
+//! Per-worker handle passed into simulated async tasks.
+
+use std::{fmt, net::SocketAddr, ops::Range};
+
+use pgsim_core::{choice, error as core_error, ids, trace};
+use pgsim_proxy::{broker, config as proxy_config};
+
+use crate::error;
+
+/// Handle identifying a logical worker and directing its PostgreSQL connections through the proxy.
+#[derive(Clone)]
+pub struct WorkerHandle {
+    id: ids::WorkerId,
+    application_name: String,
+    proxy_addr: SocketAddr,
+    broker: broker::BrokerHandle,
+}
+
+impl fmt::Debug for WorkerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerHandle")
+            .field("id", &self.id)
+            .field("application_name", &self.application_name)
+            .field("proxy_addr", &self.proxy_addr)
+            .field("broker", &self.broker)
+            .finish()
+    }
+}
+
+impl WorkerHandle {
+    pub(crate) fn new(
+        id: ids::WorkerId,
+        proxy_addr: SocketAddr,
+        broker: broker::BrokerHandle,
+    ) -> Self {
+        Self {
+            id,
+            application_name: id.application_name(),
+            proxy_addr,
+            broker,
+        }
+    }
+
+    /// Returns this worker's stable identifier.
+    #[must_use]
+    pub const fn id(&self) -> ids::WorkerId {
+        self.id
+    }
+
+    /// Returns this worker's canonical PostgreSQL `application_name` (`pgsim:<id>`).
+    #[must_use]
+    pub fn application_name(&self) -> &str {
+        &self.application_name
+    }
+
+    /// Returns the local listen address of the active simulation proxy.
+    #[must_use]
+    pub const fn proxy_addr(&self) -> SocketAddr {
+        self.proxy_addr
+    }
+
+    /// Rewrites `base_url` to connect through the proxy with this worker's `application_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if `base_url` is not a valid PostgreSQL URL.
+    pub fn connection_url(&self, base_url: &str) -> Result<String, error::SimError> {
+        let endpoint = proxy_config::UpstreamEndpoint::parse(base_url)?;
+
+        Ok(endpoint
+            .rewrite_endpoint_with_app_name(self.proxy_addr, &self.application_name)
+            .to_string())
+    }
+
+    /// Records a validated non-secret developer checkpoint event in the simulation trace.
+    ///
+    /// Callers must never place credentials, raw SQL text, or parameter values in `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Core`] if `label` is empty, exceeds
+    /// [`trace::MAX_CHECKPOINT_LABEL_BYTES`], or contains ASCII control characters, or
+    /// [`error::SimError::Proxy`] if the broker closed or rejected the checkpoint.
+    pub async fn checkpoint(&self, label: impl AsRef<str>) -> Result<(), error::SimError> {
+        let validated = trace::CheckpointLabel::new(label.as_ref())?;
+
+        self.broker.checkpoint(self.id, validated).await?;
+
+        Ok(())
+    }
+
+    /// Marks this worker temporarily parked outside PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed or rejected the transition.
+    pub async fn parked(&self) -> Result<(), error::SimError> {
+        self.broker.mark_parked(self.id).await?;
+
+        Ok(())
+    }
+
+    /// Marks this worker runnable again after a parked phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed or rejected the transition.
+    pub async fn unparked(&self) -> Result<(), error::SimError> {
+        self.broker.mark_unparked(self.id).await?;
+
+        Ok(())
+    }
+
+    /// Fetches a snapshot of worker states, queued step waiters, and completed steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed.
+    pub async fn status(&self) -> Result<broker::BrokerStatus, error::SimError> {
+        Ok(self.broker.status().await?)
+    }
+
+    /// Marks this worker done, releasing any database locks it held in the scheduler graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed or rejected the transition.
+    pub async fn done(&self) -> Result<(), error::SimError> {
+        self.broker.mark_done(self.id).await?;
+
+        Ok(())
+    }
+
+    /// Draws a deterministic choice value within `domain` from the broker's choice oracle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed, the oracle diverged, or the choice
+    /// index overflowed.
+    pub async fn any_index(
+        &self,
+        domain: choice::ChoiceDomain,
+    ) -> Result<choice::ChoiceValue, error::SimError> {
+        Ok(self.broker.choose(self.id, domain).await?)
+    }
+
+    /// Draws a deterministic `usize` uniformly from the half-open range `range`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Core`] if `range` is empty, or [`error::SimError::Proxy`] if the
+    /// choice request fails.
+    pub async fn any_range(&self, range: Range<usize>) -> Result<usize, error::SimError> {
+        let domain = choice::ChoiceDomain::new(range.len())?;
+        let val = self.broker.choose(self.id, domain).await?;
+
+        Ok(range.start + val.get())
+    }
+
+    /// Draws a deterministic reference from the non-empty slice `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Core`] if `options` is empty, or [`error::SimError::Proxy`] if
+    /// the choice request fails.
+    pub async fn any_choice<'a, T>(&self, options: &'a [T]) -> Result<&'a T, error::SimError> {
+        let domain = choice::ChoiceDomain::new(options.len())?;
+        let val = self.broker.choose(self.id, domain).await?;
+
+        options.get(val.get()).ok_or_else(|| {
+            error::SimError::Core(core_error::CoreError::ChoiceOutOfBounds {
+                value: val.get(),
+                domain_len: domain.len(),
+            })
+        })
+    }
+}

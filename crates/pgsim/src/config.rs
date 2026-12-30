@@ -1,0 +1,139 @@
+//! Simulation configuration composing [`pgsim_proxy::config::ProxyConfig`] with seed,
+//! exploration mode, isolation override, and reset SQL parameters.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
+use pgsim_core::{fault, ids, policy};
+use pgsim_proxy::config as proxy_config;
+use pgwire_core::limits;
+
+/// Configuration for running a deterministic multi-worker simulation against PostgreSQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SimConfig {
+    /// Underlying proxy listener, upstream endpoint, wire limits, timing, and lock observation
+    /// configuration.
+    pub proxy: proxy_config::ProxyConfig,
+    /// Deterministic seed recorded in the output trace and used by default `Pct` scheduling.
+    pub seed: ids::Seed,
+    /// Exploration mode recorded in the output trace.
+    pub mode: policy::ExplorationMode,
+    /// Optional explicit isolation level override replacing the server default from `doctor()`.
+    pub isolation_override: Option<fault::IsolationLevel>,
+    /// Optional SQL statements executed on the control connection before workers start.
+    pub reset_sql: Option<String>,
+}
+
+impl SimConfig {
+    /// Constructs a [`SimConfig`] targeting `upstream` with crate defaults.
+    #[must_use]
+    pub fn new(upstream: proxy_config::UpstreamEndpoint) -> Self {
+        let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        Self {
+            proxy: proxy_config::ProxyConfig::new(listen_addr, upstream),
+            seed: ids::Seed(0),
+            mode: policy::ExplorationMode::Pct,
+            isolation_override: None,
+            reset_sql: None,
+        }
+    }
+
+    /// Parses `upstream_url` and constructs a [`SimConfig`] with crate defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`pgsim_proxy::error::ProxyError::InvalidUpstreamUrl`] if `upstream_url` is invalid.
+    pub fn try_new(upstream_url: &str) -> Result<Self, pgsim_proxy::error::ProxyError> {
+        let upstream = proxy_config::UpstreamEndpoint::parse(upstream_url)?;
+
+        Ok(Self::new(upstream))
+    }
+
+    /// Overrides the local address on which the proxy binds.
+    #[must_use]
+    pub const fn with_listen_addr(mut self, addr: SocketAddr) -> Self {
+        self.proxy.listen_addr = addr;
+        self
+    }
+
+    /// Configures wire framing limits enforced on every proxied connection.
+    #[must_use]
+    pub const fn with_frame_limits(mut self, limits: limits::FrameLimits) -> Self {
+        self.proxy.frame_limits = limits;
+        self
+    }
+
+    /// Configures the maximum wait for terminated backends to leave `pg_stat_activity`.
+    #[must_use]
+    pub const fn with_teardown_timeout(mut self, timeout: Duration) -> Self {
+        self.proxy.teardown_timeout = timeout;
+        self
+    }
+
+    /// Configures the delay before querying `pg_blocking_pids()` for an active unit.
+    #[must_use]
+    pub const fn with_wait_observation_delay(mut self, delay: Duration) -> Self {
+        self.proxy.wait_observation_delay = delay;
+        self
+    }
+
+    /// Configures the grace period waiting for an expected forced-prefix or strict scripted
+    /// worker to arrive before emitting `ScheduleDiverged`.
+    #[must_use]
+    pub const fn with_prefix_arrival_timeout(mut self, timeout: Duration) -> Self {
+        self.proxy.prefix_arrival_timeout = timeout;
+        self
+    }
+
+    /// Configures whether `pgsim-proxy` queries `pg_locks` for relation-lock DPOR footprints.
+    #[must_use]
+    pub const fn with_lock_observation(mut self, mode: proxy_config::LockObservationMode) -> Self {
+        self.proxy.lock_observation = mode;
+        self
+    }
+
+    /// Sets the deterministic seed recorded in the output trace.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: ids::Seed) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Sets the exploration mode recorded in the output trace.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: policy::ExplorationMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Explicitly overrides the isolation level reported to fault-gating policies.
+    #[must_use]
+    pub const fn with_isolation_override(mut self, level: fault::IsolationLevel) -> Self {
+        self.isolation_override = Some(level);
+        self
+    }
+
+    /// Sets SQL statements executed on the control connection before workers begin running.
+    #[must_use]
+    pub fn with_reset_sql(mut self, sql: impl Into<String>) -> Self {
+        self.reset_sql = Some(sql.into());
+        self
+    }
+
+    /// Returns a cloned [`proxy_config::ProxyConfig`] with [`Self::isolation_override`] applied
+    /// when present.
+    #[must_use]
+    pub(crate) fn to_proxy_config(&self) -> proxy_config::ProxyConfig {
+        let mut cfg = self.proxy.clone();
+
+        if let Some(level) = self.isolation_override {
+            cfg.isolation_level = level;
+        }
+
+        cfg
+    }
+}

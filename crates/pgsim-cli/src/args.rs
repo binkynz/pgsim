@@ -1,0 +1,397 @@
+//! Shared CLI argument types reused across `pgsim` subcommands.
+
+use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+
+use clap::{Args, ValueEnum};
+use pgsim::core::{fault, ids, policy::pct};
+use pgsim_proxy::config as proxy_config;
+
+use crate::error;
+
+/// CLI representation of a worker ID accepting both `1` and `w1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct WorkerIdArg(pub(crate) ids::WorkerId);
+
+impl FromStr for WorkerIdArg {
+    type Err = error::CliError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let digits = raw.strip_prefix('w').unwrap_or(raw);
+        let is_valid = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+
+        if !is_valid {
+            return Err(error::CliError::InvalidWorkerId {
+                raw: raw.to_owned(),
+            });
+        }
+
+        let id = digits
+            .parse::<u32>()
+            .map_err(|_| error::CliError::InvalidWorkerId {
+                raw: raw.to_owned(),
+            })?;
+
+        Ok(Self(ids::WorkerId(id)))
+    }
+}
+
+/// CLI flag selecting a wire boundary site kind accepted by `pgsim sweep --site-kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum SiteKindArg {
+    /// Executable frontend query (`Query` or `Execute`).
+    ExecutableQuery,
+    /// Transaction commit boundary (`COMMIT`, `PREPARE TRANSACTION`, etc.).
+    CommitBoundary,
+    /// Autocommit write-capable DML/COPY boundary.
+    AutocommitDml,
+}
+
+impl SiteKindArg {
+    /// Converts this CLI flag value into a core [`fault::SiteKind`].
+    pub(crate) const fn to_site_kind(self) -> fault::SiteKind {
+        match self {
+            Self::ExecutableQuery => fault::SiteKind::ExecutableQuery,
+            Self::CommitBoundary => fault::SiteKind::CommitBoundary,
+            Self::AutocommitDml => fault::SiteKind::AutocommitDml,
+        }
+    }
+}
+
+/// CLI flag selecting the downsampling strategy for `pgsim sweep --max-faults`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum SamplingStrategyArg {
+    /// Select evenly spaced indices across the expanded fault list.
+    #[default]
+    Uniform,
+    /// Keep only the first `--max-faults` entries in observation order.
+    Prefix,
+}
+
+impl SamplingStrategyArg {
+    /// Converts this CLI flag value into a core [`fault::SamplingStrategy`].
+    pub(crate) const fn to_sampling_strategy(self) -> fault::SamplingStrategy {
+        match self {
+            Self::Uniform => fault::SamplingStrategy::UniformStride,
+            Self::Prefix => fault::SamplingStrategy::Prefix,
+        }
+    }
+}
+
+/// CLI flag selecting isolation-level gating for SQLSTATE `40001` fault injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum FaultPolicyArg {
+    /// Permit `40001` only under `REPEATABLE READ` or `SERIALIZABLE` isolation.
+    Strict,
+    /// Permit `40001` under any isolation level.
+    Permissive,
+}
+
+impl FaultPolicyArg {
+    /// Converts this CLI policy flag into a core [`fault::FaultPolicy`].
+    pub(crate) const fn to_fault_policy(self) -> fault::FaultPolicy {
+        match self {
+            Self::Strict => fault::FaultPolicy::strict(),
+            Self::Permissive => fault::FaultPolicy::permissive(),
+        }
+    }
+}
+
+/// CLI flag naming a fault class accepted by `pgsim sweep --fault-kind` and
+/// `pgsim fuzz --fault-kind`.
+///
+/// Flag values use `snake_case` (matching `<worker:site:kind>` specs), whereas JSON output
+/// serializes [`fault::FaultKind`] variants in `PascalCase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum FaultKindArg {
+    /// Forward `COMMIT` or autocommit DML, wait for `CommandComplete`, then RST the client socket.
+    AmbiguousCommit,
+    /// Inject server-side SQLSTATE `40001`.
+    SerializationFailure,
+    /// Inject server-side SQLSTATE `40P01`.
+    DeadlockDetected,
+    /// Inject server-side SQLSTATE `55P03`.
+    LockNotAvailable,
+    /// Inject server-side SQLSTATE `57014`.
+    StatementTimeout,
+    /// Inject server-side SQLSTATE `25006`.
+    ReadOnlyTransaction,
+    /// Drop client and backend connections cleanly with synchronous backend teardown.
+    Disconnect,
+}
+
+impl FaultKindArg {
+    /// Converts this CLI flag value into a core [`fault::FaultKind`].
+    pub(crate) const fn to_fault_kind(self) -> fault::FaultKind {
+        match self {
+            Self::AmbiguousCommit => fault::FaultKind::AmbiguousCommit,
+            Self::SerializationFailure => fault::FaultKind::SerializationFailure,
+            Self::DeadlockDetected => fault::FaultKind::DeadlockDetected,
+            Self::LockNotAvailable => fault::FaultKind::LockNotAvailable,
+            Self::StatementTimeout => fault::FaultKind::StatementTimeout,
+            Self::ReadOnlyTransaction => fault::FaultKind::ReadOnlyTransaction,
+            Self::Disconnect => fault::FaultKind::Disconnect,
+        }
+    }
+
+    /// Maps repeated CLI fault-kind flags into core fault kinds, defaulting to
+    /// [`fault::FaultKind::ALL`] when empty.
+    pub(crate) fn resolve_all(args: Vec<Self>) -> Vec<fault::FaultKind> {
+        if args.is_empty() {
+            fault::FaultKind::ALL.to_vec()
+        } else {
+            args.into_iter().map(Self::to_fault_kind).collect()
+        }
+    }
+}
+
+/// Validated PCT scheduling parameters parsed from [`PctArgs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedPctArgs {
+    /// Deterministic RNG seed for PCT scheduling and trace metadata.
+    pub(crate) seed: ids::Seed,
+    /// Materialized PCT scheduler configuration.
+    pub(crate) config: pct::PctConfig,
+}
+
+/// Shared `--seed`, `--max-preemptions`, and `--yield-budget` CLI flags for PCT runs.
+#[derive(Debug, Clone, Copy, Args)]
+pub(crate) struct PctArgs {
+    /// Deterministic RNG seed for PCT scheduling and trace metadata.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) seed: u64,
+    /// Maximum PCT priority-change points (preemptions).
+    #[arg(long, default_value_t = ids::DEFAULT_PREEMPTION_BOUND)]
+    pub(crate) max_preemptions: u32,
+    /// Consecutive-step yield budget preventing spin-poller starvation (must be >= 1).
+    #[arg(long, default_value_t = ids::YieldBudget::DEFAULT)]
+    pub(crate) yield_budget: ids::YieldBudget,
+}
+
+impl PctArgs {
+    /// Builds a [`ResolvedPctArgs`] from the clap-validated flags.
+    pub(crate) fn resolve(self) -> ResolvedPctArgs {
+        let seed = ids::Seed(self.seed);
+        let max_preemptions = ids::PreemptionBound(self.max_preemptions);
+        let config = pct::PctConfig::with_params(
+            seed,
+            max_preemptions,
+            ids::EstimatedSteps::DEFAULT,
+            self.yield_budget,
+        );
+
+        ResolvedPctArgs { seed, config }
+    }
+}
+
+/// Shared flags for subcommands executing an external harness command per simulation run.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ExternalHarnessArgs {
+    /// Upstream PostgreSQL connection URL.
+    #[arg(long)]
+    pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Optional SQL executed on the control connection before each run.
+    #[arg(long)]
+    pub(crate) reset_sql: Option<String>,
+    /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
+    #[arg(long)]
+    pub(crate) trace_out: Option<PathBuf>,
+    /// Accepted for compatibility; output is always structured JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// External harness command executed after `--` against each fresh proxy instance.
+    #[arg(last = true, required = true)]
+    pub(crate) command: Vec<String>,
+}
+
+/// Shared listener, upstream, fault policy, and output flags for `proxy` and `replay`.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ServerListenArgs {
+    /// Local listen address for proxied PostgreSQL connections.
+    #[arg(long, default_value = "127.0.0.1:6432")]
+    pub(crate) listen: SocketAddr,
+    /// Local listen address for the NDJSON Control RPC server.
+    #[arg(long, default_value = "127.0.0.1:6433")]
+    pub(crate) rpc_listen: SocketAddr,
+    /// Upstream PostgreSQL connection URL.
+    #[arg(long)]
+    pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Optional SQL executed on the control connection before listeners start.
+    #[arg(long)]
+    pub(crate) reset_sql: Option<String>,
+    /// Isolation-level gating policy for SQLSTATE `40001` injection.
+    #[arg(long, value_enum, default_value_t = FaultPolicyArg::Strict)]
+    pub(crate) fault_policy: FaultPolicyArg,
+    /// Optional output path for the redacted `.trace` v1 JSON file.
+    #[arg(long)]
+    pub(crate) trace_out: Option<PathBuf>,
+    /// Accepted for compatibility; streaming output is always NDJSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn worker_id_arg_accepts_numeric_and_prefixed_ids() {
+        assert_eq!(WorkerIdArg::from_str("0").unwrap().0, ids::WorkerId(0));
+        assert_eq!(WorkerIdArg::from_str("7").unwrap().0, ids::WorkerId(7));
+        assert_eq!(WorkerIdArg::from_str("w12").unwrap().0, ids::WorkerId(12));
+        assert!(WorkerIdArg::from_str("").is_err());
+        assert!(WorkerIdArg::from_str("w").is_err());
+        assert!(WorkerIdArg::from_str("W1").is_err());
+        assert!(WorkerIdArg::from_str("+1").is_err());
+        assert!(WorkerIdArg::from_str("w+1").is_err());
+    }
+
+    fn assert_cli_parse_error(args: &[&str], needle: &str) {
+        let err = crate::Cli::try_parse_from(args)
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(
+            err.contains(&needle.to_ascii_lowercase()),
+            "expected `{needle}` in parse error for {args:?}, got:\n{err}"
+        );
+    }
+
+    #[test]
+    fn cli_try_parse_rejects_invalid_proxy_replay_and_sweep_args() {
+        let upstream = "postgres://postgres@127.0.0.1:1/postgres";
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "pgsim",
+                    "proxy",
+                    "--upstream",
+                    upstream,
+                    "--fault",
+                    "+1:0:disconnect",
+                ],
+                "fault",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "proxy",
+                    "--upstream",
+                    upstream,
+                    "--yield-budget",
+                    "0",
+                ],
+                "yield-budget",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "replay",
+                    "/nonexistent/missing.trace",
+                    "--upstream",
+                    upstream,
+                    "--divergence",
+                    "bogus",
+                ],
+                "divergence",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "sweep",
+                    "--upstream",
+                    upstream,
+                    "--fault-kind",
+                    "not_a_fault",
+                    "--",
+                    "true",
+                ],
+                "not_a_fault",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "sweep",
+                    "--upstream",
+                    upstream,
+                    "--fingerprint",
+                    "0xnot_hex",
+                    "--",
+                    "true",
+                ],
+                "0xnot_hex",
+            ),
+        ];
+
+        for &(args, needle) in cases {
+            assert_cli_parse_error(args, needle);
+        }
+    }
+
+    #[test]
+    fn cli_try_parse_rejects_invalid_explore_and_fuzz_args() {
+        let upstream = "postgres://postgres@127.0.0.1:1/postgres";
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "pgsim",
+                    "explore",
+                    "--upstream",
+                    upstream,
+                    "--max-choice-runs",
+                    "0",
+                    "--",
+                    "true",
+                ],
+                "--max-choice-runs",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "explore",
+                    "--upstream",
+                    upstream,
+                    "--max-dpor-runs",
+                    "0",
+                    "--",
+                    "true",
+                ],
+                "--max-dpor-runs",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "fuzz",
+                    "--upstream",
+                    upstream,
+                    "--max-iterations",
+                    "0",
+                    "--",
+                    "true",
+                ],
+                "--max-iterations",
+            ),
+            (
+                &[
+                    "pgsim",
+                    "fuzz",
+                    "--upstream",
+                    upstream,
+                    "--yield-budget",
+                    "0",
+                    "--",
+                    "true",
+                ],
+                "yield",
+            ),
+        ];
+
+        for &(args, needle) in cases {
+            assert_cli_parse_error(args, needle);
+        }
+    }
+}

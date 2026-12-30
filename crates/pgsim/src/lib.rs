@@ -1,0 +1,34 @@
+//! Deterministic simulation testing and bounded model checking against real PostgreSQL.
+//!
+//! This crate is the public Rust facade re-exporting:
+//! - [`wire`]: sans-IO PostgreSQL v3.0/v3.2 framing and transaction state types (`pgwire-core`).
+//! - [`core`]: deterministic RNG seeds, exploration modes, fault specs, and shrinking (`pgsim-core`).
+//! - Curated proxy configuration, doctor report, and outcome types from `pgsim-proxy`.
+
+#![forbid(unsafe_code)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
+pub use pgsim_core as core;
+pub use pgsim_proxy::{
+    broker::{BrokerOutcome, BrokerStatus, RunArtifacts},
+    config::{LockObservationMode, PgScheme, ProxyConfig, UpstreamEndpoint},
+    error::ProxyError,
+    pg_control::{DoctorCheck, DoctorReport, DoctorStatus},
+};
+pub use pgwire_core as wire;
+
+pub mod config;
+pub mod error;
+pub mod explore;
+pub mod fuzz;
+pub mod prelude;
+pub mod scenario;
+pub mod shrink;
+pub mod sim;
+pub mod sweep;
+#[cfg(test)]
+mod test_support;
+pub mod worker;

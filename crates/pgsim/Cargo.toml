@@ -1,0 +1,33 @@
+[package]
+name = "pgsim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgsim"
+readme = "README.md"
+description = "Deterministic simulation testing and bounded model checking for real PostgreSQL"
+keywords = ["postgres", "simulation", "testing", "concurrency", "fault-injection"]
+categories = ["asynchronous", "database", "development-tools::testing", "simulation"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pgwire-core.workspace = true
+pgsim-core.workspace = true
+pgsim-proxy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+bytes.workspace = true
+pgsim-testdb = { path = "../pgsim-testdb" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-postgres.workspace = true
