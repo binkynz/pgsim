@@ -1,0 +1,940 @@
+//! Pure synchronous [`BrokerState`] owning simulation engines, connection registry, ledger,
+//! shutdown channel, and broker health (with prefix-arrival timer embedded when healthy) without
+//! performing any `.await`.
+
+use std::{fmt, sync::Arc};
+
+use pgsim_core::{choice, coordinator, error as core_error, fault, ids, observer, policy, trace};
+use pgwire_core::cancel;
+use tokio::sync::watch;
+
+use super as broker;
+use super::{connections, effects, handle, ledger};
+use crate::error;
+
+mod control;
+mod scheduling;
+
+/// Per-step grace-timer state waiting for an expected forced-prefix or strict scripted worker.
+#[derive(Debug, Default)]
+enum PrefixArrivalState {
+    /// No grace timer is armed.
+    #[default]
+    Idle,
+    /// Waiting until the deadline for the expected worker to enqueue a step request.
+    Waiting(tokio::time::Instant),
+    /// The grace timer already fired for `(step, worker)`.
+    TimedOut {
+        step: ids::StepIndex,
+        worker: ids::WorkerId,
+    },
+}
+
+impl PrefixArrivalState {
+    const fn deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Waiting(instant) => Some(*instant),
+            Self::Idle | Self::TimedOut { .. } => None,
+        }
+    }
+
+    fn clear_deadline(&mut self) {
+        if matches!(self, Self::Waiting(_)) {
+            *self = Self::Idle;
+        }
+    }
+}
+
+/// Overall health and draining mode of the simulation broker.
+///
+/// The prefix-arrival grace timer exists only in [`BrokerHealth::Healthy`], making unhealthy
+/// armed timers unrepresentable.
+#[derive(Debug)]
+enum BrokerHealth {
+    /// Normal scheduling and fault evaluation paired with the prefix-arrival grace timer.
+    Healthy { prefix_arrival: PrefixArrivalState },
+    /// Scheduler or oracle error (`SleepSetPruned`, `ScheduleDiverged`, `ChoiceDiverged`,
+    /// `MaxStepsExceeded`): reject new work while continuing detach and teardown until shutdown.
+    Draining(Arc<error::ProxyError>),
+    /// Unrecoverable teardown or drain error: terminate the broker loop immediately.
+    ImmediateStop(Arc<error::ProxyError>),
+}
+
+impl BrokerHealth {
+    const fn healthy() -> Self {
+        Self::Healthy {
+            prefix_arrival: PrefixArrivalState::Idle,
+        }
+    }
+
+    const fn is_healthy(&self) -> bool {
+        matches!(self, Self::Healthy { .. })
+    }
+
+    const fn prefix_arrival(&self) -> Option<&PrefixArrivalState> {
+        match self {
+            Self::Healthy { prefix_arrival } => Some(prefix_arrival),
+            Self::Draining(_) | Self::ImmediateStop(_) => None,
+        }
+    }
+
+    fn prefix_arrival_mut(&mut self) -> Option<&mut PrefixArrivalState> {
+        match self {
+            Self::Healthy { prefix_arrival } => Some(prefix_arrival),
+            Self::Draining(_) | Self::ImmediateStop(_) => None,
+        }
+    }
+
+    fn fatal_error(&self) -> Option<&Arc<error::ProxyError>> {
+        match self {
+            Self::Healthy { .. } => None,
+            Self::Draining(err) | Self::ImmediateStop(err) => Some(err),
+        }
+    }
+
+    const fn should_stop_immediately(&self) -> bool {
+        matches!(self, Self::ImmediateStop(_))
+    }
+
+    fn into_fatal(self) -> Option<Arc<error::ProxyError>> {
+        match self {
+            Self::Healthy { .. } => None,
+            Self::Draining(err) | Self::ImmediateStop(err) => Some(err),
+        }
+    }
+}
+
+/// Grouped deterministic scheduling, fault injection, and choice engines owned by [`BrokerState`].
+struct SimEngines<P, O, F> {
+    coordinator: coordinator::Coordinator<P, observer::Tee<observer::TraceRecorder, O>>,
+    fault_injector: F,
+    choice_oracle: Box<dyn choice::ChoiceOracle + Send>,
+}
+
+/// Pure synchronous state machine for [`broker::SimBroker`].
+///
+/// Every transition returns a `Vec<effects::BrokerEffect>` for [`effects::ControlExecutor`] to
+/// execute off the state lock; no method performs `.await`.
+pub(super) struct BrokerState<P, O, F> {
+    config: broker::BrokerConfig,
+    engines: SimEngines<P, O, F>,
+    connections: connections::ConnectionRegistry,
+    ledger: ledger::RunLedger,
+    shutdown_tx: watch::Sender<broker::ShutdownSignal>,
+    health: BrokerHealth,
+}
+
+impl<P, O, F> fmt::Debug for BrokerState<P, O, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerState")
+            .field("step", &self.engines.coordinator.current_step())
+            .field("registered_workers", &self.connections.registered_workers())
+            .field(
+                "drain_in_flight",
+                &self.connections.drain_in_flight_workers(),
+            )
+            .field("health", &self.health)
+            .finish()
+    }
+}
+
+impl<P, O, F> BrokerState<P, O, F>
+where
+    P: policy::Policy + Send + 'static,
+    O: observer::Observer + Send + 'static,
+    F: fault::FaultInjector + Send + 'static,
+{
+    pub(super) fn new(
+        config: broker::BrokerConfig,
+        coordinator: coordinator::Coordinator<P, O>,
+        fault_injector: F,
+        shutdown_tx: watch::Sender<broker::ShutdownSignal>,
+    ) -> Self {
+        let seed = config.seed;
+        let unified_coordinator =
+            coordinator.map_observer(|obs| observer::Tee::new(observer::TraceRecorder::new(), obs));
+
+        Self {
+            config,
+            engines: SimEngines {
+                coordinator: unified_coordinator,
+                fault_injector,
+                choice_oracle: Box::new(choice::SeededChoices::new(seed)),
+            },
+            connections: connections::ConnectionRegistry::new(),
+            ledger: ledger::RunLedger::new(),
+            shutdown_tx,
+            health: BrokerHealth::healthy(),
+        }
+    }
+
+    pub(super) fn set_choice_oracle(&mut self, oracle: Box<dyn choice::ChoiceOracle + Send>) {
+        self.engines.choice_oracle = oracle;
+    }
+
+    pub(super) const fn prefix_deadline(&self) -> Option<tokio::time::Instant> {
+        match self.health.prefix_arrival() {
+            Some(state) => state.deadline(),
+            None => None,
+        }
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        *self.shutdown_tx.borrow() == broker::ShutdownSignal::Stopping
+    }
+
+    fn clear_prefix_deadline(&mut self) {
+        if let Some(state) = self.health.prefix_arrival_mut() {
+            state.clear_deadline();
+        }
+    }
+
+    fn set_prefix_arrival(&mut self, next: PrefixArrivalState) {
+        if let Some(state) = self.health.prefix_arrival_mut() {
+            *state = next;
+        }
+    }
+
+    pub(super) fn on_shutdown_signal(&mut self) {
+        self.clear_prefix_deadline();
+
+        if self.health.is_healthy() {
+            self.connections.drain_all_waiters();
+        }
+    }
+
+    pub(super) fn on_prefix_timeout(&mut self) -> Vec<effects::BrokerEffect> {
+        self.set_prefix_arrival(PrefixArrivalState::Idle);
+
+        if !self.health.is_healthy()
+            || self.is_stopping()
+            || self.has_terminating_workers()
+            || self.connections.has_active_teardowns()
+        {
+            return Vec::new();
+        }
+
+        if let policy::ExpectedStep::Strict {
+            next: Some(expected),
+        } = self.engines.coordinator.expected_step()
+        {
+            self.set_prefix_arrival(PrefixArrivalState::TimedOut {
+                step: self.engines.coordinator.current_step(),
+                worker: expected,
+            });
+        }
+
+        let mut out = Vec::new();
+        self.pump_decisions(&mut out);
+        self.debug_check();
+
+        out
+    }
+
+    pub(super) fn handle_cmd(&mut self, cmd: handle::BrokerCmd) -> Vec<effects::BrokerEffect> {
+        let mut out = Vec::new();
+
+        if let Some(fatal) = self.health.fatal_error().cloned() {
+            self.handle_draining_cmd(cmd, &fatal, &mut out);
+            self.debug_check();
+            return out;
+        }
+
+        match cmd {
+            handle::BrokerCmd::Lifecycle(sub) => self.handle_lifecycle_cmd(sub, &mut out),
+            handle::BrokerCmd::Step(sub) => self.handle_step_cmd(sub, &mut out),
+            handle::BrokerCmd::Fault(sub) => self.handle_fault_cmd(sub),
+            handle::BrokerCmd::Control(sub) => self.handle_control_cmd(sub, &mut out),
+            handle::BrokerCmd::Choice(sub) => self.handle_choice_cmd(sub),
+        }
+
+        if self.health.should_stop_immediately()
+            && !out.iter().any(|e| matches!(e, effects::BrokerEffect::Stop))
+        {
+            out.push(effects::BrokerEffect::Stop);
+        }
+
+        self.debug_check();
+
+        out
+    }
+
+    pub(super) fn handle_control_event(
+        &mut self,
+        event: effects::ControlEvent,
+    ) -> Vec<effects::BrokerEffect> {
+        let mut out = Vec::new();
+
+        match event {
+            effects::ControlEvent::BlockingPidsPolled {
+                conn,
+                worker,
+                pid,
+                dispatch_step,
+                result,
+                reply,
+            } => {
+                if !self.is_blocking_poll_valid(conn, worker, pid, dispatch_step) {
+                    let _ = reply.send(Ok(broker::ObserveBlockedOutcome::Unblocked));
+                    return out;
+                }
+                let res = self.finish_observe_blocked(worker, pid, result);
+                let found_deadlock = matches!(res, Ok(broker::ObserveBlockedOutcome::Deadlock(_)));
+                if matches!(
+                    res,
+                    Ok(broker::ObserveBlockedOutcome::Blocked
+                        | broker::ObserveBlockedOutcome::Deadlock(_))
+                ) {
+                    self.connections.mark_blocked_for_worker(worker);
+                }
+                let _ = reply.send(res);
+                if !found_deadlock && self.health.is_healthy() {
+                    self.pump_decisions(&mut out);
+                }
+            }
+            effects::ControlEvent::DrainWaiterPolled { worker, result } => {
+                self.connections.clear_drain_in_flight(worker);
+                self.finish_drain_waiter(worker, result, &mut out);
+            }
+            effects::ControlEvent::StepLocksCaptured {
+                conn,
+                worker,
+                step,
+                completion,
+                snapshot,
+                reply,
+            } => {
+                let res = self.finish_step_locks(conn, worker, step, completion, snapshot);
+                let _ = reply.send(res);
+                if self.health.is_healthy() {
+                    self.pump_decisions(&mut out);
+                }
+            }
+            effects::ControlEvent::TerminateFinished {
+                conn,
+                worker,
+                result,
+                reply,
+            } => {
+                self.finish_terminate(conn, worker, result, reply, &mut out);
+            }
+            effects::ControlEvent::TaskPanicked(join_err) => {
+                self.record_fatal_error(error::ProxyError::TaskJoin(join_err));
+            }
+        }
+
+        if self.health.should_stop_immediately()
+            && !out.iter().any(|e| matches!(e, effects::BrokerEffect::Stop))
+        {
+            out.push(effects::BrokerEffect::Stop);
+        }
+
+        self.debug_check();
+
+        out
+    }
+
+    pub(super) fn into_run_output(mut self) -> broker::BrokerRunOutput<P> {
+        self.set_prefix_arrival(PrefixArrivalState::Idle);
+        let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
+
+        if let Some(fatal) = self.health.into_fatal() {
+            self.connections
+                .fail_all_waiters_with(|| error::ProxyError::clone_fatal(&fatal));
+            let (policy, _tee) = self.engines.coordinator.into_parts();
+
+            return broker::BrokerRunOutput {
+                outcome: Err(error::ProxyError::unwrap_or_clone_fatal(fatal)),
+                policy,
+            };
+        }
+
+        self.connections.drain_all_waiters();
+
+        let final_step = self.engines.coordinator.current_step();
+        let workers = self.connections.registered_workers();
+        let (policy, tee) = self.engines.coordinator.into_parts();
+        let (recorder, _ext_observer) = tee.into_parts();
+        let outcome = self.ledger.into_outcome(
+            recorder,
+            self.config.seed,
+            self.config.mode,
+            workers,
+            final_step,
+        );
+
+        broker::BrokerRunOutput { outcome, policy }
+    }
+
+    fn handle_draining_cmd(
+        &mut self,
+        cmd: handle::BrokerCmd,
+        fatal: &Arc<error::ProxyError>,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        match cmd {
+            handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Shutdown { reply }) => {
+                let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
+                let _ = reply.send(());
+                out.push(effects::BrokerEffect::Stop);
+            }
+            handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Status { reply }) => {
+                let _ = reply.send(self.build_status());
+            }
+            handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Checkpoint { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::DetachConnection {
+                conn,
+                worker,
+                reply,
+            }) => {
+                let _ = reply.send(self.do_detach_connection(conn, worker));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::TeardownAndTerminate {
+                conn,
+                worker,
+                pid,
+                reply,
+            }) => {
+                self.start_terminate(conn, worker, pid, reply, out);
+            }
+            handle::BrokerCmd::Fault(handle::FaultCmd::RecordWireSignals { reply, .. }) => {
+                let _ = reply.send(());
+            }
+            handle::BrokerCmd::Lifecycle(
+                handle::LifecycleCmd::Register { reply, .. }
+                | handle::LifecycleCmd::Parked { reply, .. }
+                | handle::LifecycleCmd::Unparked { reply, .. }
+                | handle::LifecycleCmd::Done { reply, .. },
+            ) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Step(
+                handle::StepCmd::RequestStep { reply, .. }
+                | handle::StepCmd::CompleteStep { reply, .. },
+            ) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Fault(handle::FaultCmd::EvaluateSite { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Choice(handle::ChoiceCmd::Choose { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::AttachConnection { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::ObserveBlocked { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+        }
+    }
+
+    fn handle_lifecycle_cmd(
+        &mut self,
+        cmd: handle::LifecycleCmd,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        match cmd {
+            handle::LifecycleCmd::Register { worker, reply } => {
+                let _ = reply.send(self.ensure_worker_registered(worker));
+            }
+            handle::LifecycleCmd::Checkpoint {
+                worker,
+                label,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.engines
+                        .coordinator
+                        .record_checkpoint(worker, label)
+                        .map_err(Into::into),
+                );
+            }
+            handle::LifecycleCmd::Parked { worker, reply } => {
+                let _ = reply.send(self.do_mark_parked(worker));
+                self.pump_decisions(out);
+            }
+            handle::LifecycleCmd::Unparked { worker, reply } => {
+                let _ = reply.send(self.do_mark_unparked(worker));
+                self.pump_decisions(out);
+            }
+            handle::LifecycleCmd::Done { worker, reply } => {
+                let _ = reply.send(self.do_mark_done(worker));
+                self.pump_decisions(out);
+            }
+            handle::LifecycleCmd::Status { reply } => {
+                let _ = reply.send(self.build_status());
+            }
+            handle::LifecycleCmd::Shutdown { reply } => {
+                self.set_prefix_arrival(PrefixArrivalState::Idle);
+                let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
+                let _ = reply.send(());
+                out.push(effects::BrokerEffect::Stop);
+            }
+        }
+    }
+
+    fn handle_step_cmd(&mut self, cmd: handle::StepCmd, out: &mut Vec<effects::BrokerEffect>) {
+        match cmd {
+            handle::StepCmd::RequestStep {
+                conn,
+                worker,
+                pid,
+                reply,
+            } => {
+                self.handle_request_step(conn, worker, pid, reply, out);
+            }
+            handle::StepCmd::CompleteStep {
+                conn,
+                worker,
+                completion,
+                reply,
+            } => {
+                self.handle_complete_step(conn, worker, completion, reply, out);
+            }
+        }
+    }
+
+    fn handle_fault_cmd(&mut self, cmd: handle::FaultCmd) {
+        match cmd {
+            handle::FaultCmd::EvaluateSite {
+                worker,
+                kind,
+                sql_fingerprint,
+                isolation,
+                reply,
+            } => {
+                let _ = reply.send(self.do_evaluate_site(worker, kind, sql_fingerprint, isolation));
+            }
+            handle::FaultCmd::RecordWireSignals { signals, reply } => {
+                self.ledger.record_wire_signals(&signals);
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    fn handle_choice_cmd(&mut self, cmd: handle::ChoiceCmd) {
+        match cmd {
+            handle::ChoiceCmd::Choose {
+                worker,
+                domain,
+                reply,
+            } => {
+                let _ = reply.send(self.do_choose(worker, domain));
+            }
+        }
+    }
+
+    fn handle_control_cmd(
+        &mut self,
+        cmd: handle::ControlCmd,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        match cmd {
+            handle::ControlCmd::AttachConnection { worker, pid, reply } => {
+                let _ = reply.send(self.do_attach_connection(worker, pid));
+            }
+            handle::ControlCmd::DetachConnection {
+                conn,
+                worker,
+                reply,
+            } => {
+                let _ = reply.send(self.do_detach_connection(conn, worker));
+                self.pump_decisions(out);
+            }
+            handle::ControlCmd::ObserveBlocked {
+                conn,
+                worker,
+                pid,
+                reply,
+            } => {
+                let dispatch_step = self
+                    .connections
+                    .dispatch_step(conn)
+                    .filter(|&step| self.is_blocking_poll_valid(conn, worker, pid, step));
+                let Some(dispatch_step) = dispatch_step else {
+                    let _ = reply.send(Ok(broker::ObserveBlockedOutcome::Unblocked));
+                    return;
+                };
+
+                out.push(effects::BrokerEffect::PollBlockingPids {
+                    conn,
+                    worker,
+                    pid,
+                    dispatch_step,
+                    reply,
+                });
+            }
+            handle::ControlCmd::TeardownAndTerminate {
+                conn,
+                worker,
+                pid,
+                reply,
+            } => {
+                self.start_terminate(conn, worker, pid, reply, out);
+            }
+        }
+    }
+
+    fn do_attach_connection(
+        &mut self,
+        worker: ids::WorkerId,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<ids::ConnectionId, error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+
+        if matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Done)
+        ) {
+            tracing::warn!(
+                worker = %worker,
+                ?pid,
+                "worker reconnected after entering terminal Done state"
+            );
+        }
+
+        Ok(self.connections.attach(worker, pid))
+    }
+
+    fn handle_request_step(
+        &mut self,
+        conn: ids::ConnectionId,
+        worker: ids::WorkerId,
+        pid: Option<cancel::BackendPid>,
+        reply: connections::StepGrantReply,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        if self.is_stopping() {
+            let _ = reply.send(Err(error::ProxyError::BrokerClosed));
+            return;
+        }
+
+        if let Err(err) = self.ensure_worker_registered(worker) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+
+        if let Err(reply) = self.connections.enqueue_waiter(conn, worker, pid, reply) {
+            let _ = reply.send(Err(error::ProxyError::SessionClosed {
+                detail: "step requested on detached or terminating connection",
+            }));
+            return;
+        }
+
+        if matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Parked)
+        ) {
+            let _ = self.engines.coordinator.mark_runnable(worker);
+        }
+
+        self.pump_decisions(out);
+    }
+
+    fn ensure_worker_registered(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
+        if self.engines.coordinator.worker_state(worker).is_some() {
+            return Ok(());
+        }
+
+        self.engines.coordinator.register_worker(worker)?;
+        // Park until the worker actively submits a step so idle Rust futures never stall siblings.
+        self.engines.coordinator.mark_parked(worker)?;
+        self.connections.ensure_worker(worker);
+
+        Ok(())
+    }
+
+    fn do_mark_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+        self.connections.clear_active_for_worker(worker);
+
+        if matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Runnable | coordinator::WorkerState::InFlight)
+        ) {
+            self.engines.coordinator.mark_parked(worker)?;
+        }
+
+        Ok(())
+    }
+
+    fn do_mark_unparked(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+
+        if self.connections.has_waiters(worker)
+            && matches!(
+                self.engines.coordinator.worker_state(worker),
+                Some(coordinator::WorkerState::Parked)
+            )
+        {
+            self.engines.coordinator.mark_runnable(worker)?;
+        }
+
+        Ok(())
+    }
+
+    fn do_detach_connection(
+        &mut self,
+        conn: ids::ConnectionId,
+        worker: ids::WorkerId,
+    ) -> Result<(), error::ProxyError> {
+        let (was_active, has_remaining) = self.connections.detach(conn, worker);
+
+        if !has_remaining && self.connections.take_done_pending(worker) {
+            return self.finish_worker_done(worker);
+        }
+
+        if was_active || !has_remaining {
+            self.release_removed_step_state(worker)?;
+
+            if !self.connections.has_waiters(worker)
+                && !self.connections.worker_has_active(worker)
+                && matches!(
+                    self.engines.coordinator.worker_state(worker),
+                    Some(coordinator::WorkerState::Runnable)
+                )
+            {
+                let _ = self.engines.coordinator.mark_parked(worker);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn do_mark_done(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+
+        if self.connections.has_connections(worker) {
+            // Defer releasing LockGraph edges until all live PostgreSQL connections detach.
+            self.connections.mark_done_pending(worker);
+            return Ok(());
+        }
+
+        let _ = self.connections.take_done_pending(worker);
+        self.finish_worker_done(worker)
+    }
+
+    pub(super) fn finish_worker_done(
+        &mut self,
+        worker: ids::WorkerId,
+    ) -> Result<(), error::ProxyError> {
+        self.connections.clear_active_for_worker(worker);
+
+        match self.engines.coordinator.worker_state(worker) {
+            Some(coordinator::WorkerState::Done | coordinator::WorkerState::Terminating) => {
+                return Ok(());
+            }
+            Some(coordinator::WorkerState::Parked | coordinator::WorkerState::Blocked) => {
+                self.engines.coordinator.mark_runnable(worker)?;
+            }
+            Some(coordinator::WorkerState::Runnable | coordinator::WorkerState::InFlight)
+            | None => {}
+            Some(other) => {
+                tracing::warn!(worker = %worker, state = ?other, "unhandled worker state in finish_worker_done");
+                return Err(error::ProxyError::UnhandledSchedulerState {
+                    context: "finish_worker_done",
+                    state: format!("{other:?}"),
+                });
+            }
+        }
+
+        self.engines.coordinator.mark_done(worker)?;
+
+        Ok(())
+    }
+
+    fn do_evaluate_site(
+        &mut self,
+        worker: ids::WorkerId,
+        kind: fault::SiteKind,
+        sql_fingerprint: Option<trace::SqlFingerprint>,
+        isolation: Option<fault::IsolationLevel>,
+    ) -> Result<fault::FaultAction, error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+
+        let site =
+            self.ledger
+                .record_site_with_context(worker, kind, sql_fingerprint, isolation)?;
+        let effective_isolation = isolation.unwrap_or(self.config.proxy.isolation_level);
+        let action = self
+            .engines
+            .fault_injector
+            .evaluate(&site, effective_isolation);
+
+        if let Some(fault_kind) = action.fault_kind() {
+            let step = self.engines.coordinator.current_step();
+            self.ledger.record_fault(&site, fault_kind);
+            self.engines
+                .coordinator
+                .emit_event(&trace::TraceEvent::FaultInjected {
+                    step,
+                    worker: site.worker,
+                    site_index: site.index,
+                    kind: fault_kind,
+                });
+        }
+
+        Ok(action)
+    }
+
+    fn do_choose(
+        &mut self,
+        worker: ids::WorkerId,
+        domain: choice::ChoiceDomain,
+    ) -> Result<choice::ChoiceValue, error::ProxyError> {
+        self.ensure_worker_registered(worker)?;
+
+        if let Some(
+            state @ (coordinator::WorkerState::Done | coordinator::WorkerState::Terminating),
+        ) = self.engines.coordinator.worker_state(worker)
+        {
+            return Err(core_error::CoreError::InvalidWorkerState {
+                worker,
+                state,
+                action: coordinator::WorkerAction::Choose,
+            }
+            .into());
+        }
+
+        let _ = self.ledger.peek_next_choice_index()?;
+        let value = match self.engines.choice_oracle.choose(worker, domain) {
+            Ok(value) => value,
+            Err(err) => {
+                if matches!(err, core_error::CoreError::ChoiceDiverged { .. }) {
+                    self.record_draining_fatal_error(error::ProxyError::Core(err.clone()));
+                }
+
+                return Err(err.into());
+            }
+        };
+        let decision = self.ledger.record_choice(worker, domain, value)?;
+        let step = self.engines.coordinator.current_step();
+
+        self.engines
+            .coordinator
+            .emit_event(&trace::TraceEvent::ChoiceMade { step, decision });
+
+        Ok(decision.value())
+    }
+
+    pub(super) fn record_draining_fatal_error(&mut self, err: error::ProxyError) {
+        let shared = Arc::new(err);
+
+        self.connections
+            .fail_all_waiters_with(|| error::ProxyError::clone_fatal(&shared));
+        let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
+
+        if self.health.is_healthy() {
+            self.health = BrokerHealth::Draining(shared);
+        }
+    }
+
+    pub(super) fn record_fatal_error(&mut self, err: error::ProxyError) {
+        self.record_fatal_arc(Arc::new(err));
+    }
+
+    pub(super) fn record_fatal_arc(&mut self, shared: Arc<error::ProxyError>) {
+        self.connections
+            .fail_all_waiters_with(|| error::ProxyError::clone_fatal(&shared));
+        let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
+
+        let retained = match &self.health {
+            BrokerHealth::Healthy { .. } => shared,
+            BrokerHealth::Draining(existing) | BrokerHealth::ImmediateStop(existing) => {
+                Arc::clone(existing)
+            }
+        };
+        self.health = BrokerHealth::ImmediateStop(retained);
+    }
+
+    pub(super) fn clone_current_fatal(&self) -> error::ProxyError {
+        self.health.fatal_error().map_or(
+            error::ProxyError::BrokerClosed,
+            error::ProxyError::clone_fatal,
+        )
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn assert_invariants(&self) {
+        self.connections.assert_invariants();
+
+        for worker in self.connections.registered_workers() {
+            assert!(
+                self.engines.coordinator.worker_state(worker).is_some(),
+                "registered worker {worker} missing from coordinator"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_check(&self) {
+        self.assert_invariants();
+    }
+
+    #[cfg(not(debug_assertions))]
+    const fn debug_check(&self) {}
+
+    #[cfg(test)]
+    pub(super) fn worker_state(&self, worker: ids::WorkerId) -> Option<coordinator::WorkerState> {
+        self.engines.coordinator.worker_state(worker)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_attach(
+        &mut self,
+        worker: ids::WorkerId,
+        pid: Option<cancel::BackendPid>,
+    ) -> ids::ConnectionId {
+        self.do_attach_connection(worker, pid).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_enqueue_waiter(
+        &mut self,
+        conn: ids::ConnectionId,
+        worker: ids::WorkerId,
+        pid: Option<cancel::BackendPid>,
+        reply: connections::StepGrantReply,
+    ) {
+        self.connections
+            .enqueue_waiter(conn, worker, pid, reply)
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pump(&mut self) -> Vec<effects::BrokerEffect> {
+        let mut out = Vec::new();
+        self.pump_decisions(&mut out);
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_policy(&self) -> &P {
+        self.engines.coordinator.policy()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_choose(
+        &mut self,
+        worker: ids::WorkerId,
+        domain: choice::ChoiceDomain,
+    ) -> Result<choice::ChoiceValue, error::ProxyError> {
+        self.do_choose(worker, domain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_mark_done(
+        &mut self,
+        worker: ids::WorkerId,
+    ) -> Result<(), error::ProxyError> {
+        self.do_mark_done(worker)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ensure_registered(&mut self, worker: ids::WorkerId) {
+        self.ensure_worker_registered(worker).unwrap();
+    }
+}

@@ -1,0 +1,33 @@
+[package]
+name = "pgsim-testdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgsim-testdb"
+readme = "README.md"
+description = "Zero-zombie ephemeral PostgreSQL test database harness and proxy fixtures"
+keywords = ["postgres", "testing", "database", "ephemeral", "harness"]
+categories = ["asynchronous", "database", "development-tools::testing"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+testcontainers = ["dep:testcontainers", "dep:testcontainers-modules"]
+
+[lints]
+workspace = true
+
+[dependencies]
+pgsim-core.workspace = true
+pgsim-proxy.workspace = true
+testcontainers = { version = "0.27", features = ["reusable-containers"], optional = true }
+testcontainers-modules = { version = "0.15", features = ["postgres"], optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
+tracing.workspace = true

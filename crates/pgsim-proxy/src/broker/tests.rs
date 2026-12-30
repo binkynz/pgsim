@@ -1,0 +1,1041 @@
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use pgsim_core::{choice, coordinator, error as core_error, fault, ids, observer, policy, trace};
+use pgwire_core::{backend, cancel};
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::{error, test_support};
+
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const TEST_RESPONSIVE_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn idle_completion(pid: Option<cancel::BackendPid>) -> StepCompletion {
+    StepCompletion {
+        pid,
+        tx_status: backend::TransactionStatus::Idle,
+        tx_transition: StepTxTransition::Normal,
+        wire_signals: UnitWireSignals::default(),
+        sql_fingerprint: None,
+    }
+}
+
+#[tokio::test]
+async fn broker_exits_when_external_handles_drop() {
+    let (broker, handle) = test_support::make_broker(Arc::new(test_support::StubControl::new()));
+    let task = tokio::spawn(broker.run());
+    drop(handle);
+
+    let out = tokio::time::timeout(TEST_WAIT_TIMEOUT, task)
+        .await
+        .expect("broker should exit when all handles drop")
+        .unwrap();
+    assert!(out.outcome.is_ok());
+}
+
+#[tokio::test]
+async fn teardown_failure_preserves_exact_error_variant() {
+    let control = Arc::new(test_support::StubControl::with_fail_teardown(true));
+    let (broker, handle) = test_support::make_broker(control);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(101);
+
+    let task = tokio::spawn(broker.run());
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    handle.register_worker(w2).await.unwrap();
+
+    let err = handle
+        .teardown_and_terminate(c1, w1, pid1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, error::ProxyError::TeardownTimeout { .. }));
+
+    let broker_err = task.await.unwrap().outcome.unwrap_err();
+    assert!(
+        matches!(broker_err, error::ProxyError::TeardownTimeout { .. }),
+        "expected exact TeardownTimeout preserved, got {broker_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropped_step_grant_receiver_does_not_deadlock_sibling() {
+    let (_shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, _shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+
+    let c1 = state.test_attach(w1, None);
+    let c2 = state.test_attach(w2, None);
+
+    let (tx1, rx1) = oneshot::channel();
+    drop(rx1);
+    let (tx2, rx2) = oneshot::channel();
+
+    state.test_enqueue_waiter(c1, w1, None, tx1);
+    state.test_enqueue_waiter(c2, w2, None, tx2);
+    let _ = state.test_pump();
+
+    assert!(rx2.await.unwrap().is_ok());
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+}
+
+#[tokio::test]
+async fn sibling_connection_and_pending_done_prevent_premature_done() {
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) = test_support::make_broker(control);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid_a = cancel::BackendPid(201);
+    let pid_b = cancel::BackendPid(202);
+
+    let task = tokio::spawn(broker.run());
+    let c_a = handle.attach_connection(w1, Some(pid_a)).await.unwrap();
+    let c_b = handle.attach_connection(w1, Some(pid_b)).await.unwrap();
+    handle.register_worker(w2).await.unwrap();
+
+    handle.mark_done(w1).await.unwrap();
+    assert_ne!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Done)
+    );
+
+    handle.detach_connection(c_a, w1).await.unwrap();
+    assert_ne!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Done)
+    );
+
+    let w2_step = {
+        let h = handle.clone();
+        let c_w2 = h.attach_connection(w2, None).await.unwrap();
+        tokio::spawn(async move { h.request_step(c_w2, w2, None).await })
+    };
+    handle.detach_connection(c_b, w1).await.unwrap();
+
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Done)
+    );
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, w2_step)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().outcome.unwrap();
+}
+
+#[tokio::test]
+async fn drain_waiter_polls_blocking_pids_and_emits_wakeup() {
+    let obs = test_support::RecordingObserver::default();
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) =
+        test_support::make_broker_with_observer(Arc::clone(&control), obs.clone());
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(301);
+    let pid2 = cancel::BackendPid(302);
+
+    let task = tokio::spawn(broker.run());
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    let c2 = handle.attach_connection(w2, Some(pid2)).await.unwrap();
+
+    handle.request_step(c2, w2, Some(pid2)).await.unwrap();
+    *control.blocking_pids.lock().unwrap() = vec![pid1];
+    assert_eq!(
+        handle.observe_blocked(c2, w2, pid2).await.unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+
+    *control.blocking_pids.lock().unwrap() = Vec::new();
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
+        loop {
+            if handle.status().await.unwrap().workers.get(&w2)
+                == Some(&coordinator::WorkerState::Runnable)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("w2 should be drained and kept Runnable while its PG step is still active");
+
+    // Once w2's unblocked PostgreSQL step finishes, complete_step records it and parks w2.
+    handle
+        .complete_step(c2, w2, idle_completion(Some(pid2)))
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w2),
+        Some(&coordinator::WorkerState::Parked)
+    );
+
+    handle.shutdown().await.unwrap();
+    let outcome = task.await.unwrap().outcome.unwrap();
+    assert!(control.blocking_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        outcome
+            .trace
+            .events()
+            .iter()
+            .filter(
+                |e| matches!(e, trace::TraceEvent::WakeupObserved { worker, .. } if *worker == w2)
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcome
+            .trace
+            .events()
+            .iter()
+            .filter(|e| matches!(e, trace::TraceEvent::Step { worker, .. } if *worker == w2))
+            .count(),
+        1
+    );
+    assert_eq!(obs.snapshot(), outcome.trace.events());
+}
+
+#[tokio::test]
+async fn drain_poll_error_preserves_drain_poll_failed_variant() {
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) = test_support::make_broker(Arc::clone(&control));
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(601);
+    let pid2 = cancel::BackendPid(602);
+
+    let task = tokio::spawn(broker.run());
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    let c2 = handle.attach_connection(w2, Some(pid2)).await.unwrap();
+
+    handle.request_step(c2, w2, Some(pid2)).await.unwrap();
+    *control.blocking_pids.lock().unwrap() = vec![pid1];
+    assert_eq!(
+        handle.observe_blocked(c2, w2, pid2).await.unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+
+    control.fail_blocking.store(true, Ordering::SeqCst);
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+
+    let err = tokio::time::timeout(TEST_WAIT_TIMEOUT, task)
+        .await
+        .expect("broker should stop immediately on drain poll failure")
+        .unwrap()
+        .outcome
+        .unwrap_err();
+    assert!(matches!(err, error::ProxyError::DrainPollFailed { .. }));
+}
+
+#[tokio::test]
+async fn status_and_shutdown_stay_responsive_during_slow_teardown() {
+    let (stub, entered, release) = test_support::StubControl::gated();
+    let (broker, handle) = test_support::make_broker(Arc::new(stub));
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(777);
+
+    let task = tokio::spawn(broker.run());
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+
+    let teardown = {
+        let h = handle.clone();
+        tokio::spawn(async move { h.teardown_and_terminate(c1, w1, pid1).await })
+    };
+
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, entered.notified())
+        .await
+        .expect("teardown should enter ControlExecutor");
+
+    // Status must answer immediately even while terminate_and_wait is blocked!
+    let status = tokio::time::timeout(TEST_RESPONSIVE_TIMEOUT, handle.status())
+        .await
+        .expect("status must not be blocked by in-flight teardown")
+        .unwrap();
+    assert_eq!(
+        status.workers.get(&w1),
+        Some(&coordinator::WorkerState::Terminating)
+    );
+
+    release.notify_waiters();
+    teardown.await.unwrap().unwrap();
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().outcome.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_diverged_preserves_policy_and_drains_teardown() {
+    let control = Arc::new(test_support::StubControl::new());
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Scripted,
+    );
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(901);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::scripted::Scripted::new(vec![w2]),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    let mut shutdown_rx = handle.subscribe_shutdown();
+    let task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+
+    let step_err = handle.request_step(c1, w1, Some(pid1)).await.unwrap_err();
+    assert!(matches!(
+        step_err,
+        error::ProxyError::Core(core_error::CoreError::ScheduleDiverged {
+            expected: Some(w),
+        }) if w == w2
+    ));
+
+    assert_eq!(*shutdown_rx.borrow_and_update(), ShutdownSignal::Stopping);
+
+    let choice_err = handle
+        .choose(w1, choice::ChoiceDomain::new(2).unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        choice_err,
+        error::ProxyError::Core(core_error::CoreError::ScheduleDiverged { .. })
+    ));
+
+    // Teardown still executes while draining so live PostgreSQL backends never leak.
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+
+    handle.shutdown().await.unwrap();
+    let run_out = tokio::time::timeout(TEST_WAIT_TIMEOUT, task)
+        .await
+        .expect("broker should terminate after shutdown in draining mode")
+        .unwrap();
+    assert!(matches!(
+        run_out.outcome.unwrap_err(),
+        error::ProxyError::Core(core_error::CoreError::ScheduleDiverged {
+            expected: Some(w),
+        }) if w == w2
+    ));
+    let _recovered_policy: policy::scripted::Scripted = run_out.policy;
+}
+
+#[tokio::test]
+async fn sleep_set_pruned_preserves_dpor_policy_on_exit() {
+    let control = Arc::new(test_support::StubControl::new());
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(911);
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap())
+        .with_max_steps(std::num::NonZeroUsize::new(1).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    let task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    handle.register_worker(w2).await.unwrap();
+
+    handle.request_step(c1, w1, Some(pid1)).await.unwrap();
+    handle
+        .complete_step(c1, w1, idle_completion(Some(pid1)))
+        .await
+        .unwrap();
+
+    let err = handle.request_step(c1, w1, Some(pid1)).await.unwrap_err();
+    assert!(matches!(
+        err,
+        error::ProxyError::Core(core_error::CoreError::MaxStepsExceeded { max_steps: 1 })
+    ));
+
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let run_out = task.await.unwrap();
+    assert!(matches!(
+        run_out.outcome.unwrap_err(),
+        error::ProxyError::Core(core_error::CoreError::MaxStepsExceeded { max_steps: 1 })
+    ));
+    let trace = run_out.policy.build_trace(&[]);
+    assert_eq!(trace.steps().len(), 1);
+    assert_eq!(trace.steps()[0].worker, w1);
+}
+
+#[tokio::test]
+async fn choice_diverged_drains_teardown_and_fails_broker_on_shutdown() {
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) = test_support::make_broker(control);
+    let broker = broker.with_choice_oracle(choice::ScriptedChoices::new(Vec::new()));
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(921);
+    let d2 = choice::ChoiceDomain::new(2).unwrap();
+    let mut shutdown_rx = handle.subscribe_shutdown();
+    let task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    let err = handle.choose(w1, d2).await.unwrap_err();
+    assert!(matches!(
+        err,
+        error::ProxyError::Core(core_error::CoreError::ChoiceDiverged {
+            index: choice::ChoiceIndex(0),
+        })
+    ));
+    assert_eq!(*shutdown_rx.borrow_and_update(), ShutdownSignal::Stopping);
+
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let broker_err = task.await.unwrap().outcome.unwrap_err();
+    assert!(matches!(
+        broker_err,
+        error::ProxyError::Core(core_error::CoreError::ChoiceDiverged {
+            index: choice::ChoiceIndex(0),
+        })
+    ));
+}
+
+#[tokio::test]
+async fn do_choose_rejects_done_worker_without_advancing_oracle() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let d2 = choice::ChoiceDomain::new(2).unwrap();
+
+    state.test_ensure_registered(w1);
+    state.test_mark_done(w1).unwrap();
+
+    let err = state.test_choose(w1, d2).unwrap_err();
+    assert!(matches!(
+        err,
+        error::ProxyError::Core(core_error::CoreError::InvalidWorkerState { .. })
+    ));
+}
+
+#[tokio::test]
+async fn dropped_waiter_does_not_record_phantom_dpor_pick() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::BoundedExhaustive,
+    );
+    let dpor_cfg = policy::dpor::DporConfig::new(std::num::NonZeroUsize::new(4).unwrap());
+    let coord = coordinator::Coordinator::with_observer(
+        policy::dpor::DporPolicy::new(dpor_cfg),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+
+    let c1 = state.test_attach(w1, None);
+    let c2 = state.test_attach(w2, None);
+
+    let (tx1, rx1) = oneshot::channel();
+    drop(rx1);
+    let (tx2, rx2) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, None, tx1);
+    state.test_enqueue_waiter(c2, w2, None, tx2);
+    let _ = state.test_pump();
+
+    assert!(rx2.await.unwrap().is_ok());
+    let trace = state.test_policy().build_trace(&[]);
+    assert_eq!(trace.steps().len(), 1);
+    assert_eq!(trace.steps()[0].worker, w2);
+}
+
+#[tokio::test]
+async fn terminate_active_sibling_releases_in_flight_while_idle_sibling_preserves_it() {
+    let control = Arc::new(test_support::StubControl::new());
+    let (broker, handle) = test_support::make_broker(control);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid_active = cancel::BackendPid(931);
+    let pid_idle = cancel::BackendPid(932);
+    let pid_w2 = cancel::BackendPid(933);
+
+    let task = tokio::spawn(broker.run());
+    let c_active = handle
+        .attach_connection(w1, Some(pid_active))
+        .await
+        .unwrap();
+    let c_idle = handle.attach_connection(w1, Some(pid_idle)).await.unwrap();
+    let c_w2 = handle.attach_connection(w2, Some(pid_w2)).await.unwrap();
+
+    handle
+        .request_step(c_active, w1, Some(pid_active))
+        .await
+        .unwrap();
+
+    let w2_step = {
+        let h = handle.clone();
+        tokio::spawn(async move { h.request_step(c_w2, w2, Some(pid_w2)).await })
+    };
+    tokio::task::yield_now().await;
+
+    handle
+        .teardown_and_terminate(c_idle, w1, pid_idle)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::InFlight)
+    );
+    assert!(!w2_step.is_finished());
+
+    handle
+        .teardown_and_terminate(c_active, w1, pid_active)
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, w2_step)
+        .await
+        .expect("w2 should be unblocked once active sibling PID terminates")
+        .unwrap()
+        .unwrap();
+
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().outcome.unwrap();
+}
+
+#[tokio::test]
+async fn external_observer_and_outcome_trace_match_one_to_one() {
+    let obs = test_support::RecordingObserver::default();
+    let control = Arc::new(test_support::StubControl::new());
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(801);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        obs.clone(),
+    );
+    let plan = fault::FaultPlan::single(
+        fault::ScheduledFault {
+            worker: w1,
+            site_index: ids::SiteIndex(0),
+            kind: fault::FaultKind::SerializationFailure,
+        },
+        fault::FaultPolicy::permissive(),
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, plan, control);
+    let task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    handle.request_step(c1, w1, Some(pid1)).await.unwrap();
+    let action = handle
+        .evaluate_site(w1, fault::SiteKind::ExecutableQuery, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        action.fault_kind(),
+        Some(fault::FaultKind::SerializationFailure)
+    );
+    handle
+        .complete_step(c1, w1, idle_completion(Some(pid1)))
+        .await
+        .unwrap();
+    handle.teardown_and_terminate(c1, w1, pid1).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let outcome = task.await.unwrap().outcome.unwrap();
+    assert_eq!(obs.snapshot(), outcome.trace.events());
+}
+
+#[tokio::test]
+async fn done_pending_completes_when_last_terminating_conn_finishes_after_sibling_detach() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let pid_a = cancel::BackendPid(1101);
+
+    let conn_a = state.test_attach(w1, Some(pid_a));
+    let conn_b = state.test_attach(w1, None);
+    state.test_mark_done(w1).unwrap();
+
+    // Start terminating conn_a while conn_b is still live -> worker stays Parked.
+    let (term_tx, term_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::TeardownAndTerminate {
+            conn: conn_a,
+            worker: w1,
+            pid: pid_a,
+            reply: term_tx,
+        },
+    ));
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+
+    // Detach conn_b while conn_a is still terminating.
+    let (detach_tx, detach_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::DetachConnection {
+            conn: conn_b,
+            worker: w1,
+            reply: detach_tx,
+        },
+    ));
+    detach_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+
+    // Finish terminating conn_a -> done_pending must be consumed and worker transitions to Done.
+    let _ = state.handle_control_event(effects::ControlEvent::TerminateFinished {
+        conn: conn_a,
+        worker: w1,
+        result: Ok(()),
+        reply: term_tx_reply(),
+    });
+    drop(term_rx);
+    assert_eq!(state.worker_state(w1), Some(coordinator::WorkerState::Done));
+}
+
+fn term_tx_reply() -> oneshot::Sender<Result<(), error::ProxyError>> {
+    let (tx, _rx) = oneshot::channel();
+    tx
+}
+
+#[tokio::test]
+async fn stale_blocking_poll_and_drain_pid_reuse_are_ignored() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(1201);
+    let pid2 = cancel::BackendPid(1202);
+
+    let c1 = state.test_attach(w1, Some(pid1));
+    let c2 = state.test_attach(w2, Some(pid2));
+
+    let (tx1, rx1) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), tx1);
+    let _ = state.test_pump();
+    rx1.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Late poll from a previous step (step 99 != active step 0) must be ignored.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex(99),
+        result: Ok(vec![pid2]),
+        reply: reply_tx,
+    });
+    assert_eq!(
+        reply_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Unblocked
+    );
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Enqueueing a waiter with a PID already owned by c1 preserves the pid_index bijection.
+    let c1_reused = state.test_attach(w1, None);
+    let (reuse_tx, _reuse_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1_reused, w1, Some(pid1), reuse_tx);
+    state.assert_invariants();
+
+    // Mark w2 blocked on w1, then deliver a drain poll for a detached/reused (c2, pid1).
+    let (c2_step_tx, _c2_step_rx) = oneshot::channel();
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::DetachConnection {
+            conn: c1,
+            worker: w1,
+            reply: c2_step_tx,
+        },
+    ));
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: ids::StepIndex(99),
+        result: Ok(vec![pid1]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Unblocked
+    );
+}
+
+#[test]
+fn clone_fatal_preserves_teardown_and_drain_variants() {
+    let inner = Arc::new(error::ProxyError::BrokerClosed);
+    let drain = Arc::new(error::ProxyError::DrainPollFailed {
+        worker: ids::WorkerId(1),
+        pid: cancel::BackendPid(42),
+        source: Arc::clone(&inner),
+    });
+    let cloned_drain = error::ProxyError::clone_fatal(&drain);
+    assert!(matches!(
+        cloned_drain,
+        error::ProxyError::DrainPollFailed {
+            worker: ids::WorkerId(1),
+            pid: cancel::BackendPid(42),
+            ..
+        }
+    ));
+    assert!(cloned_drain.is_fatal_teardown());
+
+    let teardown = Arc::new(error::ProxyError::TeardownFailed {
+        detail: "boom".to_owned(),
+        source: Some(inner),
+    });
+    let cloned_teardown = error::ProxyError::clone_fatal(&teardown);
+    assert!(matches!(
+        cloned_teardown,
+        error::ProxyError::TeardownFailed { .. }
+    ));
+    assert!(cloned_teardown.is_fatal_teardown());
+}
+
+#[tokio::test]
+async fn control_executor_panic_fails_broker_with_task_join() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let panicked = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+    let effects = state.handle_control_event(effects::ControlEvent::TaskPanicked(panicked));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, effects::BrokerEffect::Stop))
+    );
+    let out = state.into_run_output();
+    assert!(matches!(out.outcome, Err(error::ProxyError::TaskJoin(_))));
+}
+
+#[tokio::test]
+async fn finish_drain_waiter_does_not_overwrite_in_flight_or_park_unblocked_step() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(501);
+    let pid2 = cancel::BackendPid(502);
+    let c1 = state.test_attach(w1, Some(pid1));
+    let c2 = state.test_attach(w2, Some(pid2));
+
+    let (w1_tx, w1_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), w1_tx);
+    let _ = state.test_pump();
+    assert!(w1_rx.await.unwrap().is_ok());
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Late DrainWaiterPolled for an InFlight worker must not overwrite InFlight -> Runnable.
+    let _ = state.handle_control_event(effects::ControlEvent::DrainWaiterPolled {
+        worker: w1,
+        result: Ok(vec![(c1, pid1, Vec::new())]),
+    });
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Mark w1 blocked on w2, then unblock via DrainWaiterPolled with a waiting w2.
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid2]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Blocked)
+    );
+
+    let (w2_tx, mut w2_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c2, w2, Some(pid2), w2_tx);
+    let _ = state.handle_control_event(effects::ControlEvent::DrainWaiterPolled {
+        worker: w1,
+        result: Ok(vec![(c1, pid1, Vec::new())]),
+    });
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Runnable)
+    );
+    assert!(
+        w2_rx.try_recv().is_err(),
+        "w2 must not run concurrently while unblocked w1 step is still active"
+    );
+
+    // Completing w1's still-running step must be recorded and then grant w2.
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c1,
+        worker: w1,
+        completion: idle_completion(Some(pid1)),
+        reply: done_tx,
+    }));
+    done_rx.await.unwrap().unwrap();
+    assert!(w2_rx.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn detach_blocked_conn_with_live_sibling_clears_wait_state() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(601);
+    let pid2 = cancel::BackendPid(602);
+    let c1 = state.test_attach(w1, Some(pid1));
+    let _c1_sibling = state.test_attach(w1, None);
+    let _c2 = state.test_attach(w2, Some(pid2));
+
+    let (w1_tx, w1_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), w1_tx);
+    let _ = state.test_pump();
+    assert!(w1_rx.await.unwrap().is_ok());
+
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid2]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+
+    let (detach_tx, detach_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::DetachConnection {
+            conn: c1,
+            worker: w1,
+            reply: detach_tx,
+        },
+    ));
+    detach_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+}
+
+#[tokio::test]
+async fn blocking_poll_ignored_while_capture_step_locks_in_flight() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(701);
+    let pid2 = cancel::BackendPid(702);
+    let c1 = state.test_attach(w1, Some(pid1));
+    let _c2 = state.test_attach(w2, Some(pid2));
+
+    let (w1_tx, w1_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), w1_tx);
+    let _ = state.test_pump();
+    assert!(w1_rx.await.unwrap().is_ok());
+
+    let (done_tx, _done_rx) = oneshot::channel();
+    let spawned = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c1,
+        worker: w1,
+        completion: idle_completion(Some(pid1)),
+        reply: done_tx,
+    }));
+    assert!(
+        spawned
+            .iter()
+            .any(|e| matches!(e, effects::BrokerEffect::CaptureStepLocks { .. }))
+    );
+
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid2]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Unblocked
+    );
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+}
+
+#[tokio::test]
+async fn step_metadata_preserves_blocked_by_before_wakeup_clears_edges() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(801);
+    let pid2 = cancel::BackendPid(802);
+    let c1 = state.test_attach(w1, Some(pid1));
+    let _c2 = state.test_attach(w2, Some(pid2));
+
+    let (w1_tx, w1_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), w1_tx);
+    let _ = state.test_pump();
+    assert!(w1_rx.await.unwrap().is_ok());
+
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid2]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Blocked)
+    );
+
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c1,
+        worker: w1,
+        completion: idle_completion(Some(pid1)),
+        reply: done_tx,
+    }));
+    done_rx.await.unwrap().unwrap();
+
+    let out = state.into_run_output().outcome.unwrap();
+    let step_meta = out.trace.events().iter().find_map(|ev| match ev {
+        trace::TraceEvent::Step {
+            worker,
+            meta: Some(meta),
+            ..
+        } if *worker == w1 => Some(meta),
+        _ => None,
+    });
+    let meta = step_meta.expect("expected StepMetadata on completed blocked worker step");
+    assert_eq!(meta.blocked_by, vec![w2]);
+}

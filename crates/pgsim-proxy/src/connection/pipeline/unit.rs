@@ -1,0 +1,522 @@
+//! Per-unit in-flight protocol, commit-buffering, and lock-wait tracking types for
+//! [`super::ConnectionPipeline`].
+
+use std::{collections::VecDeque, time::Duration};
+
+use pgsim_core::{fault, observer, trace};
+use pgwire_core::{backend, command_tag, frame, sqlstate};
+
+use super as pipeline;
+use super::super::sql_scan;
+use crate::broker;
+
+/// Tracks whether an active unit holds a broker-granted step turn to complete on `ReadyForQuery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::connection) enum StepOwnership {
+    /// No broker step grant is held by this unit.
+    Ungranted,
+    /// Broker granted a step turn for this unit; complete it when the unit finishes.
+    BrokerGranted,
+}
+
+/// Whether the trailing unsynced extended-query batch already holds a broker step grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::connection) enum ExtendedBatchGrant {
+    /// No trailing unsynced extended unit holds a broker step grant.
+    NotHeld,
+    /// An earlier `Execute` in the current unsynced batch already acquired a broker step grant.
+    Held,
+}
+
+/// Whether a unit's backend `ReadyForQuery` should be forwarded to the client or swallowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::connection) enum RfqDisposition {
+    /// Forward `ReadyForQuery` to the client.
+    Forward,
+    /// Swallow `ReadyForQuery` (for example, an injected query behind a client `Flush`).
+    Swallow,
+}
+
+/// Protocol shape of a client execution unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::connection) enum UnitKind {
+    /// Simple query (`'Q'`), always synced immediately.
+    Simple,
+    /// Extended-query execution batch (`'E'` ... `'S'`).
+    Extended,
+}
+
+/// Whether a queued client unit has received its closing `Sync` boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnitSyncState {
+    Unsynced,
+    Synced,
+}
+
+/// Lock-wait polling timer state for a tracked execution unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::connection) enum WaitProbe {
+    /// No lock-wait probe timer is active.
+    Disarmed,
+    /// Poll `pg_blocking_pids()` after `next_delay`.
+    Armed { next_delay: Duration },
+}
+
+/// Algebraic state of commit/DML buffering with its attributed SQL fingerprint and effective
+/// isolation level captured prior to transaction teardown.
+enum CommitBoundary {
+    Observing,
+    InExplicitTx,
+    BufferedCommit {
+        frames: Vec<frame::RawFrame>,
+        fingerprint: Option<trace::SqlFingerprint>,
+        isolation: Option<fault::IsolationLevel>,
+    },
+    BufferedAutocommitDml {
+        frames: Vec<frame::RawFrame>,
+        fingerprint: Option<trace::SqlFingerprint>,
+        isolation: Option<fault::IsolationLevel>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxActivity {
+    Normal,
+    Ended,
+    Ambiguous,
+}
+
+/// Protocol-specific shape, sync state, and SQL fingerprint queue for a [`ClientUnit`].
+pub(super) enum UnitProtocol {
+    Simple {
+        fingerprint: Option<trace::SqlFingerprint>,
+    },
+    Extended {
+        sync_state: UnitSyncState,
+        fingerprints: VecDeque<Option<trace::SqlFingerprint>>,
+    },
+}
+
+impl UnitProtocol {
+    pub(super) const fn simple(fingerprint: Option<trace::SqlFingerprint>) -> Self {
+        Self::Simple { fingerprint }
+    }
+
+    pub(super) fn extended(
+        sync_state: UnitSyncState,
+        first_fingerprint: Option<trace::SqlFingerprint>,
+    ) -> Self {
+        let mut fingerprints = VecDeque::new();
+        fingerprints.push_back(first_fingerprint);
+
+        Self::Extended {
+            sync_state,
+            fingerprints,
+        }
+    }
+
+    pub(super) const fn extended_empty_synced() -> Self {
+        Self::Extended {
+            sync_state: UnitSyncState::Synced,
+            fingerprints: VecDeque::new(),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) const fn is_synced(&self) -> bool {
+        match self {
+            Self::Simple { .. } => true,
+            Self::Extended { sync_state, .. } => matches!(sync_state, UnitSyncState::Synced),
+        }
+    }
+
+    pub(super) const fn is_unsynced_extended(&self) -> bool {
+        matches!(
+            self,
+            Self::Extended {
+                sync_state: UnitSyncState::Unsynced,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn peek_fingerprint(&self) -> Option<trace::SqlFingerprint> {
+        match self {
+            Self::Simple { fingerprint } => *fingerprint,
+            Self::Extended { fingerprints, .. } => fingerprints.front().copied().flatten(),
+        }
+    }
+
+    pub(super) fn peek_fingerprint_slot(&self) -> Option<Option<trace::SqlFingerprint>> {
+        match self {
+            Self::Simple { fingerprint } => Some(*fingerprint),
+            Self::Extended { fingerprints, .. } => fingerprints.front().copied(),
+        }
+    }
+
+    pub(super) fn pop_fingerprint(&mut self) -> Option<trace::SqlFingerprint> {
+        match self {
+            Self::Simple { fingerprint } => *fingerprint,
+            Self::Extended { fingerprints, .. } => fingerprints.pop_front().flatten(),
+        }
+    }
+
+    pub(super) fn push_extended_fingerprint(&mut self, fp: Option<trace::SqlFingerprint>) {
+        if let Self::Extended { fingerprints, .. } = self {
+            fingerprints.push_back(fp);
+        }
+    }
+
+    pub(super) fn clear_extended_fingerprints(&mut self) {
+        if let Self::Extended { fingerprints, .. } = self {
+            fingerprints.clear();
+        }
+    }
+
+    pub(super) const fn mark_synced(&mut self) {
+        if let Self::Extended { sync_state, .. } = self {
+            *sync_state = UnitSyncState::Synced;
+        }
+    }
+}
+
+/// Transaction status, commit-buffering boundary, and completion activity for one [`ClientUnit`].
+pub(super) struct UnitTxTracker {
+    pub(super) effective_status: backend::TransactionStatus,
+    boundary: CommitBoundary,
+    activity: TxActivity,
+}
+
+impl UnitTxTracker {
+    const fn new(effective_status: backend::TransactionStatus) -> Self {
+        Self {
+            effective_status,
+            boundary: CommitBoundary::Observing,
+            activity: TxActivity::Normal,
+        }
+    }
+
+    fn advance_boundary(
+        &mut self,
+        cmd_kind: command_tag::CommandKind,
+        is_full_rollback: bool,
+        cmd_fp: Option<trace::SqlFingerprint>,
+        pre_cmd_isolation: Option<fault::IsolationLevel>,
+        frame: &frame::RawFrame,
+    ) -> pipeline::FrameEmit {
+        match &mut self.boundary {
+            CommitBoundary::BufferedCommit { frames, .. } => {
+                frames.push(frame.clone());
+                pipeline::FrameEmit::None
+            }
+            CommitBoundary::BufferedAutocommitDml { frames, .. } => {
+                if cmd_kind.is_commit() {
+                    let mut moved = std::mem::take(frames);
+                    moved.push(frame.clone());
+                    self.boundary = CommitBoundary::BufferedCommit {
+                        frames: moved,
+                        fingerprint: cmd_fp,
+                        isolation: pre_cmd_isolation,
+                    };
+                    return pipeline::FrameEmit::None;
+                }
+                if is_full_rollback {
+                    let flushed = std::mem::take(frames);
+                    self.boundary = CommitBoundary::Observing;
+                    self.effective_status = backend::TransactionStatus::Idle;
+                    return pipeline::FrameEmit::FlushThenCurrent(flushed);
+                }
+
+                frames.push(frame.clone());
+                pipeline::FrameEmit::None
+            }
+            CommitBoundary::InExplicitTx => {
+                if cmd_kind.is_commit() {
+                    self.boundary = CommitBoundary::BufferedCommit {
+                        frames: vec![frame.clone()],
+                        fingerprint: cmd_fp,
+                        isolation: pre_cmd_isolation,
+                    };
+                    return pipeline::FrameEmit::None;
+                }
+                if is_full_rollback {
+                    self.boundary = CommitBoundary::Observing;
+                    self.effective_status = backend::TransactionStatus::Idle;
+                }
+
+                pipeline::FrameEmit::Current
+            }
+            CommitBoundary::Observing => {
+                if cmd_kind.is_commit() {
+                    self.boundary = CommitBoundary::BufferedCommit {
+                        frames: vec![frame.clone()],
+                        fingerprint: cmd_fp,
+                        isolation: pre_cmd_isolation,
+                    };
+                    return pipeline::FrameEmit::None;
+                }
+                if cmd_kind.is_begin() {
+                    self.boundary = CommitBoundary::InExplicitTx;
+                    return pipeline::FrameEmit::Current;
+                }
+                if is_full_rollback {
+                    self.effective_status = backend::TransactionStatus::Idle;
+                    return pipeline::FrameEmit::Current;
+                }
+                if cmd_kind.is_dml_write()
+                    && matches!(self.effective_status, backend::TransactionStatus::Idle)
+                {
+                    self.boundary = CommitBoundary::BufferedAutocommitDml {
+                        frames: vec![frame.clone()],
+                        fingerprint: cmd_fp,
+                        isolation: pre_cmd_isolation,
+                    };
+                    return pipeline::FrameEmit::None;
+                }
+
+                pipeline::FrameEmit::Current
+            }
+        }
+    }
+
+    fn buffer_if_pending(&mut self, frame: &frame::RawFrame) -> pipeline::FrameEmit {
+        match &mut self.boundary {
+            CommitBoundary::BufferedCommit { frames, .. }
+            | CommitBoundary::BufferedAutocommitDml { frames, .. } => {
+                frames.push(frame.clone());
+                pipeline::FrameEmit::None
+            }
+            CommitBoundary::Observing | CommitBoundary::InExplicitTx => {
+                pipeline::FrameEmit::Current
+            }
+        }
+    }
+
+    fn into_buffered_frames(self) -> Vec<frame::RawFrame> {
+        match self.boundary {
+            CommitBoundary::BufferedCommit { frames, .. }
+            | CommitBoundary::BufferedAutocommitDml { frames, .. } => frames,
+            CommitBoundary::Observing | CommitBoundary::InExplicitTx => Vec::new(),
+        }
+    }
+
+    fn take_site_and_frames(
+        &mut self,
+        status: backend::TransactionStatus,
+    ) -> (
+        Option<fault::SiteKind>,
+        Option<trace::SqlFingerprint>,
+        Option<fault::IsolationLevel>,
+        Vec<frame::RawFrame>,
+    ) {
+        let old = std::mem::replace(&mut self.boundary, CommitBoundary::Observing);
+
+        match old {
+            CommitBoundary::BufferedCommit {
+                frames,
+                fingerprint,
+                isolation,
+            } => (
+                Some(fault::SiteKind::CommitBoundary),
+                fingerprint,
+                isolation,
+                frames,
+            ),
+            CommitBoundary::BufferedAutocommitDml {
+                frames,
+                fingerprint,
+                isolation,
+            } => {
+                let site = matches!(status, backend::TransactionStatus::Idle)
+                    .then_some(fault::SiteKind::AutocommitDml);
+                (site, fingerprint, isolation, frames)
+            }
+            CommitBoundary::Observing | CommitBoundary::InExplicitTx => {
+                (None, None, None, Vec::new())
+            }
+        }
+    }
+
+    const fn tx_transition(&self, status: backend::TransactionStatus) -> broker::StepTxTransition {
+        match (self.activity, status) {
+            (TxActivity::Normal, _) => broker::StepTxTransition::Normal,
+            (TxActivity::Ended, backend::TransactionStatus::Idle) => {
+                broker::StepTxTransition::TxEnded
+            }
+            (TxActivity::Ended, _) | (TxActivity::Ambiguous, _) => {
+                broker::StepTxTransition::Ambiguous
+            }
+        }
+    }
+}
+
+/// Per-unit tracking state owned while a client execution unit is in flight.
+pub(super) struct ClientUnit {
+    pub(super) protocol: UnitProtocol,
+    pub(super) step_ownership: StepOwnership,
+    pub(super) rfq_disposition: RfqDisposition,
+    pub(super) tx: UnitTxTracker,
+    pub(super) wait_probe: WaitProbe,
+    pub(super) wire_signals: broker::UnitWireSignals,
+    pub(super) last_sql_fingerprint: Option<trace::SqlFingerprint>,
+}
+
+impl ClientUnit {
+    pub(super) fn new(
+        protocol: UnitProtocol,
+        tx_status: backend::TransactionStatus,
+        step_ownership: StepOwnership,
+        rfq_disposition: RfqDisposition,
+        wait_probe: WaitProbe,
+    ) -> Self {
+        let last_sql_fingerprint = protocol.peek_fingerprint();
+
+        Self {
+            protocol,
+            step_ownership,
+            rfq_disposition,
+            tx: UnitTxTracker::new(tx_status),
+            wait_probe,
+            wire_signals: broker::UnitWireSignals::new(tx_status),
+            last_sql_fingerprint,
+        }
+    }
+
+    pub(super) const fn armed_poll_delay(&self) -> Option<Duration> {
+        match self.wait_probe {
+            WaitProbe::Disarmed => None,
+            WaitProbe::Armed { next_delay } => Some(next_delay),
+        }
+    }
+
+    pub(super) const fn set_poll_delay(&mut self, next_delay: Duration) {
+        if matches!(self.wait_probe, WaitProbe::Armed { .. }) {
+            self.wait_probe = WaitProbe::Armed { next_delay };
+        }
+    }
+
+    pub(super) fn record_command_complete(
+        &mut self,
+        cmd_kind: command_tag::CommandKind,
+        effects: &[sql_scan::StmtEffect],
+        frame: &frame::RawFrame,
+        pre_cmd_isolation: Option<fault::IsolationLevel>,
+    ) -> pipeline::FrameEmit {
+        self.wire_signals
+            .record_command(observer::CommandBucket::from_command_kind(cmd_kind));
+        let cmd_fp = self.protocol.pop_fingerprint();
+        if cmd_fp.is_some() {
+            self.last_sql_fingerprint = cmd_fp;
+        }
+
+        let is_rollback_to_savepoint = effects
+            .iter()
+            .any(|effect| matches!(effect, sql_scan::StmtEffect::RollbackToSavepoint(_)));
+        let is_rollback_and_chain = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                sql_scan::StmtEffect::EndTransaction(sql_scan::EndTxKind::RollbackAndChain)
+            )
+        });
+        let is_full_rollback = matches!(cmd_kind, command_tag::CommandKind::Rollback)
+            && !is_rollback_to_savepoint
+            && !is_rollback_and_chain;
+
+        let ends_tx = cmd_kind.is_commit()
+            || (matches!(cmd_kind, command_tag::CommandKind::Rollback)
+                && !is_rollback_to_savepoint);
+        self.tx.activity = match (self.tx.activity, ends_tx) {
+            (TxActivity::Normal, false) => TxActivity::Normal,
+            (TxActivity::Normal, true) => TxActivity::Ended,
+            (TxActivity::Ended | TxActivity::Ambiguous, _) => TxActivity::Ambiguous,
+        };
+
+        self.tx
+            .advance_boundary(cmd_kind, is_full_rollback, cmd_fp, pre_cmd_isolation, frame)
+    }
+
+    pub(super) fn record_error(
+        &mut self,
+        sqlstate: Option<sqlstate::SqlState>,
+    ) -> Option<Vec<frame::RawFrame>> {
+        if let Some(failed_fp) = self.protocol.peek_fingerprint_slot() {
+            self.last_sql_fingerprint = failed_fp;
+        }
+        self.protocol.clear_extended_fingerprints();
+        if let Some(code) = sqlstate {
+            self.wire_signals.record_sqlstate(code);
+        }
+        if matches!(self.tx.activity, TxActivity::Ended) {
+            self.tx.activity = TxActivity::Ambiguous;
+        }
+
+        if matches!(self.tx.effective_status, backend::TransactionStatus::Idle)
+            && matches!(
+                self.tx.boundary,
+                CommitBoundary::BufferedAutocommitDml { .. }
+            )
+        {
+            let old = std::mem::replace(&mut self.tx.boundary, CommitBoundary::Observing);
+            if let CommitBoundary::BufferedAutocommitDml { frames, .. } = old {
+                return Some(frames);
+            }
+        }
+
+        None
+    }
+
+    pub(super) fn buffer_if_pending(&mut self, frame: &frame::RawFrame) -> pipeline::FrameEmit {
+        self.tx.buffer_if_pending(frame)
+    }
+
+    pub(super) fn into_buffered_frames_and_signals(
+        self,
+    ) -> (Vec<frame::RawFrame>, broker::UnitWireSignals) {
+        (self.tx.into_buffered_frames(), self.wire_signals)
+    }
+
+    pub(super) fn take_site_and_frames(
+        &mut self,
+        status: backend::TransactionStatus,
+    ) -> (
+        Option<fault::SiteKind>,
+        Option<trace::SqlFingerprint>,
+        Option<fault::IsolationLevel>,
+        Vec<frame::RawFrame>,
+    ) {
+        self.tx.take_site_and_frames(status)
+    }
+
+    pub(super) const fn tx_transition(
+        &self,
+        status: backend::TransactionStatus,
+    ) -> broker::StepTxTransition {
+        self.tx.tx_transition(status)
+    }
+}
+
+/// Entry queued in FIFO order awaiting its matching backend `ReadyForQuery`.
+pub(super) enum InFlightUnit {
+    Client(ClientUnit),
+    InternalSync {
+        buffered_frames: Vec<frame::RawFrame>,
+        wire_signals: broker::UnitWireSignals,
+    },
+}
+
+impl InFlightUnit {
+    #[cfg(debug_assertions)]
+    pub(super) const fn is_synced(&self) -> bool {
+        match self {
+            Self::Client(unit) => unit.protocol.is_synced(),
+            Self::InternalSync { .. } => true,
+        }
+    }
+
+    pub(super) fn wire_signals_mut(&mut self) -> &mut broker::UnitWireSignals {
+        match self {
+            Self::Client(unit) => &mut unit.wire_signals,
+            Self::InternalSync { wire_signals, .. } => wire_signals,
+        }
+    }
+}

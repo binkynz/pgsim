@@ -1,0 +1,36 @@
+[package]
+name = "pgsim-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgsim-proxy"
+readme = "README.md"
+description = "Tokio wire-protocol proxy, lock-wait observer, and teardown shell for pgsim"
+keywords = ["postgres", "proxy", "simulation", "testing", "tokio"]
+categories = ["asynchronous", "database", "development-tools::testing", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pgwire-core.workspace = true
+pgsim-core.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bolero.workspace = true
+pgsim-testdb = { path = "../pgsim-testdb" }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
