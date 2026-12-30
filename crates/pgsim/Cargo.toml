@@ -18,12 +18,17 @@ all-features = true
 [lints]
 workspace = true
 
+[features]
+default = ["tokio-postgres"]
+tokio-postgres = ["dep:tokio-postgres"]
+
 [dependencies]
 pgwire-core.workspace = true
 pgsim-core.workspace = true
 pgsim-proxy.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
@@ -31,3 +36,15 @@ pgsim-testdb = { path = "../pgsim-testdb" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-postgres.workspace = true
+
+[[example]]
+name = "ambiguous_commit"
+required-features = ["tokio-postgres"]
+
+[[example]]
+name = "lost_update"
+required-features = ["tokio-postgres"]
+
+[[example]]
+name = "write_skew"
+required-features = ["tokio-postgres"]

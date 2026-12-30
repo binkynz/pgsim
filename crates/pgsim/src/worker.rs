@@ -13,6 +13,8 @@ pub struct WorkerHandle {
     id: ids::WorkerId,
     application_name: String,
     proxy_addr: SocketAddr,
+    upstream: proxy_config::UpstreamEndpoint,
+    url: String,
     broker: broker::BrokerHandle,
 }
 
@@ -22,6 +24,7 @@ impl fmt::Debug for WorkerHandle {
             .field("id", &self.id)
             .field("application_name", &self.application_name)
             .field("proxy_addr", &self.proxy_addr)
+            .field("upstream", &self.upstream.redacted_url())
             .field("broker", &self.broker)
             .finish()
     }
@@ -30,13 +33,21 @@ impl fmt::Debug for WorkerHandle {
 impl WorkerHandle {
     pub(crate) fn new(
         id: ids::WorkerId,
+        upstream: proxy_config::UpstreamEndpoint,
         proxy_addr: SocketAddr,
         broker: broker::BrokerHandle,
     ) -> Self {
+        let application_name = id.application_name();
+        let url = upstream
+            .rewrite_endpoint_with_app_name(proxy_addr, &application_name)
+            .to_string();
+
         Self {
             id,
-            application_name: id.application_name(),
+            application_name,
             proxy_addr,
+            upstream,
+            url,
             broker,
         }
     }
@@ -57,6 +68,34 @@ impl WorkerHandle {
     #[must_use]
     pub const fn proxy_addr(&self) -> SocketAddr {
         self.proxy_addr
+    }
+
+    /// Returns this worker's pre-rewritten proxy URL tagged with its `application_name`.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Opens a `tokio-postgres` client connected through the simulation proxy with this
+    /// worker's `application_name` and spawns a detached background I/O driver task using
+    /// `tokio_postgres::NoTls`.
+    ///
+    /// Background driver errors occurring outside an active request are discarded because the
+    /// spawned task handle is not retained. Callers requiring TLS or driver-error visibility
+    /// should connect directly using [`Self::url`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Postgres`] if connecting through the proxy fails.
+    #[cfg(feature = "tokio-postgres")]
+    pub async fn connect(&self) -> Result<tokio_postgres::Client, error::SimError> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.url, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        Ok(client)
     }
 
     /// Rewrites `base_url` to connect through the proxy with this worker's `application_name`.

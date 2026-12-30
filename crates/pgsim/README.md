@@ -20,13 +20,14 @@ Define a multi-worker PostgreSQL workload once with `Scenario`, then run targete
 ```rust,no_run
 use pgsim::prelude::*;
 
-async fn demo(database_url: &str) -> Result<(), pgsim::error::SimError> {
+async fn demo(database_url: &str) -> BoxResult<()> {
     let scenario = Scenario::try_new(database_url)?
         .seed(Seed(42))
         .reset_sql("TRUNCATE accounts;")
-        .worker(WorkerId(1), |worker| async move {
-            let _url = worker.connection_url("postgres://postgres@127.0.0.1:5432/postgres")?;
+        .workers(2, |worker| async move {
+            let client = worker.connect().await?;
             worker.checkpoint("before_transfer").await?;
+            client.simple_query("SELECT 1").await?;
             Ok::<(), pgsim::error::SimError>(())
         });
 
@@ -36,18 +37,27 @@ async fn demo(database_url: &str) -> Result<(), pgsim::error::SimError> {
         ])
         .await?;
 
+    let _explored = scenario
+        .explore()
+        .max_runs(16)
+        .check(|ctx| async move {
+            let total: i64 = ctx
+                .query_scalar("SELECT coalesce(sum(balance), 0)::bigint FROM accounts")
+                .await?;
+            if total == 0 {
+                Ok::<_, pgsim::error::SimError>(InvariantStatus::ok())
+            } else {
+                Ok(ctx.violated(format!("unexpected total balance: {total}")))
+            }
+        })
+        .await?;
+
     let _sweep = scenario
         .sweep()
         .faults([FaultKind::AmbiguousCommit, FaultKind::DeadlockDetected])
         .auto_shrink()
         .save_trace("failing.trace")
-        .run(|out| async move {
-            if out.all_workers_ok() {
-                InvariantStatus::Held
-            } else {
-                InvariantStatus::Violated("worker failed".to_owned())
-            }
-        })
+        .check(|_ctx| async { InvariantStatus::ok() })
         .await?;
     Ok(())
 }

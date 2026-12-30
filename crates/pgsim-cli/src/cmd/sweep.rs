@@ -39,6 +39,9 @@ pub(crate) struct SweepCmd {
     /// Downsampling strategy applied when `--max-faults` trims the expanded fault list.
     #[arg(long, value_enum, default_value_t = args::SamplingStrategyArg::Uniform)]
     pub(crate) sampling: args::SamplingStrategyArg,
+    /// Include pure transaction-control executable queries (e.g., `BEGIN`, `COMMIT`) in the sweep.
+    #[arg(long)]
+    pub(crate) include_tx_control: bool,
     /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--json`, `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
@@ -56,7 +59,7 @@ impl SweepCmd {
         let pct_args = self.pct.resolve();
         let fault_policy = self.fault_policy.to_fault_policy();
         let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
-        let filter = fault::SweepFilter::new()
+        let mut filter = fault::SweepFilter::new()
             .with_workers(self.workers.into_iter().map(|w| w.0))
             .with_site_kinds(
                 self.site_kinds
@@ -66,6 +69,9 @@ impl SweepCmd {
             .with_sql_fingerprints(self.fingerprints)
             .with_max_faults(self.max_faults)
             .with_sampling(self.sampling.to_sampling_strategy());
+        if self.include_tx_control {
+            filter = filter.include_tx_control();
+        }
         let ext_harness =
             harness::ExternalHarness::new(self.harness.command, self.harness.upstream)?
                 .with_reset_sql(self.harness.reset_sql);

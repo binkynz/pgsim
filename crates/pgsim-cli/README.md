@@ -67,7 +67,7 @@ pgsim inspect run.trace
 pgsim diff left.trace right.trace
 ```
 
-Run single-fault sweeps (`--fingerprint <hex>` targets redacted `SqlFingerprint` sites; `--sampling prefix|uniform` caps expanded faults):
+Run single-fault sweeps (`--fingerprint <hex>` targets redacted `SqlFingerprint` sites; `--sampling prefix|uniform` caps expanded faults; pure transaction-control executable queries are skipped unless `--include-tx-control` is passed):
 
 ```sh
 pgsim sweep \

@@ -17,6 +17,18 @@ pub enum InvariantStatus {
 }
 
 impl InvariantStatus {
+    /// Returns [`Self::Held`].
+    #[must_use]
+    pub const fn ok() -> Self {
+        Self::Held
+    }
+
+    /// Returns [`Self::Violated`] with the provided explanation.
+    #[must_use]
+    pub fn violated(reason: impl Into<String>) -> Self {
+        Self::Violated(reason.into())
+    }
+
     /// Returns `true` when the invariant held.
     #[must_use]
     pub const fn is_held(&self) -> bool {

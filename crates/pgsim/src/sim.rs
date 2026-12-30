@@ -312,6 +312,14 @@ impl<P, F> SimBuilder<P, F> {
         self
     }
 
+    /// Configures the grace period waiting for other registered, non-parked workers to arrive
+    /// before dispatching a non-strict step in `WaitAndRelationLocks` mode.
+    #[must_use]
+    pub const fn step_arrival_timeout(mut self, timeout: Duration) -> Self {
+        self.config.proxy.step_arrival_timeout = timeout;
+        self
+    }
+
     /// Explicitly sets the isolation level reported to fault-gating policies instead of using
     /// the server default detected by `doctor()`.
     #[must_use]
@@ -414,12 +422,19 @@ where
             }
         };
 
-        Self::drive_running(running, self.workers, self.config.isolation_override).await
+        Self::drive_running(
+            running,
+            self.workers,
+            self.config.proxy.upstream,
+            self.config.isolation_override,
+        )
+        .await
     }
 
     async fn drive_running(
         running: runtime::ProxyRuntime<P>,
         workers: Vec<(ids::WorkerId, WorkerFactory)>,
+        upstream: proxy_config::UpstreamEndpoint,
         isolation_override: Option<fault::IsolationLevel>,
     ) -> SimRunOutput<P> {
         let proxy_addr = running.proxy_addr();
@@ -438,7 +453,8 @@ where
             }
         }
 
-        let (mut worker_tasks, task_workers) = Self::spawn_workers(workers, proxy_addr, &handle);
+        let (mut worker_tasks, task_workers) =
+            Self::spawn_workers(workers, &upstream, proxy_addr, &handle);
         let worker_results = match Self::await_workers(&mut worker_tasks, &task_workers).await {
             Ok(results) => results,
             Err(err) => {
@@ -513,6 +529,7 @@ where
 
     fn spawn_workers(
         workers: Vec<(ids::WorkerId, WorkerFactory)>,
+        upstream: &proxy_config::UpstreamEndpoint,
         proxy_addr: SocketAddr,
         handle: &broker::BrokerHandle,
     ) -> (
@@ -523,7 +540,8 @@ where
         let mut task_workers = BTreeMap::new();
 
         for (id, factory) in workers {
-            let worker_handle = worker::WorkerHandle::new(id, proxy_addr, handle.clone());
+            let worker_handle =
+                worker::WorkerHandle::new(id, upstream.clone(), proxy_addr, handle.clone());
             let done_broker = handle.clone();
 
             let abort_handle = worker_tasks.spawn(async move {

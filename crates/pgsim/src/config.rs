@@ -89,6 +89,14 @@ impl SimConfig {
         self
     }
 
+    /// Configures the grace period waiting for other registered, non-parked workers to arrive
+    /// before dispatching a non-strict step in `WaitAndRelationLocks` mode.
+    #[must_use]
+    pub const fn with_step_arrival_timeout(mut self, timeout: Duration) -> Self {
+        self.proxy.step_arrival_timeout = timeout;
+        self
+    }
+
     /// Configures whether `pgsim-proxy` queries `pg_locks` for relation-lock DPOR footprints.
     #[must_use]
     pub const fn with_lock_observation(mut self, mode: proxy_config::LockObservationMode) -> Self {

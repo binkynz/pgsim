@@ -262,7 +262,8 @@ async fn scenario_explore_enables_relation_lock_observation_automatically() {
             dpor::DporConfig::new(NonZeroUsize::new(2).unwrap()),
         );
         let outcome = scenario
-            .explore(cfg)
+            .explore()
+            .config(cfg)
             .run(|out| async move {
                 assert!(
                     !out.broker.step_accesses.is_empty(),
@@ -274,8 +275,129 @@ async fn scenario_explore_enables_relation_lock_observation_automatically() {
             .unwrap();
 
         assert!(matches!(
-            outcome,
+            outcome.explore,
             explore::BoundedExhaustiveOutcome::AllPassed { .. }
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn scenario_explore_catches_lost_update_without_gate_table() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let init = db.connect().await.unwrap();
+        init.batch_execute(
+            "CREATE TABLE IF NOT EXISTS sc_lu_nogate (id int PRIMARY KEY, balance int NOT NULL);",
+        )
+        .await
+        .unwrap();
+        drop(init);
+
+        let scenario = Scenario::try_new(db.database_url())
+            .unwrap()
+            .seed(Seed(37))
+            .reset_sql(
+                "TRUNCATE TABLE sc_lu_nogate; \
+                 INSERT INTO sc_lu_nogate VALUES (1, 0);",
+            )
+            .workers(2, |worker| async move {
+                let client = worker.connect().await?;
+                let rows = client
+                    .simple_query("BEGIN; SELECT balance FROM sc_lu_nogate WHERE id = 1;")
+                    .await?;
+                let current = rows
+                    .iter()
+                    .find_map(|msg| match msg {
+                        tokio_postgres::SimpleQueryMessage::Row(row) => {
+                            row.get(0).and_then(|val| val.parse::<i64>().ok())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let next = current + 10;
+                client
+                    .simple_query(&format!(
+                        "UPDATE sc_lu_nogate SET balance = {next} WHERE id = 1; COMMIT;"
+                    ))
+                    .await?;
+
+                Ok::<_, pgsim::error::SimError>(())
+            });
+
+        let outcome = scenario
+            .explore()
+            .max_runs(16)
+            .max_steps(64)
+            .max_choice_depth(0)
+            .max_choice_runs(1)
+            .check(|ctx| async move {
+                let balance: i64 = ctx
+                    .query_scalar("SELECT balance::bigint FROM sc_lu_nogate WHERE id = 1")
+                    .await?;
+                if balance == 20 {
+                    Ok::<_, pgsim::error::SimError>(InvariantStatus::ok())
+                } else {
+                    Ok(ctx.violated(format!("lost update: expected 20, got {balance}")))
+                }
+            })
+            .await
+            .unwrap();
+
+        match outcome.explore {
+            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+                assert!(
+                    reason.contains("lost update"),
+                    "unexpected violation reason: {reason}"
+                );
+            }
+            other => panic!("expected lost update FailureFound without gate table, got {other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scenario_run_honors_worker_errors_fail_and_default_ignore() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let failing = Scenario::try_new(db.database_url())
+            .unwrap()
+            .seed(Seed(41))
+            .worker(WorkerId(1), |_worker| async move { Err::<(), _>("boom") });
+
+        // By default, .run() passes worker failures to the closure.
+        let passed = failing
+            .sweep()
+            .faults([])
+            .run(|out| async move {
+                assert!(!out.all_workers_ok());
+                InvariantStatus::Held
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            passed.sweep,
+            sweep::SweepOutcome::AllPassed { .. }
+        ));
+
+        // Explicit .worker_errors(WorkerErrorHandling::Fail) short-circuits .run().
+        let failed = failing
+            .sweep()
+            .faults([])
+            .worker_errors(WorkerErrorHandling::Fail)
+            .run(|_out| async move {
+                panic!("closure must not run when WorkerErrorHandling::Fail is set");
+                #[allow(unreachable_code)]
+                InvariantStatus::Held
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            failed.sweep,
+            sweep::SweepOutcome::BaselineFailed { ref reason, .. }
+                if reason.contains("w1 failed: boom")
         ));
     })
     .await

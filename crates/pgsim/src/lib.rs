@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "tokio-postgres"))]
 #[doc = include_str!("../README.md")]
 mod readme {}
 
@@ -20,6 +20,9 @@ pub use pgsim_proxy::{
 };
 pub use pgwire_core as wire;
 
+pub use crate::error::{BoxError, BoxResult};
+
+pub mod check;
 pub mod config;
 pub mod error;
 pub mod explore;
