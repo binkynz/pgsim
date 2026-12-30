@@ -328,6 +328,7 @@ dependencies = [
  "pgwire-core",
  "thiserror",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

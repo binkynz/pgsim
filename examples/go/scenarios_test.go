@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	examples "github.com/binkynz/pgsim/examples/go"
+	"github.com/binkynz/pgsim/sdks/go"
 )
 
 var expectedScenarios = []string{
@@ -62,63 +63,55 @@ func TestParseArgsValidAndInvalid(t *testing.T) {
 	}
 }
 
-func TestResetSQLAndSchemaValidation(t *testing.T) {
+func TestResetSQLForScenario(t *testing.T) {
 	for _, scenario := range expectedScenarios {
-		plain, err := examples.ResetSQLForScenario(scenario, "")
+		sql, err := examples.ResetSQLForScenario(scenario)
 		if err != nil {
 			t.Fatalf("ResetSQLForScenario(%s) failed: %v", scenario, err)
 		}
-		if !strings.Contains(plain, "CREATE TABLE IF NOT EXISTS") || !strings.Contains(plain, "TRUNCATE TABLE") {
-			t.Fatalf("unexpected reset SQL for %s: %s", scenario, plain)
-		}
-		scoped, err := examples.ResetSQLForScenario(scenario, "ex_test")
-		if err != nil {
-			t.Fatalf("ResetSQLForScenario(%s, ex_test) failed: %v", scenario, err)
-		}
-		if !strings.Contains(scoped, "ex_test.") {
-			t.Fatalf("expected schema prefix in reset SQL for %s: %s", scenario, scoped)
+		if !strings.Contains(sql, "CREATE TABLE IF NOT EXISTS") || !strings.Contains(sql, "TRUNCATE TABLE") {
+			t.Fatalf("unexpected reset SQL for %s: %s", scenario, sql)
 		}
 	}
-	if _, err := examples.ValidateSchemaName("bad; DROP TABLE users"); err == nil {
-		t.Fatal("ValidateSchemaName accepted unsafe identifier")
-	}
-	if _, err := examples.ResetSQLForScenario("99-unknown", ""); err == nil {
+	if _, err := examples.ResetSQLForScenario("99-unknown"); err == nil {
 		t.Fatal("ResetSQLForScenario accepted unknown scenario")
 	}
 }
 
-func pgsimArgs(upstream, harnessBin, scenario, mode, resetSQL string) []string {
-	harnessCmd := []string{harnessBin, "-scenario", scenario, "-mode", mode}
-	if scenario == "01-lost-update" || scenario == "02-write-skew" {
-		args := []string{
-			"explore",
-			"--upstream", upstream,
-			"--reset-sql", resetSQL,
-			"--max-choice-runs", "1",
-			"--max-dpor-runs", "16",
-			"--json",
-			"--",
+func withSearchPath(rawURL, schema string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	opt := "-csearch_path=" + schema
+	if u.RawQuery == "" {
+		u.RawQuery = "options=" + opt
+		return u.String(), nil
+	}
+	parts := strings.Split(u.RawQuery, "&")
+	merged := false
+	for i, part := range parts {
+		if part == "options" {
+			parts[i] = "options=" + opt
+			merged = true
+			break
 		}
-		return append(args, harnessCmd...)
+		if strings.HasPrefix(part, "options=") {
+			val := strings.TrimPrefix(part, "options=")
+			if val == "" {
+				parts[i] = "options=" + opt
+			} else {
+				parts[i] = "options=" + val + "%20" + opt
+			}
+			merged = true
+			break
+		}
 	}
-
-	faultKind := "read_only_transaction"
-	switch scenario {
-	case "03-ambiguous-commit":
-		faultKind = "ambiguous_commit"
-	case "04-timeout-recovery":
-		faultKind = "statement_timeout"
+	if !merged {
+		parts = append(parts, "options="+opt)
 	}
-	args := []string{
-		"sweep",
-		"--upstream", upstream,
-		"--fault-kind", faultKind,
-	}
-	if scenario == "03-ambiguous-commit" {
-		args = append(args, "--site-kind", "commit_boundary")
-	}
-	args = append(args, "--reset-sql", resetSQL, "--json", "--")
-	return append(args, harnessCmd...)
+	u.RawQuery = strings.Join(parts, "&")
+	return u.String(), nil
 }
 
 func randomSchema(prefix string) string {
@@ -140,6 +133,8 @@ func TestLiveConformance(t *testing.T) {
 		t.Fatalf("failed to build harness binary: %v\n%s", err, out)
 	}
 
+	intPtr := func(v int) *int { return &v }
+
 	for _, scenario := range expectedScenarios {
 		for _, mode := range examples.Modes {
 			t.Run(scenario+"/"+mode, func(t *testing.T) {
@@ -147,9 +142,13 @@ func TestLiveConformance(t *testing.T) {
 				defer cancel()
 
 				schema := randomSchema("pgsim_go")
-				resetSQL, err := examples.ResetSQLForScenario(scenario, schema)
+				resetSQL, err := examples.ResetSQLForScenario(scenario)
 				if err != nil {
 					t.Fatal(err)
+				}
+				scopedURL, err := withSearchPath(dbURL, schema)
+				if err != nil {
+					t.Fatalf("withSearchPath failed: %v", err)
 				}
 
 				admin, err := pgx.Connect(ctx, dbURL)
@@ -164,30 +163,79 @@ func TestLiveConformance(t *testing.T) {
 					t.Fatalf("create schema failed: %v", err)
 				}
 
-				cmd := exec.CommandContext(ctx, pgsimBin, pgsimArgs(dbURL, harnessBin, scenario, mode, resetSQL)...)
-				cmd.Env = append(os.Environ(), "PGSIM_EXAMPLE_SCHEMA="+schema)
-				out, runErr := cmd.Output()
-
-				var envelope struct {
-					Outcome string `json:"outcome"`
-				}
-				if err := json.Unmarshal(out, &envelope); err != nil {
-					t.Fatalf("failed to decode pgsim JSON output: %v\nstdout: %s\nrunErr: %v", err, out, runErr)
+				harnessCmd := []string{harnessBin, "-scenario", scenario, "-mode", mode}
+				var (
+					ok      bool
+					outcome string
+					reason  string
+					raw     string
+				)
+				if scenario == "01-lost-update" || scenario == "02-write-skew" {
+					res, err := pgsim.Explore(ctx, harnessCmd, pgsim.ExploreOptions{
+						Upstream:      scopedURL,
+						Binary:        pgsimBin,
+						ResetSQL:      resetSQL,
+						MaxChoiceRuns: intPtr(1),
+						MaxDporRuns:   intPtr(16),
+					})
+					if err != nil {
+						t.Fatalf("pgsim.Explore failed: %v", err)
+					}
+					ok, outcome, reason, raw = res.OK, res.Outcome, res.Reason, string(res.Raw)
+				} else {
+					faultKind := "read_only_transaction"
+					var siteKinds []string
+					switch scenario {
+					case "03-ambiguous-commit":
+						faultKind = "ambiguous_commit"
+						siteKinds = []string{"commit_boundary"}
+					case "04-timeout-recovery":
+						faultKind = "statement_timeout"
+					}
+					res, err := pgsim.Sweep(ctx, harnessCmd, pgsim.SweepOptions{
+						Upstream:   scopedURL,
+						Binary:     pgsimBin,
+						ResetSQL:   resetSQL,
+						FaultKinds: []string{faultKind},
+						SiteKinds:  siteKinds,
+					})
+					if err != nil {
+						t.Fatalf("pgsim.Sweep failed: %v", err)
+					}
+					ok, outcome, reason, raw = res.OK, res.Outcome, res.Reason, string(res.Raw)
 				}
 
 				if mode == "buggy" {
-					if runErr == nil {
-						t.Fatalf("expected non-zero exit for buggy mode, output: %s", out)
+					if ok {
+						t.Fatalf("expected failure for buggy mode, output: %s", raw)
 					}
-					if envelope.Outcome != "failure_found" {
-						t.Fatalf("outcome = %q, want failure_found (stdout: %s)", envelope.Outcome, out)
+					if outcome != "failure_found" {
+						t.Fatalf("outcome = %q, want failure_found (stdout: %s)", outcome, raw)
+					}
+					expectedSubstrings := map[string][]string{
+						"01-lost-update":      {"lost update"},
+						"02-write-skew":       {"write skew"},
+						"03-ambiguous-commit": {"ambiguous commit"},
+						"04-timeout-recovery": {"25p02", "current transaction is aborted", "timeout recovery failed"},
+						"05-failover-readonly": {"25006", "read-only transaction", "failover readonly"},
+					}[scenario]
+					lowerReason := strings.ToLower(reason)
+					matched := false
+					for _, sub := range expectedSubstrings {
+						if strings.Contains(lowerReason, sub) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						t.Fatalf("unexpected buggy failure reason %q for %s (want one of %v, stdout: %s)", reason, scenario, expectedSubstrings, raw)
 					}
 				} else {
-					if runErr != nil {
-						t.Fatalf("expected exit 0 for fixed mode, err=%v, output: %s", runErr, out)
+					if !ok {
+						t.Fatalf("expected success for fixed mode, output: %s", raw)
 					}
-					if envelope.Outcome != "all_passed" {
-						t.Fatalf("outcome = %q, want all_passed (stdout: %s)", envelope.Outcome, out)
+					if outcome != "all_passed" {
+						t.Fatalf("outcome = %q, want all_passed (stdout: %s)", outcome, raw)
 					}
 				}
 			})

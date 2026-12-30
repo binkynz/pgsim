@@ -20,5 +20,5 @@ panic = "deny"
 [dependencies]
 pgsim = { path = "../../crates/pgsim" }
 pgsim-testdb = { path = "../../crates/pgsim-testdb" }
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
 tokio-postgres = "0.7"

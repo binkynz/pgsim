@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
-  MODES,
-  SCENARIOS,
-  parseCliArgs,
-  resetSqlForScenario,
-  validateSchemaName,
-} from "./scenarios.ts";
+import { explore, sweep } from "../../sdks/typescript/src/index.ts";
+import type { ExploreResult, SweepResult } from "../../sdks/typescript/src/index.ts";
+
+import { MODES, SCENARIOS, parseCliArgs, resetSqlForScenario } from "./scenarios.ts";
 import type { ScenarioMode, ScenarioName } from "./scenarios.ts";
 
 const EXPECTED_SCENARIOS = [
@@ -25,13 +21,33 @@ const EXPECTED_SCENARIOS = [
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCENARIOS_SCRIPT = path.join(__dirname, "scenarios.ts");
 
-function pgsimArgs(
-  upstream: string,
-  scenario: ScenarioName,
-  mode: ScenarioMode,
-  resetSql: string,
-): string[] {
-  const harnessCmd = [
+function withSearchPath(dbUrl: string, schema: string): string {
+  const hashIdx = dbUrl.indexOf("#");
+  const base = hashIdx === -1 ? dbUrl : dbUrl.slice(0, hashIdx);
+  const fragment = hashIdx === -1 ? "" : dbUrl.slice(hashIdx);
+  const qIdx = base.indexOf("?");
+  if (qIdx === -1) {
+    return `${base}?options=-csearch_path=${schema}${fragment}`;
+  }
+  const prefix = base.slice(0, qIdx);
+  const parts = base.slice(qIdx + 1).split("&").filter((part) => part.length > 0);
+  let merged = false;
+  const updated = parts.map((part) => {
+    if (part.startsWith("options=")) {
+      merged = true;
+      const existing = part.slice("options=".length);
+      return `options=${existing}%20-csearch_path=${schema}`;
+    }
+    return part;
+  });
+  if (!merged) {
+    updated.push(`options=-csearch_path=${schema}`);
+  }
+  return `${prefix}?${updated.join("&")}${fragment}`;
+}
+
+function harnessCommand(scenario: ScenarioName, mode: ScenarioMode): string[] {
+  return [
     process.execPath,
     "--experimental-strip-types",
     SCENARIOS_SCRIPT,
@@ -40,35 +56,6 @@ function pgsimArgs(
     "--mode",
     mode,
   ];
-  if (scenario === "01-lost-update" || scenario === "02-write-skew") {
-    return [
-      "explore",
-      "--upstream",
-      upstream,
-      "--reset-sql",
-      resetSql,
-      "--max-choice-runs",
-      "1",
-      "--max-dpor-runs",
-      "16",
-      "--json",
-      "--",
-      ...harnessCmd,
-    ];
-  }
-
-  const faultKind =
-    scenario === "03-ambiguous-commit"
-      ? "ambiguous_commit"
-      : scenario === "04-timeout-recovery"
-        ? "statement_timeout"
-        : "read_only_transaction";
-  const args = ["sweep", "--upstream", upstream, "--fault-kind", faultKind];
-  if (scenario === "03-ambiguous-commit") {
-    args.push("--site-kind", "commit_boundary");
-  }
-  args.push("--reset-sql", resetSql, "--json", "--", ...harnessCmd);
-  return args;
 }
 
 test("scenario registry contains all five canonical bugs", () => {
@@ -99,16 +86,27 @@ test("parseCliArgs rejects invalid scenario, mode, and unknown flags", () => {
   assert.throws(() => parseCliArgs(["--scenario", "01-lost-update", "--mode", "fixed", "--bogus"]));
 });
 
-test("resetSqlForScenario and validateSchemaName work offline", () => {
+test("resetSqlForScenario uses clean unqualified table names", () => {
   for (const scenario of EXPECTED_SCENARIOS) {
-    const plain = resetSqlForScenario(scenario);
-    assert.match(plain, /CREATE TABLE IF NOT EXISTS/);
-    assert.match(plain, /TRUNCATE TABLE/);
-
-    const scoped = resetSqlForScenario(scenario, "ex_test");
-    assert.match(scoped, /ex_test\./);
+    const sql = resetSqlForScenario(scenario);
+    assert.match(sql, /CREATE TABLE IF NOT EXISTS [a-z_]+ \(/);
+    assert.match(sql, /TRUNCATE TABLE [a-z_]+/);
   }
-  assert.throws(() => validateSchemaName("bad; DROP TABLE users"));
+});
+
+test("withSearchPath merges options and preserves query and fragment", () => {
+  assert.equal(
+    withSearchPath("postgres://u:p@127.0.0.1:5432/db", "s1"),
+    "postgres://u:p@127.0.0.1:5432/db?options=-csearch_path=s1",
+  );
+  assert.equal(
+    withSearchPath("postgres://u:p@127.0.0.1:5432/db?sslmode=disable#frag", "s1"),
+    "postgres://u:p@127.0.0.1:5432/db?sslmode=disable&options=-csearch_path=s1#frag",
+  );
+  assert.equal(
+    withSearchPath("postgres://u:p@127.0.0.1:5432/db?options=-cwork_mem=4MB&sslmode=disable#frag", "s1"),
+    "postgres://u:p@127.0.0.1:5432/db?options=-cwork_mem=4MB%20-csearch_path=s1&sslmode=disable#frag",
+  );
 });
 
 test("live conformance: all five scenarios fail buggy and pass fixed", async (t) => {
@@ -119,7 +117,13 @@ test("live conformance: all five scenarios fail buggy and pass fixed", async (t)
     return;
   }
 
-  let pg: { Client: new (cfg: { connectionString: string }) => { connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void> } };
+  let pg: {
+    Client: new (cfg: { connectionString: string }) => {
+      connect(): Promise<void>;
+      query(sql: string): Promise<unknown>;
+      end(): Promise<void>;
+    };
+  };
   try {
     const mod = (await import("pg")) as Record<string, unknown>;
     pg = ((mod.default as Record<string, unknown> | undefined) ?? mod) as typeof pg;
@@ -131,24 +135,56 @@ test("live conformance: all five scenarios fail buggy and pass fixed", async (t)
   for (const scenario of EXPECTED_SCENARIOS) {
     for (const mode of MODES) {
       const schema = `pgsim_ts_${randomBytes(6).toString("hex")}`;
-      const resetSql = resetSqlForScenario(scenario, schema);
+      const scopedUpstream = withSearchPath(dbUrl, schema);
+      const resetSql = resetSqlForScenario(scenario);
       const admin = new pg.Client({ connectionString: dbUrl });
       await admin.connect();
       await admin.query(`CREATE SCHEMA ${schema}`);
       try {
-        const result = spawnSync(pgsimBin, pgsimArgs(dbUrl, scenario, mode, resetSql), {
-          env: { ...process.env, PGSIM_EXAMPLE_SCHEMA: schema },
-          encoding: "utf8",
-          timeout: 120_000,
-        });
-        assert.equal(result.error, undefined, `spawn error for ${scenario}/${mode}`);
-        const payload = JSON.parse(result.stdout) as { outcome?: string };
+        const cmd = harnessCommand(scenario, mode);
+        const result: ExploreResult | SweepResult =
+          scenario === "01-lost-update" || scenario === "02-write-skew"
+            ? await explore(cmd, {
+                binary: pgsimBin,
+                upstream: scopedUpstream,
+                resetSql,
+                maxChoiceRuns: 1,
+                maxDporRuns: 16,
+                timeoutMs: 120_000,
+              })
+            : await sweep(cmd, {
+                binary: pgsimBin,
+                upstream: scopedUpstream,
+                resetSql,
+                faultKinds: [
+                  scenario === "03-ambiguous-commit"
+                    ? "ambiguous_commit"
+                    : scenario === "04-timeout-recovery"
+                      ? "statement_timeout"
+                      : "read_only_transaction",
+                ],
+                ...(scenario === "03-ambiguous-commit" ? { siteKinds: ["commit_boundary"] } : {}),
+                timeoutMs: 120_000,
+              });
+
         if (mode === "buggy") {
-          assert.notEqual(result.status, 0, `${scenario}/buggy should fail: ${result.stdout}`);
-          assert.equal(payload.outcome, "failure_found", `${scenario}/buggy outcome`);
+          assert.equal(result.ok, false, `${scenario}/buggy should fail: ${JSON.stringify(result.raw)}`);
+          assert.equal(result.status, "failure_found", `${scenario}/buggy status`);
+          const expectedReasons: Record<ScenarioName, readonly string[]> = {
+            "01-lost-update": ["lost update"],
+            "02-write-skew": ["write skew"],
+            "03-ambiguous-commit": ["ambiguous commit"],
+            "04-timeout-recovery": ["25p02", "current transaction is aborted", "timeout recovery failed"],
+            "05-failover-readonly": ["25006", "read-only transaction", "failover readonly"],
+          };
+          const reasonLower = (result.reason ?? "").toLowerCase();
+          assert.ok(
+            expectedReasons[scenario].some((sub) => reasonLower.includes(sub)),
+            `${scenario}/buggy unexpected failure reason: ${String(result.reason)}`,
+          );
         } else {
-          assert.equal(result.status, 0, `${scenario}/fixed should pass: ${result.stdout}`);
-          assert.equal(payload.outcome, "all_passed", `${scenario}/fixed outcome`);
+          assert.equal(result.ok, true, `${scenario}/fixed should pass: ${JSON.stringify(result.raw)}`);
+          assert.equal(result.status, "all_passed", `${scenario}/fixed status`);
         }
       } finally {
         await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

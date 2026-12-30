@@ -146,7 +146,9 @@
                 pkgs.cargo-deny
                 pkgs.cargo-nextest
                 pkgs.jq
-                pkgs.python3
+                (pkgs.python3.withPackages (ps: [ ps.psycopg ]))
+                pkgs.nodejs_22
+                pkgs.go
                 pkgs.git
                 pkgs.pkg-config
               ];

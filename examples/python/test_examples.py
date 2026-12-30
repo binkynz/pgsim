@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import sys
 import unittest
 import uuid
 from pathlib import Path
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 _EXAMPLES_PYTHON = Path(__file__).resolve().parent
-if str(_EXAMPLES_PYTHON) not in sys.path:
-    sys.path.insert(0, str(_EXAMPLES_PYTHON))
+_SDKS_PYTHON = _EXAMPLES_PYTHON.parents[1] / "sdks" / "python"
+for _path in (_EXAMPLES_PYTHON, _SDKS_PYTHON):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+import s01_lost_update  # noqa: E402
+import s02_write_skew  # noqa: E402
+import s03_ambiguous_commit  # noqa: E402
+import s04_timeout_recovery  # noqa: E402
+import s05_failover_readonly  # noqa: E402
 import scenarios  # noqa: E402
+from pgsim import ExploreResult, SweepResult, explore, sweep  # noqa: E402
 
 _EXPECTED_SCENARIOS = (
     "01-lost-update",
@@ -22,6 +29,13 @@ _EXPECTED_SCENARIOS = (
     "03-ambiguous-commit",
     "04-timeout-recovery",
     "05-failover-readonly",
+)
+_SCENARIO_MODULES = (
+    s01_lost_update,
+    s02_write_skew,
+    s03_ambiguous_commit,
+    s04_timeout_recovery,
+    s05_failover_readonly,
 )
 
 
@@ -33,49 +47,14 @@ def _has_psycopg() -> bool:
     return True
 
 
-def _pgsim_command(
-    pgsim_bin: str,
-    upstream: str,
-    scenario: str,
-    mode: str,
-    reset_sql: str,
-) -> list[str]:
-    script = str(_EXAMPLES_PYTHON / "scenarios.py")
-    harness_cmd = [sys.executable, "-B", script, "--scenario", scenario, "--mode", mode]
-    if scenario in ("01-lost-update", "02-write-skew"):
-        return [
-            pgsim_bin,
-            "explore",
-            "--upstream",
-            upstream,
-            "--reset-sql",
-            reset_sql,
-            "--max-choice-runs",
-            "1",
-            "--max-dpor-runs",
-            "16",
-            "--json",
-            "--",
-            *harness_cmd,
-        ]
-
-    fault_kind = {
-        "03-ambiguous-commit": "ambiguous_commit",
-        "04-timeout-recovery": "statement_timeout",
-        "05-failover-readonly": "read_only_transaction",
-    }[scenario]
-    cmd = [
-        pgsim_bin,
-        "sweep",
-        "--upstream",
-        upstream,
-        "--fault-kind",
-        fault_kind,
-    ]
-    if scenario == "03-ambiguous-commit":
-        cmd.extend(["--site-kind", "commit_boundary"])
-    cmd.extend(["--reset-sql", reset_sql, "--json", "--", *harness_cmd])
-    return cmd
+def _with_search_path(url: str, schema: str) -> str:
+    parts = urlsplit(url)
+    params = list(parse_qsl(parts.query, keep_blank_values=True))
+    existing_opts = [v for k, v in params if k == "options"]
+    params = [(k, v) for k, v in params if k != "options"]
+    params.append(("options", " ".join([*existing_opts, f"-csearch_path={schema}"])))
+    query = urlencode(params, quote_via=lambda s, *_: quote(s, safe="-_"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
 class OfflineExampleTests(unittest.TestCase):
@@ -84,6 +63,15 @@ class OfflineExampleTests(unittest.TestCase):
     def test_registry_contains_five_canonical_scenarios(self) -> None:
         self.assertEqual(scenarios.SCENARIOS, _EXPECTED_SCENARIOS)
         self.assertEqual(scenarios.MODES, ("buggy", "fixed"))
+
+    def test_each_module_exports_reset_sql_buggy_and_fixed(self) -> None:
+        for mod in _SCENARIO_MODULES:
+            with self.subTest(module=mod.__name__):
+                self.assertIsInstance(mod.RESET_SQL, str)
+                self.assertIn("CREATE TABLE IF NOT EXISTS", mod.RESET_SQL)
+                self.assertIn("TRUNCATE TABLE", mod.RESET_SQL)
+                self.assertTrue(callable(mod.buggy))
+                self.assertTrue(callable(mod.fixed))
 
     def test_parse_args_accepts_all_scenarios_and_modes(self) -> None:
         for scenario in _EXPECTED_SCENARIOS:
@@ -105,20 +93,37 @@ class OfflineExampleTests(unittest.TestCase):
             scenarios.parse_args(["--scenario", "01-lost-update"])
         self.assertEqual(ctx.exception.code, 2)
 
-    def test_reset_sql_and_schema_validation(self) -> None:
-        for scenario in _EXPECTED_SCENARIOS:
-            unqualified = scenarios.reset_sql_for_scenario(scenario)
-            self.assertIn("CREATE TABLE IF NOT EXISTS", unqualified)
-            self.assertIn("TRUNCATE TABLE", unqualified)
-
-            qualified = scenarios.reset_sql_for_scenario(scenario, schema="ex_test")
-            self.assertIn("ex_test.", qualified)
-
-        with self.assertRaises(ValueError):
-            scenarios.validate_schema_name("bad; DROP TABLE users")
+    def test_reset_sql_uses_unqualified_table_names(self) -> None:
+        expected_tables = {
+            "01-lost-update": ("accounts",),
+            "02-write-skew": ("on_call",),
+            "03-ambiguous-commit": ("payments", "ledger"),
+            "04-timeout-recovery": ("jobs",),
+            "05-failover-readonly": ("orders",),
+        }
+        for scenario, tables in expected_tables.items():
+            sql = scenarios.reset_sql_for_scenario(scenario)
+            for table in tables:
+                self.assertIn(table, sql)
 
         with self.assertRaises(ValueError):
             scenarios.reset_sql_for_scenario("99-unknown")
+
+    def test_with_search_path_preserves_query_and_fragment(self) -> None:
+        self.assertEqual(
+            _with_search_path(
+                "postgres://postgres@127.0.0.1:5432/db?sslmode=disable#frag",
+                "pgsim_py_abc",
+            ),
+            "postgres://postgres@127.0.0.1:5432/db?sslmode=disable&options=-csearch_path%3Dpgsim_py_abc#frag",
+        )
+        self.assertEqual(
+            _with_search_path(
+                "postgres://postgres@127.0.0.1:5432/db?options=-cwork_mem=4MB",
+                "pgsim_py_abc",
+            ),
+            "postgres://postgres@127.0.0.1:5432/db?options=-cwork_mem%3D4MB%20-csearch_path%3Dpgsim_py_abc",
+        )
 
 
 class LiveExampleConformanceTests(unittest.TestCase):
@@ -134,43 +139,91 @@ class LiveExampleConformanceTests(unittest.TestCase):
         if not _has_psycopg():
             self.skipTest("psycopg (psycopg3) is not installed")
 
-    def _run_conformance(self, scenario: str, mode: str) -> tuple[int, dict[str, object]]:
+    def _run_conformance(self, scenario: str, mode: str) -> ExploreResult | SweepResult:
         import psycopg  # type: ignore[import-not-found]
 
         schema = f"pgsim_py_{uuid.uuid4().hex[:12]}"
-        reset_sql = scenarios.reset_sql_for_scenario(scenario, schema=schema)
+        reset_sql = scenarios.reset_sql_for_scenario(scenario)
+        upstream = _with_search_path(self.db_url, schema)
+        script = str(_EXAMPLES_PYTHON / "scenarios.py")
+        harness_cmd = [
+            sys.executable,
+            "-B",
+            script,
+            "--scenario",
+            scenario,
+            "--mode",
+            mode,
+        ]
+
         with psycopg.connect(self.db_url, autocommit=True) as conn:
             conn.execute(f"CREATE SCHEMA {schema}")
 
         try:
-            env = os.environ.copy()
-            env["PGSIM_EXAMPLE_SCHEMA"] = schema
-            cmd = _pgsim_command(self.pgsim_bin, self.db_url, scenario, mode, reset_sql)
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
+            if scenario in ("01-lost-update", "02-write-skew"):
+                return explore(
+                    harness_cmd,
+                    upstream=upstream,
+                    reset_sql=reset_sql,
+                    max_choice_runs=1,
+                    max_dpor_runs=16,
+                    binary=self.pgsim_bin,
+                )
+
+            fault_kind = {
+                "03-ambiguous-commit": "ambiguous_commit",
+                "04-timeout-recovery": "statement_timeout",
+                "05-failover-readonly": "read_only_transaction",
+            }[scenario]
+            site_kinds = (
+                ("commit_boundary",) if scenario == "03-ambiguous-commit" else ()
             )
-            payload = json.loads(proc.stdout)
-            return proc.returncode, payload
+            return sweep(
+                harness_cmd,
+                upstream=upstream,
+                fault_kinds=(fault_kind,),
+                site_kinds=site_kinds,
+                reset_sql=reset_sql,
+                binary=self.pgsim_bin,
+            )
         finally:
             with psycopg.connect(self.db_url, autocommit=True) as conn:
                 conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
     def test_all_scenarios_buggy_fail_and_fixed_pass(self) -> None:
+        expected_reasons = {
+            "01-lost-update": ("lost update",),
+            "02-write-skew": ("write skew",),
+            "03-ambiguous-commit": ("ambiguous commit",),
+            "04-timeout-recovery": (
+                "25p02",
+                "current transaction is aborted",
+                "timeout recovery failed",
+            ),
+            "05-failover-readonly": (
+                "25006",
+                "read-only transaction",
+                "failover readonly",
+            ),
+        }
         for scenario in _EXPECTED_SCENARIOS:
             with self.subTest(scenario=scenario, mode="buggy"):
-                code, payload = self._run_conformance(scenario, "buggy")
-                self.assertNotEqual(code, 0, msg=f"expected failure: {payload}")
-                self.assertEqual(payload.get("outcome"), "failure_found", msg=payload)
+                result = self._run_conformance(scenario, "buggy")
+                self.assertFalse(result.ok, msg=f"expected failure: {result}")
+                self.assertEqual(result.outcome, "failure_found", msg=result)
+                reason_lower = (result.reason or "").lower()
+                self.assertTrue(
+                    any(sub in reason_lower for sub in expected_reasons[scenario]),
+                    msg=(
+                        f"unexpected buggy failure reason {result.reason!r} for {scenario}; "
+                        f"expected one of {expected_reasons[scenario]}"
+                    ),
+                )
 
             with self.subTest(scenario=scenario, mode="fixed"):
-                code, payload = self._run_conformance(scenario, "fixed")
-                self.assertEqual(code, 0, msg=f"expected pass: {payload}")
-                self.assertEqual(payload.get("outcome"), "all_passed", msg=payload)
+                result = self._run_conformance(scenario, "fixed")
+                self.assertTrue(result.ok, msg=f"expected pass: {result}")
+                self.assertEqual(result.outcome, "all_passed", msg=result)
 
 
 if __name__ == "__main__":
