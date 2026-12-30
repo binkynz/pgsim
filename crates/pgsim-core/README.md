@@ -1,0 +1,19 @@
+# pgsim-core
+
+Sans-IO deterministic scheduling, exploration, fault injection, tracing, and shrinking engine for `pgsim`.
+
+Given the same seed, observed lock footprints, and worker registrations, `pgsim-core` produces identical scheduling decisions and fault plans across hosts and runs.
+
+## Guarantees
+
+- `#![forbid(unsafe_code)]` with zero async, network, wall-clock, or OS-RNG dependencies (`ci/dag.sh`, `clippy.toml`).
+- Deterministic state built exclusively from explicit `Seed` values and ordered collections (`BTreeMap` / `BTreeSet`).
+
+## Capabilities
+
+- **Coordination (`coordinator`, `lock_graph`):** Step scheduling, wait-for cycle detection, cascade wakeup drains, and teardown barriers.
+- **Policies (`policy`, `choice`, `observer`):** PCT bounded preemptions, lock-driven DPOR (`DporExplorer` with `AccessFootprint::Observed { relations, advisory }` and `diverged_branches`), bounded `any()` choice trees (`ChoiceTree`, `ChoiceTape`), and wire-coverage-guided evolutionary search (`CoverageCollector`, `CoverageExplorer`).
+- **Faults (`fault`):** Declarative `FaultRule`, `SweepFilter`, `SamplingStrategy`, and fault kinds (`AmbiguousCommit`, `40001`, `40P01`, `55P03`, `57014`, `25006`, `Disconnect`). `SqlFingerprint` lives on `FaultSite`.
+- **Traces & shrinking (`trace`, `shrink`):** Redacted `.trace` v1 codec (`format_version = 1`), structural `Trace::diff`, and 4-stage `ddmin` (`ScenarioShrinker`: `faults -> preemptions -> choices -> workers`).
+
+Core extension traits: `policy::Policy`, `fault::FaultInjector`, and `observer::Observer`.

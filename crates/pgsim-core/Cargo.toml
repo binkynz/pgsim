@@ -1,0 +1,34 @@
+[package]
+name = "pgsim-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgsim-core"
+readme = "README.md"
+description = "Sans-IO scheduler, choice trees, DPOR, coverage, fault specs, trace codec, and ddmin shrinker for pgsim"
+keywords = ["postgres", "simulation", "testing", "dpor", "sans-io"]
+categories = ["database", "development-tools::testing", "simulation"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pgwire-core.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bolero.workspace = true
+divan.workspace = true
+
+[[bench]]
+name = "core"
+harness = false

@@ -1,0 +1,15 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+too-many-arguments-threshold = 6
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "non-deterministic iteration order; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "non-deterministic iteration order; use BTreeSet" },
+    { path = "std::time::Instant", reason = "wall-clock reads break determinism" },
+    { path = "std::time::SystemTime", reason = "wall-clock reads break determinism" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocking sleeps break sans-IO determinism" },
+]

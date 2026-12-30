@@ -1,0 +1,33 @@
+[package]
+name = "pgwire-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgwire-core"
+readme = "README.md"
+description = "Sans-IO PostgreSQL v3.0/v3.2 wire-protocol envelope codec and session state types"
+keywords = ["postgres", "pgwire", "protocol", "sans-io", "codec"]
+categories = ["database", "network-programming", "parsing"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bolero.workspace = true
+divan.workspace = true
+fallible-iterator = "0.2"
+postgres-protocol = "0.6"
+
+[[bench]]
+name = "wire"
+harness = false
