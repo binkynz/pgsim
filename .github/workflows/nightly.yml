@@ -1,0 +1,70 @@
+name: nightly
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak-and-benches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: RUSTFLAGS="-C debug-assertions=on" cargo test --release -p pgwire-core -p pgsim-core -p pgsim-proxy --lib --all-features
+      - run: cargo bench --workspace --no-run
+
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-mutants
+      - run: |
+          cargo mutants -p pgwire-core \
+            --file crates/pgwire-core/src/sqlstate.rs \
+            --file crates/pgwire-core/src/limits.rs \
+            --file crates/pgwire-core/src/command_tag.rs \
+            --timeout 60
+      - run: |
+          cargo mutants -p pgsim-core \
+            --file crates/pgsim-core/src/lock_graph.rs \
+            --file crates/pgsim-core/src/shrink/ddmin.rs \
+            --timeout 60
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check for Kani harnesses
+        id: check
+        run: |
+          if grep -rn 'kani::proof' verification/kani/ >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: model-checking/kani-github-action@v1
+        if: steps.check.outputs.present == 'true'
+        with:
+          args: --manifest-path verification/kani/Cargo.toml
+
+  stateright:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --manifest-path verification/stateright/Cargo.toml

@@ -1,0 +1,337 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify artifacts without publishing or creating a release"
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      dry_run: ${{ steps.version.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            bash ci/version-sync.sh "${GITHUB_REF_NAME}"
+            version="${GITHUB_REF_NAME#v}"
+            tag="${GITHUB_REF_NAME}"
+            dry_run="false"
+          else
+            bash ci/version-sync.sh
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+            tag="v${version}"
+            dry_run="${{ inputs.dry_run && 'true' || 'false' }}"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "dry_run=${dry_run}" >> "${GITHUB_OUTPUT}"
+
+  build-cli:
+    needs: verify
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            platform: linux
+            arch: x64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            platform: darwin
+            arch: x64
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            platform: darwin
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build pgsim CLI binary
+        run: cargo build --release --locked --bin pgsim --target "${{ matrix.target }}"
+      - name: Package release archive and checksum
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          archive="pgsim-${VERSION}-${TARGET}.tar.gz"
+          tar -C "target/${TARGET}/release" -czf "dist/cli/${archive}" pgsim
+          (
+            cd dist/cli
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" > "SHA256SUMS.${TARGET}"
+            else
+              shasum -a 256 "${archive}" > "SHA256SUMS.${TARGET}"
+            fi
+          )
+      - name: Build pgsim-bin wheel (Linux)
+        if: ${{ matrix.platform == 'linux' }}
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: sdks/python/bin_pkg
+          manylinux: "2_28"
+          args: --release --locked --target ${{ matrix.target }} --out ${{ github.workspace }}/dist/python
+      - name: Build pgsim-bin wheel (macOS)
+        if: ${{ matrix.platform == 'darwin' }}
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: sdks/python/bin_pkg
+          args: --release --locked --target ${{ matrix.target }} --out ${{ github.workspace }}/dist/python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/cli/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: py-wheel-${{ matrix.target }}
+          path: dist/python/*.whl
+          if-no-files-found: error
+
+  github-release:
+    needs: [verify, build-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Merge and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            cat SHA256SUMS.* | LC_ALL=C sort -k2 > SHA256SUMS
+            rm -f SHA256SUMS.*
+            sha256sum -c SHA256SUMS
+          )
+      - name: Attest build provenance
+        if: ${{ needs.verify.outputs.dry_run != 'true' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+      - name: Create GitHub Release
+        if: ${{ needs.verify.outputs.dry_run != 'true' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --generate-notes
+
+  publish-crates:
+    needs: [verify, build-cli]
+    if: ${{ needs.verify.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Publish workspace crates in DAG order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          wait_for_index() {
+            local crate="$1"
+            local version="$2"
+            local lower="${crate,,}"
+            local url="https://index.crates.io/${lower:0:2}/${lower:2:2}/${lower}"
+            for attempt in $(seq 1 60); do
+              if curl -fsSL "${url}" 2>/dev/null | grep -Fq "\"vers\":\"${version}\""; then
+                echo "${crate} ${version} is visible in crates.io index (attempt ${attempt})"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for ${crate} ${version} in crates.io index" >&2
+            return 1
+          }
+          crates=(pgwire-core pgsim-core pgsim-proxy pgsim pgsim-cli pgsim-testdb)
+          last_idx=$(( ${#crates[@]} - 1 ))
+          for i in "${!crates[@]}"; do
+            crate="${crates[$i]}"
+            echo "::group::Publishing ${crate}"
+            cargo publish -p "${crate}" --locked
+            echo "::endgroup::"
+            if [[ "${i}" -lt "${last_idx}" ]]; then
+              wait_for_index "${crate}" "${VERSION}"
+            fi
+          done
+
+  publish-python:
+    needs: [verify, build-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: py-wheel-*
+          path: dist/python
+          merge-multiple: true
+      - name: Build pure-Python pgsim sdist and wheel
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade build
+          python3 -m build ./sdks/python --outdir dist/python
+          ls -la dist/python
+      - name: Publish to PyPI via Trusted Publishing
+        if: ${{ needs.verify.outputs.dry_run != 'true' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/python/
+
+  publish-npm:
+    needs: [verify, build-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist/cli
+          merge-multiple: true
+      - name: Assemble @pgsim/cli-* packages and build @pgsim/sdk
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist/cli
+            cat SHA256SUMS.* | LC_ALL=C sort -k2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          mkdir -p dist/npm dist/bin-extract
+          for spec in \
+            "linux:x64:x86_64-unknown-linux-gnu" \
+            "linux:arm64:aarch64-unknown-linux-gnu" \
+            "darwin:x64:x86_64-apple-darwin" \
+            "darwin:arm64:aarch64-apple-darwin"; do
+            IFS=: read -r plat arch target <<< "${spec}"
+            mkdir -p "dist/bin-extract/${plat}-${arch}"
+            tar -xzf "dist/cli/pgsim-${VERSION}-${target}.tar.gz" -C "dist/bin-extract/${plat}-${arch}"
+            node sdks/typescript/scripts/pack-platform-cli.mjs \
+              --platform "${plat}" \
+              --arch "${arch}" \
+              --binary "dist/bin-extract/${plat}-${arch}/pgsim" \
+              --version "${VERSION}" \
+              --out "dist/npm/cli-${plat}-${arch}"
+          done
+          (
+            cd sdks/typescript
+            npm ci --no-audit --no-fund
+            npm run build
+            npm run typecheck
+            npm run typecheck:dist
+          )
+          node sdks/typescript/scripts/pack-platform-cli.mjs \
+            --inject-optional-deps "${VERSION}" \
+            --platforms "linux-x64,linux-arm64,darwin-x64,darwin-arm64"
+      - name: Dry-run pack npm packages
+        if: ${{ needs.verify.outputs.dry_run == 'true' }}
+        run: |
+          set -euo pipefail
+          for dir in dist/npm/cli-* sdks/typescript; do
+            (cd "${dir}" && npm pack --dry-run)
+          done
+      - name: Publish @pgsim/cli-* and @pgsim/sdk with provenance
+        if: ${{ needs.verify.outputs.dry_run != 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for dir in dist/npm/cli-*; do
+            (cd "${dir}" && npm publish --provenance --access public)
+          done
+          (cd sdks/typescript && npm publish --provenance --access public)
+
+  tag-go:
+    needs: [verify, github-release]
+    if: ${{ needs.verify.outputs.dry_run != 'true' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Create and push sdks/go tag
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          go_tag="sdks/go/v${VERSION}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${go_tag}" >/dev/null 2>&1; then
+            echo "Tag ${go_tag} already exists; skipping."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${go_tag}" -m "Release ${go_tag}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${go_tag}"

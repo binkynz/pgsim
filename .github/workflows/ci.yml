@@ -1,0 +1,267 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - run: cargo +nightly fmt --all --check
+      - run: cargo +nightly fmt --manifest-path examples/rust/Cargo.toml --all --check
+      - run: cargo +nightly fmt --manifest-path verification/kani/Cargo.toml --all --check
+      - run: cargo +nightly fmt --manifest-path verification/stateright/Cargo.toml --all --check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - run: bash ci/literals.sh
+      - run: bash ci/dag.sh
+      - run: bash ci/version-sync.sh
+      - name: Check zero duplicate published normal deps
+        run: test -z "$(cargo tree -p pgsim-cli -p pgsim -p pgsim-proxy -p pgsim-core -p pgwire-core -p pgsim-testdb -e normal --duplicates)"
+      - name: Verify license copies match root
+        run: |
+          set -euo pipefail
+          for dir in crates/* sdks/python sdks/python/bin_pkg sdks/typescript sdks/go; do
+            cmp -s LICENSE-APACHE "$dir/LICENSE-APACHE"
+            cmp -s LICENSE-MIT "$dir/LICENSE-MIT"
+          done
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --lib --all-features -- -D clippy::too_many_lines
+      - run: cargo clippy --manifest-path examples/rust/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path verification/kani/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path verification/stateright/Cargo.toml --all-targets -- -D warnings
+      - run: (cd sdks/typescript && npm ci --no-audit --no-fund && npm run build && npm run typecheck:dist)
+      - run: (cd sdks/go && GOOS=windows go vet ./...)
+      - run: cargo package -p pgwire-core --locked
+      - name: Verify crate package manifests and file lists
+        run: |
+          set -euo pipefail
+          for crate in pgwire-core pgsim-core pgsim-proxy pgsim pgsim-cli pgsim-testdb; do
+            cargo package -p "$crate" --list >/dev/null
+          done
+      - run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --workspace --no-deps --all-features --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: cargo doc and doctests per feature
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.targets | any(.kind | index("lib"))) | [.name] + (.features | keys - ["default"]) | join(" ")' \
+            | while read -r crate features; do
+                for feature in "" $features; do
+                  echo "::group::$crate ${feature:-(no features)}"
+                  cargo doc -p "$crate" --no-deps --no-default-features ${feature:+--features "$feature"} </dev/null
+                  cargo test -p "$crate" --doc --no-default-features ${feature:+--features "$feature"} </dev/null
+                  echo "::endgroup::"
+                done
+              done
+
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p pgwire-core -p pgsim-core --all-features
+      - run: cargo test --manifest-path verification/stateright/Cargo.toml
+
+  test-pg:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "17", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: pgsim_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d pgsim_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+          --tmpfs /var/lib/postgresql:rw
+        # Disable non-deterministic background work and keep deadlock fallback bounded.
+        # GitHub services do not support overriding container command directly without custom args,
+        # so runtime flags are set in the setup step below via ALTER SYSTEM + reload.
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure deterministic Postgres settings
+        run: |
+          psql "postgres://postgres@127.0.0.1:5432/pgsim_test" -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET autovacuum = 'off';" \
+            -c "ALTER SYSTEM SET max_parallel_workers_per_gather = 0;" \
+            -c "ALTER SYSTEM SET deadlock_timeout = '30ms';" \
+            -c "SELECT pg_reload_conf();"
+      - run: cargo test --workspace
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo test --workspace --all-features
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo test --manifest-path examples/rust/Cargo.toml
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+
+  test-sdks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "17", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: pgsim_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d pgsim_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+          --tmpfs /var/lib/postgresql:rw
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Configure deterministic Postgres settings
+        run: |
+          psql "postgres://postgres@127.0.0.1:5432/pgsim_test" -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET autovacuum = 'off';" \
+            -c "ALTER SYSTEM SET max_parallel_workers_per_gather = 0;" \
+            -c "ALTER SYSTEM SET deadlock_timeout = '30ms';" \
+            -c "SELECT pg_reload_conf();"
+      - name: Build pgsim CLI binary
+        run: cargo build --bin pgsim
+      - name: Test Python SDK (zero-dep core, then optional psycopg3)
+        env:
+          PGSIM_BIN: ${{ github.workspace }}/target/debug/pgsim
+          PGSIM_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pgsim-py-venv"
+          "$RUNNER_TEMP/pgsim-py-venv/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/pgsim-py-venv/bin/pip" install --no-deps ./sdks/python
+          env -u PGSIM_BIN -u PGSIM_TEST_DATABASE_URL "$RUNNER_TEMP/pgsim-py-venv/bin/python" -m unittest discover -s sdks/python/tests -v
+          "$RUNNER_TEMP/pgsim-py-venv/bin/pip" install "psycopg[binary]>=3.2"
+          "$RUNNER_TEMP/pgsim-py-venv/bin/python" -m unittest discover -s sdks/python/tests -v
+          "$RUNNER_TEMP/pgsim-py-venv/bin/python" -m unittest examples/python/test_examples.py -v
+      - name: Test TypeScript SDK (build, typecheck, zero-dep core, pack smoke, optional pg)
+        env:
+          PGSIM_BIN: ${{ github.workspace }}/target/debug/pgsim
+          PGSIM_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+        run: |
+          set -euo pipefail
+          (cd sdks/typescript && npm ci --no-audit --no-fund && npm run build && npm run typecheck)
+          env -u PGSIM_BIN -u PGSIM_TEST_DATABASE_URL sh -c 'cd sdks/typescript && npm test'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tgz="$(cd sdks/typescript && npm pack --pack-destination "$tmp" | tail -n 1)"
+          mkdir -p "$tmp/node_modules/@pgsim/sdk"
+          tar -xzf "$tmp/$tgz" -C "$tmp/node_modules/@pgsim/sdk" --strip-components=1
+          (cd "$tmp" && node -e "import('@pgsim/sdk').then(m => { if (!m.ProxySidecar || !m.ControlRpcClient) process.exit(1); console.log(Object.keys(m)); })")
+          cat >"$tmp/tsconfig.json" <<'EOF'
+          {
+            "compilerOptions": {
+              "target": "ES2022",
+              "module": "NodeNext",
+              "moduleResolution": "NodeNext",
+              "strict": true,
+              "skipLibCheck": false,
+              "noEmit": true
+            },
+            "include": ["smoke.ts"]
+          }
+          EOF
+          cat >"$tmp/smoke.ts" <<'EOF'
+          import { ControlRpcClient, ProxySidecar, Worker } from "@pgsim/sdk";
+          export type Check = [ControlRpcClient, ProxySidecar, Worker];
+          EOF
+          ./sdks/typescript/node_modules/.bin/tsc -p "$tmp/tsconfig.json"
+          (cd sdks/typescript && npm install --no-save --no-package-lock pg)
+          (cd sdks/typescript && npm test)
+          (
+            ln -sfn ../../sdks/typescript/node_modules examples/typescript/node_modules
+            trap 'rm -f examples/typescript/node_modules' EXIT
+            node --experimental-strip-types --test examples/typescript/examples.test.ts
+          )
+      - name: Test Go SDK and examples
+        env:
+          PGSIM_BIN: ${{ github.workspace }}/target/debug/pgsim
+          PGSIM_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+        run: |
+          (cd sdks/go && go vet ./... && go test -race -v ./...)
+          (cd examples/go && go vet ./... && go test -race -v ./...)
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --all-features
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix flake check --no-build
+      - run: nix build .#pgsim-cli --no-link
