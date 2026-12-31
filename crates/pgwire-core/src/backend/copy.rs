@@ -103,7 +103,11 @@ impl<'a> CopyResponse<'a> {
     /// exceeds `u16::MAX` columns, or [`error::WireError::InvalidCopyFormat`] if any column
     /// format code is neither `0` nor `1`.
     pub fn new(format: CopyFormat, raw_column_formats: &'a [u8]) -> Result<Self, error::WireError> {
-        Self::validate_and_build(format, raw_column_formats, "CopyResponse")
+        Self::validate_and_build(
+            format,
+            raw_column_formats,
+            error::WireMessageKind::CopyResponse,
+        )
     }
 
     /// Returns the overall COPY format (text or binary).
@@ -126,7 +130,7 @@ impl<'a> CopyResponse<'a> {
 
     pub(crate) fn decode(
         reader: &mut wire::WireReader<'a>,
-        message: &'static str,
+        message: error::WireMessageKind,
     ) -> Result<Self, error::WireError> {
         let format_byte = reader.read_u8(message)?;
         let format = CopyFormat::from_byte(format_byte)?;
@@ -139,7 +143,7 @@ impl<'a> CopyResponse<'a> {
         if raw_column_formats.len() != expected_bytes {
             return Err(error::WireError::InvalidPayload {
                 message,
-                reason: "column format array length mismatch",
+                reason: error::PayloadViolation::ColumnFormatLengthMismatch,
             });
         }
 
@@ -149,19 +153,19 @@ impl<'a> CopyResponse<'a> {
     fn validate_and_build(
         format: CopyFormat,
         raw_column_formats: &'a [u8],
-        message: &'static str,
+        message: error::WireMessageKind,
     ) -> Result<Self, error::WireError> {
         if !raw_column_formats.len().is_multiple_of(size_of::<i16>()) {
             return Err(error::WireError::InvalidPayload {
                 message,
-                reason: "column format array length mismatch",
+                reason: error::PayloadViolation::ColumnFormatLengthMismatch,
             });
         }
 
         if raw_column_formats.len() / size_of::<i16>() > usize::from(u16::MAX) {
             return Err(error::WireError::InvalidPayload {
                 message,
-                reason: "column count exceeds u16::MAX",
+                reason: error::PayloadViolation::ColumnCountOverflow,
             });
         }
 

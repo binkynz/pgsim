@@ -228,7 +228,7 @@ pub(crate) struct ConnectionPipeline {
     session: session::Session,
     catalog: catalog::PreparedCatalog,
     isolation: isolation::TxIsolationState,
-    units: VecDeque<unit::InFlightUnit>,
+    units: unit::UnitQueue,
     pending_binding: PendingAppNameBinding,
 }
 
@@ -239,7 +239,7 @@ impl ConnectionPipeline {
             session,
             catalog: catalog::PreparedCatalog::new(),
             isolation: isolation::TxIsolationState::new(),
-            units: VecDeque::new(),
+            units: unit::UnitQueue::new(),
             pending_binding: PendingAppNameBinding::Unchanged,
         }
     }
@@ -276,38 +276,22 @@ impl ConnectionPipeline {
 
     /// Reports whether the trailing unsynced extended batch already holds a broker step grant.
     pub(super) fn extended_batch_grant(&self) -> ExtendedBatchGrant {
-        if matches!(
-            self.units.back(),
-            Some(unit::InFlightUnit::Client(client_unit))
-                if client_unit.protocol.is_unsynced_extended()
-                    && matches!(client_unit.step_ownership, StepOwnership::BrokerGranted)
-        ) {
-            return ExtendedBatchGrant::Held;
-        }
-
-        ExtendedBatchGrant::NotHeld
+        self.units.extended_batch_grant()
     }
 
     /// Returns the armed lock-wait poll delay for the active front client unit, if any.
     pub(super) fn armed_poll_delay(&self) -> Option<Duration> {
-        match self.units.front() {
-            Some(unit::InFlightUnit::Client(client_unit)) => client_unit.armed_poll_delay(),
-            Some(unit::InFlightUnit::InternalSync { .. }) | None => None,
-        }
+        self.units.armed_poll_delay()
     }
 
     /// Updates the lock-wait poll delay on the active front client unit, if armed.
     pub(super) fn set_poll_delay(&mut self, next_delay: Duration) {
-        if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
-            client_unit.set_poll_delay(next_delay);
-        }
+        self.units.set_poll_delay(next_delay);
     }
 
     /// Disarms the lock-wait probe on the active front client unit.
     pub(super) fn disarm_probe(&mut self) {
-        if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
-            client_unit.wait_probe = WaitProbe::Disarmed;
-        }
+        self.units.disarm_probe();
     }
 
     /// Clears all queued units on terminal fault abort or disconnect.
@@ -740,46 +724,12 @@ impl ConnectionPipeline {
         wait_probe: WaitProbe,
         sql_fingerprint: Option<trace::SqlFingerprint>,
     ) {
-        if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.back_mut()
-            && client_unit.protocol.is_unsynced_extended()
-        {
-            if matches!(ownership, StepOwnership::BrokerGranted) {
-                client_unit.step_ownership = StepOwnership::BrokerGranted;
-            }
-            client_unit.wait_probe = wait_probe;
-            client_unit
-                .protocol
-                .push_extended_fingerprint(sql_fingerprint);
-            return;
-        }
-
-        let client_unit = unit::ClientUnit::new(
-            unit::UnitProtocol::extended(unit::UnitSyncState::Unsynced, sql_fingerprint),
-            tx_status,
-            ownership,
-            RfqDisposition::Forward,
-            wait_probe,
-        );
         self.units
-            .push_back(unit::InFlightUnit::Client(client_unit));
+            .record_extended_execute(tx_status, ownership, wait_probe, sql_fingerprint);
     }
 
     fn finish_extended_sync_unit(&mut self, tx_status: backend::TransactionStatus) {
-        if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.back_mut()
-            && client_unit.protocol.is_unsynced_extended()
-        {
-            client_unit.protocol.mark_synced();
-            return;
-        }
-
-        self.units
-            .push_back(unit::InFlightUnit::Client(unit::ClientUnit::new(
-                unit::UnitProtocol::extended_empty_synced(),
-                tx_status,
-                StepOwnership::Ungranted,
-                RfqDisposition::Forward,
-                WaitProbe::Disarmed,
-            )));
+        self.units.finish_extended_sync(tx_status);
     }
 
     fn apply_backend_event(
@@ -929,69 +879,13 @@ impl ConnectionPipeline {
                     drain: DrainSignal::InternalSyncDrained,
                 }
             }
-            unit::InFlightUnit::Client(mut client_unit) => {
-                let (site_kind, sql_fingerprint, site_isolation, mut pass_through_frames) =
-                    client_unit.take_site_and_frames(status);
-                let tx_transition = client_unit.tx_transition(status);
-                let mut wire_signals = std::mem::take(&mut client_unit.wire_signals);
-                wire_signals.finish_at(status);
-
-                let disposition = match client_unit.step_ownership {
-                    StepOwnership::BrokerGranted => {
-                        UnitDisposition::BrokerGranted(broker::StepCompletion {
-                            pid: self.backend_pid(),
-                            tx_status: status,
-                            tx_transition,
-                            wire_signals,
-                            sql_fingerprint: sql_fingerprint.or(client_unit.last_sql_fingerprint),
-                        })
-                    }
-                    StepOwnership::Ungranted => UnitDisposition::Ungranted(wire_signals),
-                };
-
-                if let Some(kind) = site_kind {
-                    if matches!(client_unit.rfq_disposition, RfqDisposition::Forward) {
-                        pass_through_frames.push(frame.clone());
-                    }
-
-                    return BackendOutcome::CommitSite(Box::new(CommitSiteEvent {
-                        site: FaultSiteContext {
-                            kind,
-                            sql_fingerprint,
-                            isolation: site_isolation.or(pre_rfq_isolation),
-                        },
-                        pass_through_frames,
-                        disposition,
-                    }));
-                }
-
-                let disposition = match disposition {
-                    granted @ UnitDisposition::BrokerGranted(_) => Some(granted),
-                    UnitDisposition::Ungranted(signals) => {
-                        (!signals.is_empty()).then_some(UnitDisposition::Ungranted(signals))
-                    }
-                };
-
-                let emit = match (pass_through_frames.is_empty(), client_unit.rfq_disposition) {
-                    (true, RfqDisposition::Forward) => FrameEmit::Current,
-                    (true, RfqDisposition::Swallow) => FrameEmit::None,
-                    (false, RfqDisposition::Forward) => {
-                        FrameEmit::FlushThenCurrent(pass_through_frames)
-                    }
-                    (false, RfqDisposition::Swallow) => FrameEmit::FlushOnly(pass_through_frames),
-                };
-
-                let drain = match client_unit.rfq_disposition {
-                    RfqDisposition::Swallow => DrainSignal::InjectedSwallowed,
-                    RfqDisposition::Forward => DrainSignal::None,
-                };
-
-                BackendOutcome::Continue {
-                    emit,
-                    disposition,
-                    drain,
-                }
-            }
+            unit::InFlightUnit::Client(client_unit) => unit::UnitQueue::finalize_client_unit(
+                client_unit,
+                self.backend_pid(),
+                status,
+                frame,
+                pre_rfq_isolation,
+            ),
         }
     }
 
@@ -999,29 +893,11 @@ impl ConnectionPipeline {
         &mut self,
         status: backend::TransactionStatus,
     ) -> Option<unit::InFlightUnit> {
-        let popped = self.units.pop_front()?;
-
-        if let Some(next) = self.units.front_mut() {
-            match next {
-                unit::InFlightUnit::Client(client_unit) => {
-                    client_unit.tx.effective_status = status;
-                    client_unit.wire_signals.reset_tx_status(status);
-                }
-                unit::InFlightUnit::InternalSync { wire_signals, .. } => {
-                    wire_signals.reset_tx_status(status);
-                }
-            }
-        }
-
-        Some(popped)
+        self.units.pop_ready_for_query(status)
     }
 
     fn buffer_or_forward(&mut self, frame: &frame::RawFrame) -> BackendOutcome {
-        if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
-            return Self::emit_continue(client_unit.buffer_if_pending(frame));
-        }
-
-        Self::emit_continue(FrameEmit::Current)
+        Self::emit_continue(self.units.buffer_or_forward(frame))
     }
 
     const fn emit_continue(emit: FrameEmit) -> BackendOutcome {

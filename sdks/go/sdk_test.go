@@ -5070,3 +5070,430 @@ func TestTLSSidecarAndRunnerArgs(t *testing.T) {
 		}
 	})
 }
+
+func TestExternalFaultAndEffectLabelValidation(t *testing.T) {
+	wantFaults := []struct {
+		fault ExternalFault
+		raw   string
+	}{
+		{ExternalFaultTimeout, "timeout"},
+		{ExternalFaultUnavailable, "unavailable"},
+		{ExternalFaultAmbiguousOutcome, "ambiguous_outcome"},
+	}
+	for _, tc := range wantFaults {
+		if tc.fault.String() != tc.raw {
+			t.Errorf("fault %q String() = %q, want %q", tc.fault, tc.fault.String(), tc.raw)
+		}
+		if !tc.fault.Valid() {
+			t.Errorf("expected %q Valid() == true", tc.fault)
+		}
+		if err := tc.fault.Validate(); err != nil {
+			t.Errorf("unexpected Validate error for %q: %v", tc.fault, err)
+		}
+		parsed, err := ParseExternalFault(tc.raw)
+		if err != nil || parsed != tc.fault {
+			t.Errorf("ParseExternalFault(%q) = (%q, %v), want (%q, nil)", tc.raw, parsed, err, tc.fault)
+		}
+	}
+
+	for _, bad := range []string{"", "TIMEOUT", "disconnect", "ambiguous-outcome", "bogus"} {
+		f := ExternalFault(bad)
+		if f.Valid() {
+			t.Errorf("expected ExternalFault(%q).Valid() == false", bad)
+		}
+		if err := f.Validate(); err == nil {
+			t.Errorf("expected ExternalFault(%q).Validate() error", bad)
+		}
+		if _, err := ParseExternalFault(bad); err == nil {
+			t.Errorf("expected ParseExternalFault(%q) error", bad)
+		}
+	}
+
+	var zero EffectLabel
+	if !zero.IsZero() || zero.String() != "" {
+		t.Fatalf("zero EffectLabel mismatch: isZero=%v str=%q", zero.IsZero(), zero.String())
+	}
+
+	// Valid labels including exact 128-byte ASCII and multi-byte UTF-8 boundary.
+	exact128 := strings.Repeat("e", MaxEffectLabelBytes)
+	utf8Exact128 := strings.Repeat("é", MaxEffectLabelBytes/2) // 64 * 2 = 128 UTF-8 bytes
+	for _, valid := range []string{"a", "charge_stripe", exact128, utf8Exact128} {
+		if err := ValidateEffectLabel(valid); err != nil {
+			t.Errorf("ValidateEffectLabel(%q) unexpected error: %v", valid, err)
+		}
+		parsed, err := ParseEffectLabel(valid)
+		if err != nil || parsed.String() != valid || parsed.IsZero() {
+			t.Errorf("ParseEffectLabel(%q) = (%+v, %v)", valid, parsed, err)
+		}
+		if _, err := ParseCheckpointLabel(valid); err != nil {
+			t.Errorf("ParseCheckpointLabel(%q) unexpected error: %v", valid, err)
+		}
+	}
+
+	// Invalid labels must be rejected identically by EffectLabel and CheckpointLabel.
+	invalidLabels := []string{
+		"",
+		"a\nb",
+		"a\rb",
+		"a\tb",
+		"a\x00b",
+		"a\x1fb",
+		"a\x7fb",
+		strings.Repeat("x", MaxEffectLabelBytes+1),
+		strings.Repeat("é", MaxEffectLabelBytes/2) + "a", // 129 UTF-8 bytes
+	}
+	for _, bad := range invalidLabels {
+		if err := ValidateEffectLabel(bad); !errors.Is(err, ErrInvalidEffectLabel) {
+			t.Errorf("ValidateEffectLabel(%q) err = %v, want ErrInvalidEffectLabel", bad, err)
+		}
+		if _, err := ParseEffectLabel(bad); !errors.Is(err, ErrInvalidEffectLabel) {
+			t.Errorf("ParseEffectLabel(%q) err = %v, want ErrInvalidEffectLabel", bad, err)
+		}
+		if _, err := ParseCheckpointLabel(bad); !errors.Is(err, ErrInvalidCheckpointLabel) {
+			t.Errorf("ParseCheckpointLabel(%q) err = %v, want ErrInvalidCheckpointLabel", bad, err)
+		}
+	}
+}
+
+func TestRPCAndWorkerExternalStep(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("proceed_and_fault_variants", func(t *testing.T) {
+		var call atomic.Int32
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			switch call.Add(1) {
+			case 1:
+				return json.RawMessage(`{"status":"external_step"}`)
+			case 2:
+				return json.RawMessage(`{"status":"external_step","fault":null}`)
+			case 3:
+				return json.RawMessage(`{"status":"external_step","fault":"timeout"}`)
+			case 4:
+				return json.RawMessage(`{"status":"external_step","fault":"unavailable"}`)
+			case 5:
+				return json.RawMessage(`{"status":"external_step","fault":"ambiguous_outcome"}`)
+			case 6:
+				return json.RawMessage(`{"status":"external_step"}`)
+			case 7:
+				return json.RawMessage(`{"status":"external_step","fault":"ambiguous_outcome"}`)
+			default:
+				return json.RawMessage(`{"status":"ok"}`)
+			}
+		})
+		defer srv.close()
+
+		rpc, err := DialControlRPC(ctx, srv.addr())
+		if err != nil {
+			t.Fatalf("DialControlRPC: %v", err)
+		}
+		defer rpc.Close()
+
+		cases := []struct {
+			name   string
+			worker WorkerID
+			label  string
+			want   ExternalFault
+		}{
+			{"omitted_fault", 1, "charge_card", ""},
+			{"null_fault", 2, "send_email", ""},
+			{"timeout", 3, "call_bank", ExternalFaultTimeout},
+			{"unavailable", 4, "push_webhook", ExternalFaultUnavailable},
+			{"ambiguous_outcome", 5, "refund", ExternalFaultAmbiguousOutcome},
+		}
+		for _, tc := range cases {
+			got, err := rpc.ExternalStep(ctx, tc.worker, tc.label)
+			if err != nil || got != tc.want {
+				t.Fatalf("%s: ExternalStep = (%q, %v), want (%q, nil)", tc.name, got, err, tc.want)
+			}
+		}
+
+		// Invalid labels fail client-side without sending a wire frame.
+		for _, bad := range []string{"", "bad\nlabel", strings.Repeat("z", MaxEffectLabelBytes+1)} {
+			_, err := rpc.ExternalStep(ctx, 1, bad)
+			var rpcErr *ControlRPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Op != "external_step" || !errors.Is(err, ErrInvalidEffectLabel) {
+				t.Errorf("rpc.ExternalStep(%q) err = %v, want ControlRPCError wrapping ErrInvalidEffectLabel", bad, err)
+			}
+		}
+
+		w := NewWorker(7, rpc, HostPort{})
+		got, err := w.ExternalStep(ctx, "worker_proceed")
+		if err != nil || got != "" {
+			t.Fatalf("worker proceed = (%q, %v), want (\"\", nil)", got, err)
+		}
+		got, err = w.ExternalStep(ctx, "worker_fault")
+		if err != nil || got != ExternalFaultAmbiguousOutcome {
+			t.Fatalf("worker fault = (%q, %v), want (%q, nil)", got, err, ExternalFaultAmbiguousOutcome)
+		}
+		if _, err := w.ExternalStep(ctx, ""); !errors.Is(err, ErrInvalidEffectLabel) {
+			t.Fatalf("worker empty label err = %v, want ErrInvalidEffectLabel", err)
+		}
+
+		rawReqs := srv.rawRequests()
+		if len(rawReqs) != 7 {
+			t.Fatalf("got %d wire requests, want 7", len(rawReqs))
+		}
+		wantWire := []map[string]any{
+			{"op": "external_step", "worker": float64(1), "label": "charge_card"},
+			{"op": "external_step", "worker": float64(2), "label": "send_email"},
+			{"op": "external_step", "worker": float64(3), "label": "call_bank"},
+			{"op": "external_step", "worker": float64(4), "label": "push_webhook"},
+			{"op": "external_step", "worker": float64(5), "label": "refund"},
+			{"op": "external_step", "worker": float64(7), "label": "worker_proceed"},
+			{"op": "external_step", "worker": float64(7), "label": "worker_fault"},
+		}
+		for i, raw := range rawReqs {
+			var gotObj map[string]any
+			if err := json.Unmarshal(raw, &gotObj); err != nil {
+				t.Fatalf("unmarshal req[%d]: %v", i, err)
+			}
+			if !reflect.DeepEqual(gotObj, wantWire[i]) {
+				t.Errorf("req[%d] = %#v, want %#v", i, gotObj, wantWire[i])
+			}
+		}
+	})
+
+	t.Run("server_error_and_unexpected_status", func(t *testing.T) {
+		var call atomic.Int32
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			switch call.Add(1) {
+			case 1:
+				return json.RawMessage(`{"status":"error","message":"unknown worker"}`)
+			case 2:
+				return json.RawMessage(`{"status":"ok"}`)
+			default:
+				return json.RawMessage(`{"status":"ok"}`)
+			}
+		})
+		defer srv.close()
+
+		rpc, err := DialControlRPC(ctx, srv.addr())
+		if err != nil {
+			t.Fatalf("DialControlRPC: %v", err)
+		}
+		defer rpc.Close()
+
+		_, err = rpc.ExternalStep(ctx, 99, "charge")
+		var rpcErr *ControlRPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Op != "external_step" || rpcErr.Status != "error" || rpcErr.Message != "unknown worker" {
+			t.Fatalf("server error = %v", err)
+		}
+
+		_, err = rpc.ExternalStep(ctx, 1, "charge")
+		rpcErr = nil
+		if !errors.As(err, &rpcErr) || rpcErr.Op != "external_step" || rpcErr.Status != "ok" {
+			t.Fatalf("unexpected status error = %v", err)
+		}
+	})
+
+	t.Run("malformed_responses_poison_client", func(t *testing.T) {
+		badPayloads := []struct {
+			name string
+			raw  string
+		}{
+			{"extra_field", `{"status":"external_step","extra":true}`},
+			{"non_string_fault", `{"status":"external_step","fault":42}`},
+			{"empty_fault", `{"status":"external_step","fault":""}`},
+			{"unknown_fault", `{"status":"external_step","fault":"network_partition"}`},
+		}
+		for _, tc := range badPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := startMockRPCServer(t, func(req typedMockRequest) any {
+					return json.RawMessage(tc.raw)
+				})
+				defer srv.close()
+
+				rpc, err := DialControlRPC(ctx, srv.addr())
+				if err != nil {
+					t.Fatalf("DialControlRPC: %v", err)
+				}
+				defer rpc.Close()
+
+				if _, err := rpc.ExternalStep(ctx, 1, "charge"); err == nil {
+					t.Fatalf("expected error for %s", tc.raw)
+				}
+				if _, err := rpc.Status(ctx); !errors.Is(err, ErrClientClosed) {
+					t.Fatalf("expected client closed after %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestExternalFaultSidecarAndRunnerArgs(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+	const tracePath = "/tmp/fail.trace"
+	cmd := []string{"app"}
+
+	recordArgs := func(t *testing.T, launch func(argsFile string) error) []string {
+		t.Helper()
+		argsFile := filepath.Join(t.TempDir(), "args.json")
+		if err := launch(argsFile); err == nil {
+			t.Fatal("expected recorder failure")
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argsFile: %v", err)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal args: %v", err)
+		}
+		return got
+	}
+
+	assertRepeatedFlag := func(t *testing.T, args []string, flag string, want []string) {
+		t.Helper()
+		sep := slices.Index(args, "--")
+		var got []string
+		for i := 0; i < len(args); i++ {
+			if args[i] == flag {
+				if sep != -1 && i >= sep {
+					t.Errorf("%s must precede \"--\" separator: %v", flag, args)
+				}
+				if i+1 >= len(args) {
+					t.Fatalf("dangling %s flag in %v", flag, args)
+				}
+				got = append(got, args[i+1])
+				i++
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s values = %v, want %v (full args: %v)", flag, got, want, args)
+		}
+	}
+
+	t.Run("sidecar_args_and_validation", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		proxyArgs := recordArgs(t, func(argsFile string) error {
+			_, err := StartSidecar(
+				ctx,
+				upstream,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithExternalFault("w1:0:timeout"),
+				WithExternalFaults("w2:charge_stripe:1:ambiguous_outcome", "1:2:unavailable"),
+			)
+			return err
+		})
+		assertRepeatedFlag(t, proxyArgs, "--external-fault", []string{
+			"w1:0:timeout",
+			"w2:charge_stripe:1:ambiguous_outcome",
+			"1:2:unavailable",
+		})
+
+		replayArgs := recordArgs(t, func(argsFile string) error {
+			_, err := ReplaySidecar(
+				ctx,
+				upstream,
+				tracePath,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithExternalFaults("w1:0:timeout", "w1:send_email:1:unavailable"),
+			)
+			return err
+		})
+		assertRepeatedFlag(t, replayArgs, "--external-fault", []string{
+			"w1:0:timeout",
+			"w1:send_email:1:unavailable",
+		})
+
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		if slices.Contains(defaultArgs, "--external-fault") {
+			t.Errorf("expected --external-fault omitted by default, got %v", defaultArgs)
+		}
+
+		// WithExternalFaults must validate all entries without partially mutating config.
+		cfg := defaultCommonSidecarConfig(mustParseEndpoint(t, upstream))
+		if err := WithExternalFaults("w1:0:timeout", "-bad").applyProxy(&cfg, &proxyModeConfig{}); err == nil {
+			t.Fatal("expected error for invalid spec in WithExternalFaults")
+		}
+		if len(cfg.externalFaults) != 0 {
+			t.Fatalf("expected externalFaults unchanged after failed WithExternalFaults, got %v", cfg.externalFaults)
+		}
+
+		for _, bad := range []string{"", "   ", "\t\n", "-timeout", "--external-fault"} {
+			for _, opt := range []CommonOption{WithExternalFault(bad), WithExternalFaults(bad)} {
+				var se *SidecarError
+				if _, err := StartSidecar(ctx, upstream, opt); !errors.As(err, &se) || se.Op != "config" {
+					t.Errorf("StartSidecar(%q): err = %v, want config SidecarError", bad, err)
+				}
+				se = nil
+				if _, err := ReplaySidecar(ctx, upstream, tracePath, opt); !errors.As(err, &se) || se.Op != "config" {
+					t.Errorf("ReplaySidecar(%q): err = %v, want config SidecarError", bad, err)
+				}
+			}
+		}
+	})
+
+	t.Run("runner_args_and_validation", func(t *testing.T) {
+		builders := []struct {
+			name  string
+			build func(faults []string) ([]string, error)
+		}{
+			{
+				name: "explore",
+				build: func(faults []string) ([]string, error) {
+					return buildExploreArgs(cmd, ExploreOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+			{
+				name: "sweep",
+				build: func(faults []string) ([]string, error) {
+					return buildSweepArgs(cmd, SweepOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+			{
+				name: "fuzz",
+				build: func(faults []string) ([]string, error) {
+					return buildFuzzArgs(cmd, FuzzOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+			{
+				name: "shrink",
+				build: func(faults []string) ([]string, error) {
+					return buildShrinkArgs(tracePath, cmd, ShrinkOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+			{
+				name: "replay",
+				build: func(faults []string) ([]string, error) {
+					return buildReplayArgs(tracePath, cmd, ReplayOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+			{
+				name: "verify",
+				build: func(faults []string) ([]string, error) {
+					return buildVerifyArgs("./traces", cmd, VerifyOptions{Upstream: upstream, ExternalFaults: faults})
+				},
+			},
+		}
+
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				unsetArgs, err := b.build(nil)
+				if err != nil {
+					t.Fatalf("unexpected error for nil ExternalFaults: %v", err)
+				}
+				if slices.Contains(unsetArgs, "--external-fault") {
+					t.Errorf("expected --external-fault omitted when nil, got %v", unsetArgs)
+				}
+
+				specs := []string{"w1:0:timeout", "w2:charge_stripe:1:ambiguous_outcome"}
+				gotArgs, err := b.build(specs)
+				if err != nil {
+					t.Fatalf("unexpected error for valid ExternalFaults: %v", err)
+				}
+				assertRepeatedFlag(t, gotArgs, "--external-fault", specs)
+
+				for _, bad := range [][]string{{""}, {"   "}, {"-bad"}, {"w1:0:timeout", "--flag"}} {
+					if _, err := b.build(bad); err == nil {
+						t.Errorf("expected error for invalid ExternalFaults %v", bad)
+					}
+				}
+			})
+		}
+	})
+}

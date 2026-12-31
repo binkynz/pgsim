@@ -18,6 +18,10 @@ export type { HostPort, HostPortInput, ListenAddress, PostgresEndpoint } from ".
 
 export const APP_NAME_PREFIX = "pgsim:";
 export const MAX_CHECKPOINT_LABEL_BYTES = 128;
+/**
+ * Maximum UTF-8 byte length permitted for an {@link EffectLabel}.
+ */
+export const MAX_EFFECT_LABEL_BYTES = MAX_CHECKPOINT_LABEL_BYTES;
 export const MAX_WORKER_ID = 0xffff_ffff;
 /**
  * Minimum representable virtual UTC timestamp (`1970-01-01T00:00:00.000000Z`).
@@ -53,6 +57,13 @@ export type ChoiceDomain = number & { readonly [choiceDomainBrand]: true };
 declare const checkpointLabelBrand: unique symbol;
 export type CheckpointLabel = string & { readonly [checkpointLabelBrand]: true };
 
+declare const effectLabelBrand: unique symbol;
+/**
+ * Validated non-empty external effect label of at most {@link MAX_EFFECT_LABEL_BYTES} UTF-8 bytes
+ * with no ASCII control characters (`0x00..=0x1f` or `0x7f`).
+ */
+export type EffectLabel = string & { readonly [effectLabelBrand]: true };
+
 declare const stepIndexBrand: unique symbol;
 export type StepIndex = number & { readonly [stepIndexBrand]: true };
 
@@ -78,6 +89,11 @@ export type FaultKind =
   | "statement_timeout"
   | "read_only_transaction"
   | "disconnect";
+
+/**
+ * Fault classes injectable at cross-service external side-effect boundaries.
+ */
+export type ExternalFault = "timeout" | "unavailable" | "ambiguous_outcome";
 
 export type SiteKind = "executable_query" | "commit_boundary" | "autocommit_dml";
 
@@ -106,6 +122,12 @@ const FAULT_KINDS: ReadonlySet<string> = new Set<FaultKind>([
   "statement_timeout",
   "read_only_transaction",
   "disconnect",
+]);
+
+const EXTERNAL_FAULTS: ReadonlySet<string> = new Set<ExternalFault>([
+  "timeout",
+  "unavailable",
+  "ambiguous_outcome",
 ]);
 
 const SITE_KINDS: ReadonlySet<string> = new Set<SiteKind>([
@@ -276,32 +298,44 @@ export function choiceRange(
   return { offset: start === 0 ? 0 : start, domain: span as ChoiceDomain };
 }
 
-/**
- * Parse and validate a non-empty checkpoint label of at most 128 UTF-8 bytes
- * with no ASCII control characters (`0x00..=0x1f` or `0x7f`).
- */
-export function parseCheckpointLabel(raw: string): CheckpointLabel {
+function validateLabel(raw: string, kind: string): string {
   if (typeof raw !== "string") {
-    throw new ParseError(`checkpoint label must be a string, got ${typeof raw}`, "label");
+    throw new ParseError(`${kind} must be a string, got ${typeof raw}`, "label");
   }
   if (raw.length === 0) {
-    throw new ParseError("checkpoint label must not be empty", "label");
+    throw new ParseError(`${kind} must not be empty`, "label");
   }
 
   const encoded = utf8Encoder.encode(raw);
   if (encoded.byteLength > MAX_CHECKPOINT_LABEL_BYTES) {
     throw new ParseError(
-      `checkpoint label exceeds ${MAX_CHECKPOINT_LABEL_BYTES} UTF-8 bytes (${encoded.byteLength})`,
+      `${kind} exceeds ${MAX_CHECKPOINT_LABEL_BYTES} UTF-8 bytes (${encoded.byteLength})`,
       "label",
     );
   }
   for (const byte of encoded) {
     if (byte <= 0x1f || byte === 0x7f) {
-      throw new ParseError("checkpoint label must not contain ASCII control characters", "label");
+      throw new ParseError(`${kind} must not contain ASCII control characters`, "label");
     }
   }
 
-  return raw as CheckpointLabel;
+  return raw;
+}
+
+/**
+ * Parse and validate a non-empty checkpoint label of at most 128 UTF-8 bytes
+ * with no ASCII control characters (`0x00..=0x1f` or `0x7f`).
+ */
+export function parseCheckpointLabel(raw: string): CheckpointLabel {
+  return validateLabel(raw, "checkpoint label") as CheckpointLabel;
+}
+
+/**
+ * Parse and validate a non-empty external effect label of at most 128 UTF-8 bytes
+ * with no ASCII control characters (`0x00..=0x1f` or `0x7f`).
+ */
+export function parseEffectLabel(raw: string): EffectLabel {
+  return validateLabel(raw, "effect label") as EffectLabel;
 }
 
 /**
@@ -486,6 +520,45 @@ export function parseFaultKind(raw: unknown, field = "faultKind"): FaultKind {
   }
 
   return raw as FaultKind;
+}
+
+/**
+ * Parse and validate a snake_case {@link ExternalFault}.
+ */
+export function parseExternalFault(raw: unknown, field = "fault"): ExternalFault {
+  if (typeof raw !== "string" || !EXTERNAL_FAULTS.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'timeout', 'unavailable', or 'ambiguous_outcome'`,
+      field,
+    );
+  }
+
+  return raw as ExternalFault;
+}
+
+/**
+ * Validate an `externalFaults` array of `--external-fault` specifications,
+ * rejecting non-arrays, non-string entries, empty or whitespace-only entries,
+ * and leading-dash values.
+ */
+export function parseExternalFaultSpecs(
+  raw: unknown,
+  field = "externalFaults",
+): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new ParseError(`${field} must be an array of strings`, field);
+  }
+
+  for (const entry of raw) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      throw new ParseError(`${field} entries must be non-empty strings`, field);
+    }
+    if (entry.startsWith("-")) {
+      throw new ParseError(`${field} entries must not start with '-'`, field);
+    }
+  }
+
+  return raw;
 }
 
 /**

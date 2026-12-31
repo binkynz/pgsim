@@ -21,6 +21,8 @@ const (
 	SDKVersion = "0.1.0-dev"
 	// MaxCheckpointLabelBytes caps validated checkpoint labels in UTF-8 bytes.
 	MaxCheckpointLabelBytes = 128
+	// MaxEffectLabelBytes caps validated external effect labels in UTF-8 bytes.
+	MaxEffectLabelBytes = MaxCheckpointLabelBytes
 	// DefaultRPCTimeout is the default dial and per-RPC deadline.
 	DefaultRPCTimeout = 30 * time.Second
 	// DefaultMaxLineBytes caps NDJSON response lines to bound memory usage.
@@ -89,6 +91,12 @@ type checkpointRequest struct {
 	Label  string   `json:"label"`
 }
 
+type externalStepRequest struct {
+	Op     string   `json:"op"`
+	Worker WorkerID `json:"worker"`
+	Label  string   `json:"label"`
+}
+
 type chooseRequest struct {
 	Op        string   `json:"op"`
 	Worker    WorkerID `json:"worker"`
@@ -146,6 +154,13 @@ type clockRPCResponse struct {
 
 func (clockRPCResponse) isRPCResponse()     {}
 func (clockRPCResponse) statusName() string { return "clock" }
+
+type externalStepRPCResponse struct {
+	fault ExternalFault
+}
+
+func (externalStepRPCResponse) isRPCResponse()     {}
+func (externalStepRPCResponse) statusName() string { return "external_step" }
 
 type errorRPCResponse struct {
 	message string
@@ -252,6 +267,12 @@ func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 			return nil, true, newRPCError(op, "", err.Error(), err)
 		}
 		return parseClockRPCResponse(op, status, fields)
+
+	case "external_step":
+		if err := validateAllowedMapKeys(fields, externalStepResponseKeys, "external_step response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return parseExternalStepRPCResponse(op, status, fields)
 
 	case "error":
 		if err := validateAllowedMapKeys(fields, errorResponseKeys, "error response"); err != nil {
@@ -396,6 +417,22 @@ func parseClockRPCResponse(op, status string, fields map[string]json.RawMessage)
 	return clockRPCResponse{nowUs: nowUs}, false, nil
 }
 
+func parseExternalStepRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
+	rawFault, ok := fields["fault"]
+	if !ok || isJSONNull(rawFault) {
+		return externalStepRPCResponse{}, false, nil
+	}
+	var raw string
+	if err := json.Unmarshal(rawFault, &raw); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode external_step response fault: %v", err), err)
+	}
+	fault, err := ParseExternalFault(raw)
+	if err != nil {
+		return nil, true, newRPCError(op, status, fmt.Sprintf("invalid fault in external_step response: %v", err), err)
+	}
+	return externalStepRPCResponse{fault: fault}, false, nil
+}
+
 func isCanonicalDecimalKey(k string) bool {
 	if k == "0" {
 		return true
@@ -415,9 +452,10 @@ var (
 	okResponseKeys     = map[string]struct{}{"status": {}}
 	helloResponseKeys  = map[string]struct{}{"status": {}, "protocol_version": {}, "pgsim_version": {}, "capabilities": {}}
 	choiceResponseKeys = map[string]struct{}{"status": {}, "value": {}}
-	statusResponseKeys = map[string]struct{}{"status": {}, "workers": {}, "step": {}}
-	clockResponseKeys  = map[string]struct{}{"status": {}, "now_us": {}}
-	errorResponseKeys  = map[string]struct{}{"status": {}, "message": {}}
+	statusResponseKeys       = map[string]struct{}{"status": {}, "workers": {}, "step": {}}
+	clockResponseKeys        = map[string]struct{}{"status": {}, "now_us": {}}
+	externalStepResponseKeys = map[string]struct{}{"status": {}, "fault": {}}
+	errorResponseKeys        = map[string]struct{}{"status": {}, "message": {}}
 )
 
 func decodeStrictObject(trimmed []byte, dst any) error {
@@ -742,6 +780,32 @@ func (c *ControlRPCClient) Checkpoint(ctx context.Context, workerID WorkerID, la
 		return newRPCError("checkpoint", "", ErrInvalidCheckpointLabel.Error(), ErrInvalidCheckpointLabel)
 	}
 	return c.expectOk(ctx, "checkpoint", checkpointRequest{Op: "checkpoint", Worker: workerID, Label: label.String()})
+}
+
+// ExternalStep validates label and notifies the broker of a cross-service external side-effect
+// step for (worker, label). Returns an empty ExternalFault ("") when no fault is injected.
+func (c *ControlRPCClient) ExternalStep(ctx context.Context, worker WorkerID, label string) (ExternalFault, error) {
+	if err := ValidateEffectLabel(label); err != nil {
+		return "", newRPCError("external_step", "", err.Error(), err)
+	}
+	resp, err := c.send(ctx, "external_step", externalStepRequest{
+		Op:     "external_step",
+		Worker: worker,
+		Label:  label,
+	})
+	if err != nil {
+		return "", err
+	}
+	ext, ok := resp.(externalStepRPCResponse)
+	if !ok {
+		return "", newRPCError(
+			"external_step",
+			resp.statusName(),
+			fmt.Sprintf("expected 'external_step' response, got %q", resp.statusName()),
+			nil,
+		)
+	}
+	return ext.fault, nil
 }
 
 // Parked marks a worker temporarily parked outside the database.

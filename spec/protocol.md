@@ -32,9 +32,10 @@ In `Debug`, error, and diagnostic messages (and `--help` output via `hide_env_va
 
 Requests are single-line UTF-8 JSON objects tagged by `"op"` (max 64 KiB per request line plus 2-byte `\r\n` allowance); responses are tagged by `"status"`. Idle persistent connections wait indefinitely for the first byte, then enforce a 30s line-completion deadline (`DEFAULT_RPC_IO_TIMEOUT`), with matching 30s write and client timeouts.
 
-- `hello` negotiates `protocol_version: 1` and returns capabilities (`checkpoint`, `reset_sql`, `replay`, `clock`).
-- `register`, `checkpoint`, `parked`, `unparked`, `done`, `choose` (`domain_len >= 1`), `status`, `clock_now`, `advance_clock` (`delta_us`, optional `worker`), `shutdown`.
+- `hello` negotiates `protocol_version: 1` and returns capabilities (`checkpoint`, `reset_sql`, `replay`, `clock`, `external_effects`).
+- `register`, `checkpoint`, `external_step` (`worker`, `label`), `parked`, `unparked`, `done`, `choose` (`domain_len >= 1`), `status`, `clock_now`, `advance_clock` (`delta_us`, optional `worker`), `shutdown`.
 - `clock_now` and `advance_clock` return `{"status": "clock", "now_us": <i64>}` when virtual clock mode is enabled (or an error when running on wall-clock time or on overflow).
+- `external_step` returns `{"status": "external_step"}` (proceed) or `{"status": "external_step", "fault": "timeout"|"unavailable"|"ambiguous_outcome"}` (inject fault). External steps participate in DPOR dependence tracking (matching `EffectLabel` values conflict; disjoint labels commute), virtual-clock advancement, and `.trace` v1 recording.
 
 ## `.trace` v1 Format
 
@@ -42,6 +43,7 @@ Redacted JSON with `format_version: 1`, `seed`, `mode`, `workers`, `faults`, `ev
 
 - Events are internally tagged by `"type"`: `step`, `checkpoint`, `fault_injected`, `wakeup_observed`, `deadlock_observed`, `teardown_completed`, `choice_made`, `clock_advanced` (`delta_us`, `now_us`, optional `worker`).
 - Command buckets inside `step.meta.commands` are internally tagged by `"kind"` (with `"rows": "zero"|"one"|"many"` on DML/`SELECT`/`COPY`).
+- `step.meta` optionally includes `"external_effect"` (`EffectLabel`) and `"external_fault"` (`"timeout"|"unavailable"|"ambiguous_outcome"`). `Trace::to_external_fault_plan()` reconstructs exact per-worker occurrence schedules for deterministic replay.
 - `choice_made` and `ChoiceDecision` always use `"domain_len"`.
 - `FaultSite`, `ScheduledFault`, and `TriggeredFault` always use `"site_index"`.
 - `TraceDiff` is internally tagged by `"status"` (`identical` | `different`); `EventDivergence` is internally tagged by `"kind"` (`modified` | `left_extra` | `right_extra`).
@@ -76,4 +78,5 @@ Non-streaming commands emit JSON only (pretty on TTY, compact when piped; overri
   - `dynamic_session`: non-`pgsim:` connections attach unbound (bypassing scheduling, lock observation, and fault injection) and bind/unbind safely at idle unit boundaries whenever PostgreSQL sends `ParameterStatus("application_name", ...)`.
   - `auto_assign`: non-`pgsim:` connections deterministically receive a minted `WorkerId` on authentication and mark done on clean disconnect under `DisconnectPolicy::MarkDone`.
 - `--clock-initial-us <i64>` and `--clock-step-us <u64>` enable deterministic SQL time virtualization on `proxy`, `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz` (omitting both leaves wall-clock time active, or inherits `trace.clock` on `replay`/`verify`/`shrink`). The proxy maintains `pgsim_clock.now()` (`STABLE`) and `pgsim_clock.clock_timestamp()` (`VOLATILE`), and sessions route to them via `SET search_path = pgsim_clock, "$user", public, pg_catalog;`. Note: SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` inside PostgreSQL's grammar and is not virtualized by `search_path`. Also, PostgreSQL processes `CREATE OR REPLACE FUNCTION` catalog invalidations on transaction boundaries and uncached relation-lock acquisitions (never raising SSI false positives).
+- `--external-fault <worker:occurrence:fault|worker:label:occurrence:fault>` (repeatable) schedules cross-service external side-effect faults (`timeout`, `unavailable`, `ambiguous_outcome`) on `proxy`, `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz`. On `replay`, `verify`, and `shrink`, omitting `--external-fault` inherits `trace.to_external_fault_plan()`; passing one or more flags overrides the inherited plan.
 - `--upstream-tls disabled|require|verify_ca|verify_full` (default `disabled`), `--upstream-ca-cert <PATH>`, `--client-tls-cert <PATH>`, and `--client-tls-key <PATH>` configure feature-gated TLS on `doctor`, `proxy`, `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz`. Invalid flag combinations (e.g., `--upstream-ca-cert` with `disabled`/`require`, or only one of `--client-tls-cert`/`--client-tls-key`), missing/invalid PEM files, Unix-socket upstream TLS, or non-disabled TLS flags in a build without the `tls` feature exit `2` (`invalid_tls_config`). `CancelRequest` remains plaintext per PostgreSQL protocol. When client TLS termination is active, a post-upgrade second `SSLRequest` is declined (`b'N'`), and `SCRAM-SHA-256-PLUS` channel binding is rejected (`SCRAM-SHA-256` fallback succeeds).

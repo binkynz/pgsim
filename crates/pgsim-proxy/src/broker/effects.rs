@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{clock, ids, policy::dpor::dependence};
+use pgsim_core::{clock, effect, ids, policy::dpor::dependence};
 use pgwire_core::cancel;
 use tokio::{sync::oneshot, task::JoinSet};
 
@@ -23,6 +23,10 @@ pub(super) enum SyncClockReply {
     },
     StepComplete {
         reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
+    ExternalStepComplete {
+        outcome: effect::ExternalStepOutcome,
+        reply: oneshot::Sender<Result<effect::ExternalStepOutcome, error::ProxyError>>,
     },
 }
 

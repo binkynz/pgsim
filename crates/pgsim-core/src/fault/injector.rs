@@ -184,11 +184,16 @@ enum PlanSlotState {
     Consumed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanSlot {
+    fault: fault::ScheduledFault,
+    state: PlanSlotState,
+}
+
 /// Deterministic fault injector firing each [`fault::ScheduledFault`] at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultPlan {
-    faults: Vec<fault::ScheduledFault>,
-    states: Vec<PlanSlotState>,
+    slots: Vec<PlanSlot>,
     policy: fault::FaultPolicy,
 }
 
@@ -196,13 +201,15 @@ impl FaultPlan {
     /// Creates a fault plan from scheduled faults and a gating policy.
     #[must_use]
     pub fn new(faults: Vec<fault::ScheduledFault>, policy: fault::FaultPolicy) -> Self {
-        let states = vec![PlanSlotState::Pending; faults.len()];
+        let slots = faults
+            .into_iter()
+            .map(|fault| PlanSlot {
+                fault,
+                state: PlanSlotState::Pending,
+            })
+            .collect();
 
-        Self {
-            faults,
-            states,
-            policy,
-        }
+        Self { slots, policy }
     }
 
     /// Creates a single-fault plan.
@@ -212,9 +219,8 @@ impl FaultPlan {
     }
 
     /// Returns the scheduled faults carried by this plan.
-    #[must_use]
-    pub fn faults(&self) -> &[fault::ScheduledFault] {
-        &self.faults
+    pub fn faults(&self) -> impl Iterator<Item = &fault::ScheduledFault> {
+        self.slots.iter().map(|slot| &slot.fault)
     }
 
     /// Returns the isolation gating policy associated with this plan.
@@ -226,15 +232,17 @@ impl FaultPlan {
     /// Returns the number of scheduled faults already evaluated and consumed.
     #[must_use]
     pub fn fired_count(&self) -> usize {
-        self.states
+        self.slots
             .iter()
-            .filter(|state| matches!(state, PlanSlotState::Consumed))
+            .filter(|slot| matches!(slot.state, PlanSlotState::Consumed))
             .count()
     }
 
     /// Clears fired markers so the plan can be replayed from the beginning.
     pub fn reset(&mut self) {
-        self.states.fill(PlanSlotState::Pending);
+        for slot in &mut self.slots {
+            slot.state = PlanSlotState::Pending;
+        }
     }
 }
 
@@ -244,29 +252,24 @@ impl FaultInjector for FaultPlan {
         site: &fault::FaultSite,
         isolation: fault::IsolationLevel,
     ) -> FaultAction {
-        let Some((scheduled, state)) =
-            self.faults
-                .iter()
-                .zip(self.states.iter_mut())
-                .find(|(f, state)| {
-                    matches!(state, PlanSlotState::Pending)
-                        && f.worker == site.worker
-                        && f.site_index == site.index
-                })
-        else {
+        let Some(slot) = self.slots.iter_mut().find(|slot| {
+            matches!(slot.state, PlanSlotState::Pending)
+                && slot.fault.worker == site.worker
+                && slot.fault.site_index == site.index
+        }) else {
             return FaultAction::PassThrough;
         };
 
-        *state = PlanSlotState::Consumed;
+        slot.state = PlanSlotState::Consumed;
 
         if matches!(
-            self.policy.permits_at(scheduled.kind, site, isolation),
+            self.policy.permits_at(slot.fault.kind, site, isolation),
             fault::FaultPermission::Denied
         ) {
             return FaultAction::PassThrough;
         }
 
-        FaultAction::from_kind(scheduled.kind)
+        FaultAction::from_kind(slot.fault.kind)
     }
 }
 
@@ -390,14 +393,19 @@ enum RuleSlotState {
     Fired,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuleSlot {
+    rule: FaultRule,
+    state: RuleSlotState,
+}
+
 /// Deterministic fault injector evaluating declarative [`FaultRule`]s with per-rule counters.
 ///
 /// Enforces [`fault::FaultPolicy`] isolation gating and [`fault::SiteKind::allows`] identically to
 /// [`FaultPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleFaultInjector {
-    rules: Vec<FaultRule>,
-    states: Vec<RuleSlotState>,
+    slots: Vec<RuleSlot>,
     policy: fault::FaultPolicy,
 }
 
@@ -405,19 +413,20 @@ impl RuleFaultInjector {
     /// Creates a rule-based fault injector with the given rules and isolation gating policy.
     #[must_use]
     pub fn new(rules: Vec<FaultRule>, policy: fault::FaultPolicy) -> Self {
-        let states = vec![RuleSlotState::Armed { matches: 0 }; rules.len()];
+        let slots = rules
+            .into_iter()
+            .map(|rule| RuleSlot {
+                rule,
+                state: RuleSlotState::Armed { matches: 0 },
+            })
+            .collect();
 
-        Self {
-            rules,
-            states,
-            policy,
-        }
+        Self { slots, policy }
     }
 
     /// Returns the declarative rules carried by this injector.
-    #[must_use]
-    pub fn rules(&self) -> &[FaultRule] {
-        &self.rules
+    pub fn rules(&self) -> impl Iterator<Item = &FaultRule> {
+        self.slots.iter().map(|slot| &slot.rule)
     }
 
     /// Returns the isolation gating policy associated with this injector.
@@ -429,15 +438,17 @@ impl RuleFaultInjector {
     /// Returns the number of rules that have reached their target occurrence and fired.
     #[must_use]
     pub fn fired_count(&self) -> usize {
-        self.states
+        self.slots
             .iter()
-            .filter(|state| matches!(state, RuleSlotState::Fired))
+            .filter(|slot| matches!(slot.state, RuleSlotState::Fired))
             .count()
     }
 
     /// Clears match counters and fired markers so the injector can be replayed.
     pub fn reset(&mut self) {
-        self.states.fill(RuleSlotState::Armed { matches: 0 });
+        for slot in &mut self.slots {
+            slot.state = RuleSlotState::Armed { matches: 0 };
+        }
     }
 }
 
@@ -449,16 +460,16 @@ impl FaultInjector for RuleFaultInjector {
     ) -> FaultAction {
         let mut selected: Option<FaultAction> = None;
 
-        for (rule, state) in self.rules.iter().zip(self.states.iter_mut()) {
-            let RuleSlotState::Armed { matches } = state else {
+        for slot in &mut self.slots {
+            let RuleSlotState::Armed { matches } = &mut slot.state else {
                 continue;
             };
 
-            if !site.kind.allows(rule.kind) || !rule.matches_site(site) {
+            if !site.kind.allows(slot.rule.kind) || !slot.rule.matches_site(site) {
                 continue;
             }
 
-            let target = rule.target_occurrence();
+            let target = slot.rule.target_occurrence();
             let next_count = matches.saturating_add(1);
 
             // Always advance matching rules so rule order never alters occurrence counts. When an
@@ -469,13 +480,13 @@ impl FaultInjector for RuleFaultInjector {
                 continue;
             }
 
-            *state = RuleSlotState::Fired;
+            slot.state = RuleSlotState::Fired;
 
             if matches!(
-                self.policy.permits_at(rule.kind, site, isolation),
+                self.policy.permits_at(slot.rule.kind, site, isolation),
                 fault::FaultPermission::Allowed
             ) {
-                selected = Some(FaultAction::from_kind(rule.kind));
+                selected = Some(FaultAction::from_kind(slot.rule.kind));
             }
         }
 

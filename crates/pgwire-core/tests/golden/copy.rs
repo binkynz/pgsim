@@ -76,8 +76,8 @@ fn copy_in_copy_out_restore_enclosing_phase_and_copy_both() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Sync),
         Err(error::WireError::InvalidProtocolState {
-            phase: "BypassCopyBoth",
-            event: "FrontendMessage",
+            phase: error::ProtocolPhase::BypassCopyBoth,
+            event: error::ProtocolEvent::Sync,
         })
     );
 }
@@ -168,8 +168,8 @@ fn extended_copy_in_error_recovery_and_copy_both() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Sync),
         Err(error::WireError::InvalidProtocolState {
-            phase: "ExtendedCopyIn",
-            event: "Sync",
+            phase: error::ProtocolPhase::ExtendedCopyIn,
+            event: error::ProtocolEvent::Sync,
         })
     );
 
@@ -296,8 +296,8 @@ fn simple_copy_in_error_keeps_copy_controls_and_rejects_sync_and_execute() {
             max_rows: 0,
         }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "SimpleCopyIn",
-            event: "ExtendedQuery",
+            phase: error::ProtocolPhase::SimpleCopyIn,
+            event: error::ProtocolEvent::Execute,
         })
     );
     sess.step_be(&err_view);
@@ -305,8 +305,8 @@ fn simple_copy_in_error_keeps_copy_controls_and_rejects_sync_and_execute() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Sync),
         Err(error::WireError::InvalidProtocolState {
-            phase: "SimpleCopyIn",
-            event: "Sync",
+            phase: error::ProtocolPhase::SimpleCopyIn,
+            event: error::ProtocolEvent::Sync,
         })
     );
     // CopyData and CopyDone remain valid.

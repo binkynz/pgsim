@@ -164,24 +164,16 @@ impl fmt::Display for ChoiceValue {
 
 /// Validated `(domain, value)` pair guaranteeing `value.get() < domain.len()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawChoiceDraw", into = "ChoiceDrawWire")]
+#[serde(try_from = "ChoiceDrawWire", into = "ChoiceDrawWire")]
 pub struct ChoiceDraw {
     domain: ChoiceDomain,
     value: ChoiceValue,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawChoiceDraw {
-    #[serde(rename = "domain_len", alias = "domain")]
-    domain: ChoiceDomain,
-    value: ChoiceValue,
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChoiceDrawWire {
-    #[serde(rename = "domain_len")]
+    #[serde(rename = "domain_len", alias = "domain")]
     domain: ChoiceDomain,
     value: ChoiceValue,
 }
@@ -235,10 +227,10 @@ impl ChoiceDraw {
     }
 }
 
-impl TryFrom<RawChoiceDraw> for ChoiceDraw {
+impl TryFrom<ChoiceDrawWire> for ChoiceDraw {
     type Error = error::CoreError;
 
-    fn try_from(raw: RawChoiceDraw) -> Result<Self, Self::Error> {
+    fn try_from(raw: ChoiceDrawWire) -> Result<Self, Self::Error> {
         Self::new(raw.domain, raw.value)
     }
 }
@@ -247,27 +239,17 @@ impl TryFrom<RawChoiceDraw> for ChoiceDraw {
 ///
 /// Guarantees `value().get() < domain().len()` for every constructed or deserialized instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawChoiceDecision", into = "ChoiceDecisionWire")]
+#[serde(try_from = "ChoiceDecisionWire", into = "ChoiceDecisionWire")]
 pub struct ChoiceDecision {
     index: ChoiceIndex,
     worker: ids::WorkerId,
     draw: ChoiceDraw,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct ChoiceDecisionWire {
-    index: ChoiceIndex,
-    worker: ids::WorkerId,
-    #[serde(rename = "domain_len")]
-    domain: ChoiceDomain,
-    value: ChoiceValue,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawChoiceDecision {
     index: ChoiceIndex,
     worker: ids::WorkerId,
     #[serde(rename = "domain_len")]
@@ -364,10 +346,10 @@ impl fmt::Display for ChoiceDecision {
     }
 }
 
-impl TryFrom<RawChoiceDecision> for ChoiceDecision {
+impl TryFrom<ChoiceDecisionWire> for ChoiceDecision {
     type Error = error::CoreError;
 
-    fn try_from(raw: RawChoiceDecision) -> Result<Self, Self::Error> {
+    fn try_from(raw: ChoiceDecisionWire) -> Result<Self, Self::Error> {
         Self::new(raw.index, raw.worker, raw.domain, raw.value)
     }
 }

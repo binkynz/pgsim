@@ -10,7 +10,7 @@ use std::{
 };
 
 use pgsim_core::{
-    choice, clock, coordinator, fault, ids, observer,
+    choice, clock, coordinator, effect, fault, ids, observer,
     policy::{self, pct},
     trace,
 };
@@ -309,6 +309,18 @@ impl<F> SimBuilder<pct::Pct, F> {
         self.policy = pct::Pct::new(pct::PctConfig::new(seed));
         self
     }
+
+    /// Configures a [`config::SimConfig`] mutation via closure, rebuilding the default [`pct::Pct`]
+    /// policy from `config.seed` and aligning `config.mode` to match [`SimBuilder::from_config`].
+    #[must_use]
+    pub fn with_config(mut self, f: impl FnOnce(config::SimConfig) -> config::SimConfig) -> Self {
+        use pgsim_core::policy::Policy as _;
+
+        self.config = f(self.config);
+        self.policy = pct::Pct::new(pct::PctConfig::new(self.config.seed));
+        self.config.mode = self.policy.exploration_mode();
+        self
+    }
 }
 
 impl<P, F> SimBuilder<P, F> {
@@ -361,6 +373,20 @@ impl<P, F> SimBuilder<P, F> {
         }
     }
 
+    /// Appends a scheduled external side-effect fault to this run.
+    #[must_use]
+    pub fn external_fault(mut self, fault: effect::ScheduledExternalFault) -> Self {
+        self.config.external_faults.push(fault);
+        self
+    }
+
+    /// Replaces the scheduled external side-effect fault plan for this run.
+    #[must_use]
+    pub fn external_faults(mut self, plan: effect::ExternalFaultPlan) -> Self {
+        self.config.external_faults = plan;
+        self
+    }
+
     /// Configures wire framing limits enforced on every proxied connection.
     #[must_use]
     pub const fn frame_limits(mut self, limits: limits::FrameLimits) -> Self {
@@ -398,12 +424,18 @@ impl<P, F> SimBuilder<P, F> {
         self
     }
 
+    /// Configures upstream and client TLS policies for proxied and control connections.
+    #[must_use]
+    pub fn tls(mut self, policy: pgsim_proxy::tls::TlsPolicy) -> Self {
+        self.config = self.config.with_tls(policy);
+        self
+    }
+
     /// Explicitly sets the isolation level reported to fault-gating policies instead of using
     /// the server default detected by `doctor()`.
     #[must_use]
     pub const fn isolation_level(mut self, level: fault::IsolationLevel) -> Self {
         self.config.isolation_override = Some(level);
-        self.config.proxy.isolation_level = level;
         self
     }
 
@@ -498,6 +530,10 @@ where
 
         if let Some(level) = self.config.isolation_override {
             options = options.with_isolation_override(level);
+        }
+
+        if !self.config.external_faults.is_empty() {
+            options = options.with_external_faults(&self.config.external_faults);
         }
 
         let coord = coordinator::Coordinator::with_observer(self.policy, observer::Noop);
@@ -742,6 +778,21 @@ mod tests {
 
         assert_eq!(builder.config.mode, policy::ExplorationMode::Scripted);
         assert_eq!(builder.config.seed, target);
+    }
+
+    #[test]
+    fn with_config_syncs_pct_policy_and_mode() {
+        let target = ids::Seed(42);
+        let builder = SimBuilder::try_new("postgres://postgres@127.0.0.1:5432/postgres")
+            .unwrap()
+            .with_config(|c| {
+                c.with_seed(target)
+                    .with_mode(policy::ExplorationMode::Scripted)
+            });
+
+        assert_eq!(builder.config.seed, target);
+        assert_eq!(builder.policy.config().seed, target);
+        assert_eq!(builder.config.mode, policy::ExplorationMode::Pct);
     }
 
     #[test]

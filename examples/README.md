@@ -16,6 +16,7 @@ Standalone Rust examples (`pgsim-examples`) run directly against an isolated eph
 | `choice_and_fuzz` | `cargo run -p pgsim-examples --example choice_and_fuzz` | `worker.any_choice(...)` bounded exploration + `.fuzz()` with `FuzzFaults::up_to_per_run` |
 | `deadlock_order` | `cargo run -p pgsim-examples --example deadlock_order` | `explore()` catching `A->B` vs `B->A` lock-ordering deadlock, auto-shrinking, printing Markdown summary, & re-verifying ordered-lock fix via `replay_dir()` |
 | `lease_expiry` | `cargo run -p pgsim-examples --example lease_expiry` | `ClockPolicy::Virtual` + `worker.advance_clock(...)` catching a lease-expiry race with zero `sleep()` calls & verifying fencing-token fix via replay |
+| `outbox_payment` | `cargo run -p pgsim-examples --example outbox_payment` | `worker.external_step(...)` + `ExternalFault::AmbiguousOutcome` catching a Stripe double-charge race & verifying transactional outbox + idempotency-key fix via replay |
 
 ## Polyglot Harness Scenarios (`examples/{python,typescript,go}/`)
 

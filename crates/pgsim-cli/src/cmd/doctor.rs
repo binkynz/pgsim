@@ -3,10 +3,7 @@
 use std::{process::ExitCode, time::Instant};
 
 use clap::Args;
-use pgsim_proxy::{
-    config as proxy_config,
-    pg_control::{self, ControlBackend as _},
-};
+use pgsim_proxy::pg_control::{self, ControlBackend as _};
 
 use crate::{args, error, output};
 
@@ -16,12 +13,9 @@ use crate::{args, error, output};
 Checks PostgreSQL settings (`autovacuum`, `max_parallel_workers_per_gather`, `deadlock_timeout`)
 and `pg_stat_activity` visibility. Exits 0 when healthy and 1 when unhealthy.")]
 pub(crate) struct DoctorCmd {
-    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Upstream TLS flags for the control connection.
+    /// Upstream PostgreSQL URL and TLS flags.
     #[command(flatten)]
-    pub(crate) tls: args::TlsArgs,
+    pub(crate) target: args::UpstreamArgs,
 }
 
 impl DoctorCmd {
@@ -31,9 +25,9 @@ impl DoctorCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let tls = self.tls.resolve(&self.upstream)?;
+        let tls = self.target.tls.resolve(&self.target.upstream)?;
         let control =
-            pg_control::ControlPg::connect_with_tls(&self.upstream, &tls.upstream).await?;
+            pg_control::ControlPg::connect_with_tls(&self.target.upstream, &tls.upstream).await?;
         let report = control.doctor().await?;
         let healthy = report.is_healthy();
         let outcome = if healthy { "healthy" } else { "unhealthy" };

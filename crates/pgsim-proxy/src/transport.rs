@@ -27,6 +27,7 @@ const INITIAL_READ_BUFFER_BYTES: usize = 8192;
 
 /// Plaintext or TLS-wrapped TCP socket carrying framed PostgreSQL wire messages.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransportStream {
     /// Unencrypted TCP socket.
     Plain(TcpStream),

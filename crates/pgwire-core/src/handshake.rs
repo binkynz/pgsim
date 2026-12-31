@@ -214,8 +214,8 @@ impl Authenticating {
             frontend::FrontendView::Password { .. } => Ok(AuthFrontendStep::Continue(self)),
             frontend::FrontendView::Terminate => Ok(AuthFrontendStep::Terminated),
             _ => Err(error::WireError::InvalidProtocolState {
-                phase: "Authenticating",
-                event: "FrontendMessage",
+                phase: error::ProtocolPhase::Authenticating,
+                event: error::ProtocolEvent::from_frontend(msg),
             }),
         }
     }
@@ -275,8 +275,8 @@ impl Authenticating {
             | backend::BackendView::ParameterStatus { .. }
             | backend::BackendView::Other { .. } => Ok(AuthStep::Continue(self)),
             _ => Err(error::WireError::InvalidProtocolState {
-                phase: "Authenticating",
-                event: "BackendMessage",
+                phase: error::ProtocolPhase::Authenticating,
+                event: error::ProtocolEvent::from_backend(msg),
             }),
         }
     }

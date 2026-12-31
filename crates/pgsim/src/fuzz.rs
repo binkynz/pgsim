@@ -2,10 +2,10 @@
 
 use std::{
     future::{self, Future},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-use pgsim_core::{choice, fault, observer, policy, trace};
+use pgsim_core::{choice, fault, observer, policy};
 
 use crate::{diagnostics, shrink, sim, sweep};
 
@@ -146,50 +146,17 @@ impl diagnostics::HasFailureArtifacts for FuzzOutcome {
     }
 }
 
+diagnostics::impl_outcome_artifact_accessors!(
+    FuzzOutcome,
+    passed_doc = "Returns `true` when all executed fuzz iterations satisfied the invariant.",
+    failed_doc = "Returns `true` when fuzzing stopped on an invariant violation.",
+    reason_doc = "Returns the invariant violation message when fuzzing failed.",
+    assert_passed_doc = "Asserts that every executed fuzz iteration passed the invariant.",
+    assert_failed_doc = "Asserts that fuzzing discovered an invariant violation.",
+    assert_failed_msg = "expected fuzz run to fail, but all iterations passed",
+);
+
 impl FuzzOutcome {
-    /// Returns `true` when all executed fuzz iterations satisfied the invariant.
-    #[must_use]
-    pub const fn is_passed(&self) -> bool {
-        matches!(self, Self::AllPassed { .. })
-    }
-
-    /// Returns `true` when fuzzing stopped on an invariant violation.
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        !self.is_passed()
-    }
-
-    /// Returns the invariant violation message when fuzzing failed.
-    #[must_use]
-    pub fn failure_reason(&self) -> Option<&str> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.reason)
-    }
-
-    /// Returns the auto-shrink outcome when shrinking ran after a failure.
-    #[must_use]
-    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.shrunk)
-    }
-
-    /// Returns the saved failing trace path, if `save_trace()` persisted one.
-    #[must_use]
-    pub fn trace_path(&self) -> Option<&Path> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.trace_path)
-    }
-
-    /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
-    /// trace, or the initial failing trace otherwise.
-    #[must_use]
-    pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.failing_trace())
-    }
-
-    /// Asserts that every executed fuzz iteration passed the invariant.
-    #[track_caller]
-    pub fn assert_passed(&self) {
-        assert!(self.is_passed(), "{}", self.format_failure_report());
-    }
-
     /// Formats a rich multi-line diagnostic report for failure variants.
     pub(crate) fn format_failure_report(&self) -> String {
         let Self::FailureFound {
@@ -214,26 +181,6 @@ impl FuzzOutcome {
             secondary_field: Some(("faults", diagnostics::format_display_list(&input.faults))),
             primary_initial_field: None,
         })
-    }
-
-    /// Asserts that fuzzing discovered an invariant violation.
-    #[track_caller]
-    pub fn assert_failed(&self) {
-        assert!(
-            self.is_failed(),
-            "expected fuzz run to fail, but all iterations passed"
-        );
-    }
-
-    /// Attaches post-failure auto-shrink and saved-trace metadata.
-    pub(crate) fn attach_failure_artifacts(
-        &mut self,
-        shrunk_outcome: Option<shrink::ShrinkOutcome>,
-        saved_trace_path: Option<PathBuf>,
-    ) {
-        if let Some(slot) = diagnostics::HasFailureArtifacts::failure_artifacts_mut(self) {
-            slot.attach(shrunk_outcome, saved_trace_path);
-        }
     }
 }
 

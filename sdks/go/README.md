@@ -88,6 +88,10 @@ Pass `WithClockInitialUs(us)` / `WithClockStepUs(us)` to `StartSidecar` or `Repl
 
 Pass `WithUpstreamTLS(mode)` (`UpstreamTLSDisabled`, `UpstreamTLSRequire`, `UpstreamTLSVerifyCA`, `UpstreamTLSVerifyFull`), `WithUpstreamCACert(path)`, and `WithClientTLS(certPath, keyPath)` to `StartSidecar` or `ReplaySidecar`, or set `TLS: pgsim.TLSOptions{...}` on any runner option struct (`ExploreOptions`, `SweepOptions`, `FuzzOptions`, `ShrinkOptions`, `ReplayOptions`, `VerifyOptions`). Validation rejects invalid modes, `UpstreamCACert` with unset/`disabled`/`require` mode, half-specified `ClientTLSCert`/`ClientTLSKey`, and empty, whitespace-only, or leading-dash paths before spawning `pgsim`.
 
+### External Effects
+
+Report cross-service side-effect boundaries via `worker.ExternalStep(ctx, label)` or `rpc.ExternalStep(ctx, workerID, label)`. Labels are validated against the same 1..=128 byte, zero ASCII control character rule as `CheckpointLabel` (`EffectLabel`, `ParseEffectLabel`, `ValidateEffectLabel`). The call returns `""` when execution may proceed, or an `ExternalFault` (`ExternalFaultTimeout`, `ExternalFaultUnavailable`, `ExternalFaultAmbiguousOutcome`) when a fault is injected. Schedule faults via `WithExternalFault(spec)` / `WithExternalFaults(faults...)` on `StartSidecar` or `ReplaySidecar`, or set `ExternalFaults: []string{...}` on any runner option struct (`ExploreOptions`, `SweepOptions`, `FuzzOptions`, `ShrinkOptions`, `ReplayOptions`, `VerifyOptions`); empty, whitespace-only, and leading-dash specs are rejected before spawning `pgsim`.
+
 Positive-int option fields (`MaxDporRuns`, `MaxSteps`, `MaxChoiceRuns`, `MaxIterations`, `YieldBudget`) are plain `int` where `0` uses the CLI default and `< 0` returns an error. Pointers (`pgsim.Ptr`) are kept only where `0` is a distinct valid value (`Seed`, `MaxPreemptions`, `MaxChoiceDepth`, `InitialSeeds`, `SweepOptions.MaxFaults`, `FuzzOptions.MaxFaults`, `ClockInitialUs`, `ClockStepUs`).
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz/replay`)

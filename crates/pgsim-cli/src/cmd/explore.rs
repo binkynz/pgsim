@@ -8,7 +8,7 @@ use pgsim::{
     explore,
 };
 
-use crate::{args, error, harness, output};
+use crate::{args, error, output};
 
 /// CLI flag selecting how `pgsim explore` handles `ScheduleDiverged` during DPOR exploration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -71,24 +71,12 @@ impl ExploreCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let parsed = self.harness.parse_command()?;
-        let upstream = parsed.upstream.clone();
-        let trace_out = parsed.trace_out;
+        let prepared = self.harness.parse_command()?.build_session(None).await?;
+        let session = prepared.session;
         let choice_bounds = choice::ChoiceBounds::new(self.max_choice_depth, self.max_choice_runs);
         let dpor_cfg = dpor::DporConfig::new(self.max_dpor_runs)
             .with_max_preemptions(self.max_preemptions.map(ids::PreemptionBound))
             .with_max_steps(self.max_steps);
-        let clock = parsed.clock.resolve()?;
-        let tls = parsed.tls.resolve(&parsed.upstream)?;
-        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution)
-            .with_clock(clock)
-            .with_tls(tls);
-        ext_harness
-            .run_setup_sql(parsed.setup_sql.as_deref())
-            .await?;
-        let session = harness::HarnessSession::new(ext_harness);
         let explorer = explore::BoundedExhaustiveRunner::new(
             explore::BoundedExhaustiveConfig::new(choice_bounds, dpor_cfg)
                 .with_divergence_policy(self.divergence.to_divergence_policy()),
@@ -107,7 +95,7 @@ impl ExploreCmd {
             .map_err(error::CliError::from);
 
         let explore_outcome = session.finish(result)?;
-        let failure_diag = session.take_failure_diagnostics();
+        let harness = session.take_failure_diagnostics();
         let (shrunk, saved_trace) = match &explore_outcome {
             explore::ExploreOutcome::FailureFound { outcome, .. } => {
                 let auto_shrink = self.auto_shrink.then_some(super::shrink::AutoShrinkConfig {
@@ -118,31 +106,28 @@ impl ExploreCmd {
                     &session,
                     &outcome.broker.trace,
                     auto_shrink,
-                    trace_out.as_deref(),
-                    &upstream,
+                    prepared.trace_out.as_deref(),
+                    &prepared.upstream,
                 )
                 .await?
             }
             _ => (None, None),
         };
 
-        Self::finish_outcome(
-            formatting,
-            started.elapsed(),
-            &explore_outcome,
-            failure_diag,
+        let ctx = super::shrink::FailureContext {
+            harness,
             shrunk,
             saved_trace,
-        )
+        };
+
+        Self::finish_outcome(formatting, started.elapsed(), explore_outcome, ctx)
     }
 
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        explore_outcome: &explore::ExploreOutcome,
-        harness: output::HarnessDiagnosticsJson,
-        shrunk: Option<output::ShrunkSummaryJson>,
-        saved_trace: Option<output::SavedTraceJson>,
+        explore_outcome: explore::ExploreOutcome,
+        ctx: super::shrink::FailureContext,
     ) -> Result<ExitCode, error::CliError> {
         match explore_outcome {
             explore::ExploreOutcome::AllPassed {
@@ -151,9 +136,9 @@ impl ExploreCmd {
                 diverged_branches,
             } => {
                 let data = output::ExploreAllPassedData {
-                    runs_executed: *runs_executed,
-                    pruned_branches: *pruned_branches,
-                    diverged_branches: *diverged_branches,
+                    runs_executed,
+                    pruned_branches,
+                    diverged_branches,
                     choices: Vec::new(),
                     metrics: output::RunMetricsJson::default(),
                 };
@@ -170,14 +155,13 @@ impl ExploreCmd {
                 reason,
                 ..
             } => {
+                let (failure, shrunk) = ctx.into_parts(reason);
                 let data = output::ExploreFailureFoundData {
                     runs_executed: run_index.saturating_add(1),
-                    run_index: *run_index,
-                    reason: reason.clone(),
-                    choices: choices.clone(),
-                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
-                    harness,
-                    saved_trace,
+                    run_index,
+                    choices,
+                    metrics: output::RunSummaryJson::into_from_broker(outcome.broker).metrics,
+                    failure,
                     shrunk,
                 };
                 let envelope =

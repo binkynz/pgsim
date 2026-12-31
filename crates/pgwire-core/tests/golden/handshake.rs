@@ -267,8 +267,8 @@ fn future_v3_minor_version_and_negotiate_protocol_version_validation() {
     assert_eq!(
         backend::BackendView::decode(&bad_neg, version::ProtocolVersion::V3_2),
         Err(error::WireError::InvalidPayload {
-            message: "NegotiateProtocolVersion",
-            reason: "negative newest_minor_version",
+            message: error::WireMessageKind::NegotiateProtocolVersion,
+            reason: error::PayloadViolation::NegativeNewestMinorVersion,
         })
     );
 
@@ -285,8 +285,8 @@ fn future_v3_minor_version_and_negotiate_protocol_version_validation() {
     assert_eq!(
         sess.on_backend(&neg1),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "NegotiateProtocolVersion",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::NegotiateProtocolVersion,
         })
     );
 }
@@ -389,8 +389,8 @@ fn auth_frontend_and_error_response() {
     assert_eq!(
         auth.clone().on_frontend(&frontend::FrontendView::Flush),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Authenticating",
-            event: "FrontendMessage",
+            phase: error::ProtocolPhase::Authenticating,
+            event: error::ProtocolEvent::Flush,
         })
     );
     assert_eq!(

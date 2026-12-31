@@ -501,6 +501,15 @@ fn write_step_metadata(out: &mut String, meta: &trace::StepMetadata) {
         let _ = write!(out, " blocked_by=");
         write_list(out, &meta.blocked_by);
     }
+
+    if let Some(ref ext) = meta.external {
+        let _ = write!(out, " ext:");
+        write_escaped_label(out, ext.label.as_str());
+
+        if let Some(ext_fault) = ext.fault {
+            let _ = write!(out, " ext_fault={ext_fault}");
+        }
+    }
 }
 
 /// Writes a bracketed comma-separated list of `Display` values (`[a,b]`, or `[]` if empty).

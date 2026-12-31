@@ -152,8 +152,8 @@ impl HandshakeHandler {
                 _ => {
                     return Err(error::ProxyError::Wire(
                         wire_error::WireError::InvalidProtocolState {
-                            phase: "Handshake",
-                            event: "StartupPacket",
+                            phase: wire_error::ProtocolPhase::Handshake,
+                            event: wire_error::ProtocolEvent::StartupPacket,
                         },
                     ));
                 }
@@ -169,8 +169,8 @@ impl HandshakeHandler {
         let tls::ClientTls::Terminate(server_tls) = &self.config.tls.client else {
             return Err(error::ProxyError::Wire(
                 wire_error::WireError::InvalidProtocolState {
-                    phase: "Handshake",
-                    event: "UpgradeTls",
+                    phase: wire_error::ProtocolPhase::Handshake,
+                    event: wire_error::ProtocolEvent::UpgradeTls,
                 },
             ));
         };
@@ -181,8 +181,8 @@ impl HandshakeHandler {
         if !leftover.is_empty() {
             return Err(error::ProxyError::Wire(
                 wire_error::WireError::InvalidProtocolState {
-                    phase: "Handshake",
-                    event: "PipelinedBytesBeforeTls",
+                    phase: wire_error::ProtocolPhase::Handshake,
+                    event: wire_error::ProtocolEvent::PipelinedBytesBeforeTls,
                 },
             ));
         }
@@ -190,8 +190,8 @@ impl HandshakeHandler {
         let transport::TransportStream::Plain(tcp) = stream else {
             return Err(error::ProxyError::Wire(
                 wire_error::WireError::InvalidProtocolState {
-                    phase: "Handshake",
-                    event: "NestedTlsUpgrade",
+                    phase: wire_error::ProtocolPhase::Handshake,
+                    event: wire_error::ProtocolEvent::NestedTlsUpgrade,
                 },
             ));
         };
@@ -232,8 +232,8 @@ impl HandshakeHandler {
             if !leftover.is_empty() {
                 return Err(error::ProxyError::Wire(
                     wire_error::WireError::InvalidProtocolState {
-                        phase: "Handshake",
-                        event: "UnexpectedUpstreamBytesBeforeTls",
+                        phase: wire_error::ProtocolPhase::Handshake,
+                        event: wire_error::ProtocolEvent::UnexpectedUpstreamBytesBeforeTls,
                     },
                 ));
             }
@@ -241,8 +241,8 @@ impl HandshakeHandler {
             let transport::TransportStream::Plain(tcp) = stream else {
                 return Err(error::ProxyError::Wire(
                     wire_error::WireError::InvalidProtocolState {
-                        phase: "Handshake",
-                        event: "NestedUpstreamTlsUpgrade",
+                        phase: wire_error::ProtocolPhase::Handshake,
+                        event: wire_error::ProtocolEvent::NestedUpstreamTlsUpgrade,
                     },
                 ));
             };
@@ -359,8 +359,8 @@ impl HandshakeHandler {
                         _ => {
                             return Err(error::ProxyError::Wire(
                                 wire_error::WireError::InvalidProtocolState {
-                                    phase: "Authenticating",
-                                    event: "BackendMessage",
+                                    phase: wire_error::ProtocolPhase::Authenticating,
+                                    event: wire_error::ProtocolEvent::AuthStepOutcome,
                                 },
                             ));
                         }
@@ -390,8 +390,8 @@ impl HandshakeHandler {
                         _ => {
                             return Err(error::ProxyError::Wire(
                                 wire_error::WireError::InvalidProtocolState {
-                                    phase: "Authenticating",
-                                    event: "FrontendMessage",
+                                    phase: wire_error::ProtocolPhase::Authenticating,
+                                    event: wire_error::ProtocolEvent::AuthFrontendStepOutcome,
                                 },
                             ));
                         }

@@ -80,6 +80,7 @@ async fn explore_finds_hidden_choice_branch_writes_trace_and_outputs_json() {
         assert_eq!(env.data.choices[1].value(), choice::ChoiceValue(1));
         assert!(
             env.data
+                .failure
                 .saved_trace
                 .as_ref()
                 .and_then(|s| s.next_commands.as_ref())
@@ -354,6 +355,7 @@ async fn fuzz_finds_ambiguous_commit_writes_trace_and_outputs_json() {
         assert!(env.data.runs_attempted >= 1);
         assert!(
             env.data
+                .failure
                 .saved_trace
                 .as_ref()
                 .and_then(|s| s.next_commands.as_ref())
@@ -657,15 +659,16 @@ async fn explore_emits_structured_json_with_harness_stderr_tail_on_failure() {
         let env: output::CommandEnvelope<output::ExploreFailureFoundData> =
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "failure_found");
-        assert!(env.data.reason.contains("line1 line2  line3"));
+        assert!(env.data.failure.reason.contains("line1 line2  line3"));
         assert!(
             env.data
+                .failure
                 .harness
                 .harness_stderr_tail
                 .as_deref()
                 .is_some_and(|s| s.contains("line1\nline2\r\nline3\n"))
         );
-        assert_eq!(env.data.harness.harness_exit_code, Some(1));
+        assert_eq!(env.data.failure.harness.harness_exit_code, Some(1));
     })
     .await
     .unwrap();
@@ -818,18 +821,12 @@ async fn explore_auto_shrink_attaches_shrunk_summary_and_keeps_trace() {
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "failure_found");
         match env.data.shrunk {
-            Some(output::ShrunkSummaryJson::Reproduced {
-                initial_size,
-                final_size,
-                evaluations,
-                choices,
-                ..
-            }) => {
-                assert!(evaluations >= 1);
-                assert!(final_size <= initial_size);
-                assert_eq!(choices.len(), 2);
-                assert_eq!(choices[0].value(), choice::ChoiceValue(1));
-                assert_eq!(choices[1].value(), choice::ChoiceValue(1));
+            Some(output::ShrunkSummaryJson::Reproduced(c)) => {
+                assert!(c.evaluations >= 1);
+                assert!(c.final_size <= c.initial_size);
+                assert_eq!(c.choices.len(), 2);
+                assert_eq!(c.choices[0].value(), choice::ChoiceValue(1));
+                assert_eq!(c.choices[1].value(), choice::ChoiceValue(1));
             }
             other => panic!("expected Reproduced shrunk summary, got {other:?}"),
         }

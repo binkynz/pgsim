@@ -700,9 +700,9 @@ async fn sweep_tracks_dynamic_repeatable_read_isolation_without_override() {
                 |maybe_plan| {
                     let url = base_url.clone();
                     let injected = std::sync::Arc::clone(&injected_ref);
-                    let run_faults = maybe_plan
+                    let run_faults: Vec<fault::ScheduledFault> = maybe_plan
                         .as_ref()
-                        .map(|p| p.faults().to_vec())
+                        .map(|p| p.faults().cloned().collect())
                         .unwrap_or_default();
 
                     async move {

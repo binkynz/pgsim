@@ -10,6 +10,7 @@ import {
   ControlRpcError,
   DEFAULT_CLI_TIMEOUT_MS,
   Harness,
+  MAX_EFFECT_LABEL_BYTES,
   MAX_SIM_TIMESTAMP_MICROS,
   MIN_SIM_TIMESTAMP_MICROS,
   ParseError,
@@ -20,6 +21,8 @@ import {
   explore,
   fuzz,
   parseAttributionMode,
+  parseEffectLabel,
+  parseExternalFault,
   parseUpstreamTlsMode,
   replay,
   resolveBinary,
@@ -29,7 +32,9 @@ import {
 } from "../src/index.ts";
 import type {
   AttributionMode,
+  EffectLabel,
   ExploreOutcome,
+  ExternalFault,
   FuzzOutcome,
   NonEmptyCommand,
   ShrinkOutcome,
@@ -73,6 +78,7 @@ import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   LineFrameDecoder,
   MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_EFFECT_LABEL_BYTES as MAX_EFFECT_LABEL_BYTES_PROTOCOL,
   MAX_SIM_TIMESTAMP_MICROS as MAX_SIM_TIMESTAMP_MICROS_PROTOCOL,
   MIN_SIM_TIMESTAMP_MICROS as MIN_SIM_TIMESTAMP_MICROS_PROTOCOL,
   PROTOCOL_VERSION,
@@ -89,7 +95,10 @@ import {
   parseCheckpointLabel,
   parseChoiceDomain,
   parseClockDelta,
+  parseEffectLabel as parseEffectLabelProtocol,
   parseExploreDivergence,
+  parseExternalFault as parseExternalFaultProtocol,
+  parseExternalFaultSpecs,
   parseFaultKind,
   parseFaultPolicy,
   parseHarnessEnv,
@@ -125,6 +134,9 @@ import type {
 import type {
   AttributionMode as ProtocolAttributionMode,
   ClockResponse,
+  EffectLabel as ProtocolEffectLabel,
+  ExternalFault as ProtocolExternalFault,
+  ExternalStepResponse,
   RpcRequest,
   UpstreamTlsMode as ProtocolUpstreamTlsMode,
 } from "../src/protocol-exports.ts";
@@ -146,6 +158,7 @@ type WireResponse =
       readonly step: number;
     }
   | { readonly status: "clock"; readonly now_us: number | bigint }
+  | { readonly status: "external_step"; readonly fault?: ExternalFault | null }
   | { readonly status: "error"; readonly message: string }
   | Record<string, unknown>;
 
@@ -4746,6 +4759,410 @@ setTimeout(() => {}, 10_000);
           clientTlsCert: "/etc/ssl/server.crt",
         }),
       (err: unknown) => err instanceof ParseError && err.field === "clientTlsKey",
+    );
+  } finally {
+    await mock.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseExternalFault, parseEffectLabel, and external_step RPC protocol validation", () => {
+  assert.equal(parseExternalFault, parseExternalFaultProtocol);
+  assert.equal(parseEffectLabel, parseEffectLabelProtocol);
+  assert.equal(MAX_EFFECT_LABEL_BYTES, MAX_EFFECT_LABEL_BYTES_PROTOCOL);
+  assert.equal(MAX_EFFECT_LABEL_BYTES, MAX_CHECKPOINT_LABEL_BYTES);
+
+  const faults: readonly ExternalFault[] = ["timeout", "unavailable", "ambiguous_outcome"];
+  for (const fault of faults) {
+    const parsed: ProtocolExternalFault = parseExternalFault(fault);
+    assert.equal(parsed, fault);
+  }
+  for (const bad of [
+    "",
+    "Timeout",
+    "ambiguous-outcome",
+    "disconnect",
+    " timeout",
+    "timeout ",
+    123,
+    null,
+    undefined,
+    true,
+  ]) {
+    assert.throws(
+      () => parseExternalFault(bad),
+      (err: unknown) => err instanceof ParseError && err.field === "fault",
+      `expected ParseError for ${String(bad)}`,
+    );
+  }
+  assert.throws(
+    () => parseExternalFault("bad", "customFault"),
+    (err: unknown) => err instanceof ParseError && err.field === "customFault",
+  );
+
+  const label: ProtocolEffectLabel = parseEffectLabel("charge_stripe");
+  const rootLabel: EffectLabel = label;
+  assert.equal(rootLabel, "charge_stripe");
+  assert.equal(parseEffectLabel("a".repeat(MAX_EFFECT_LABEL_BYTES)).length, MAX_EFFECT_LABEL_BYTES);
+  // Multi-byte UTF-8: 43 * 3 = 129 bytes > 128 byte limit; 42 * 3 = 126 bytes fits.
+  assert.equal(parseEffectLabel("€".repeat(42)), "€".repeat(42));
+  for (const bad of [
+    "",
+    "a\nb",
+    "a\r\nb",
+    "a\x00b",
+    "a\x1fb",
+    "a\x7fb",
+    "€".repeat(43),
+    "x".repeat(MAX_EFFECT_LABEL_BYTES + 1),
+    42 as unknown as string,
+  ]) {
+    assert.throws(
+      () => parseEffectLabel(bad),
+      (err: unknown) => err instanceof ParseError && err.field === "label",
+      `expected ParseError for effect label ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // Request parsing and encoding.
+  const req = parseRpcRequest({ op: "external_step", worker: 3, label: "send_email" });
+  assert.deepEqual(req, { op: "external_step", worker: 3, label: "send_email" });
+  assert.equal(
+    encodeRpcRequestLine(req),
+    '{"op":"external_step","worker":3,"label":"send_email"}\n',
+  );
+  for (const badReq of [
+    { op: "external_step" },
+    { op: "external_step", worker: 1 },
+    { op: "external_step", label: "x" },
+    { op: "external_step", worker: "1", label: "x" },
+    { op: "external_step", worker: -1, label: "x" },
+    { op: "external_step", worker: 1, label: 123 },
+    { op: "external_step", worker: 1, label: "" },
+    { op: "external_step", worker: 1, label: "a\nb" },
+    { op: "external_step", worker: 1, label: "x".repeat(MAX_EFFECT_LABEL_BYTES + 1) },
+    { op: "external_step", worker: 1, label: "x", extra: true },
+  ]) {
+    assert.throws(() => parseRpcRequest(badReq), ParseError, JSON.stringify(badReq));
+  }
+  assert.throws(
+    () =>
+      encodeRpcRequestLine({
+        op: "external_step",
+        worker: parseWorkerId(1),
+        label: "" as EffectLabel,
+      }),
+    ParseError,
+  );
+
+  // Response parsing.
+  const proceedOmitted = parseRpcResponse('{"status":"external_step"}') as ExternalStepResponse;
+  assert.deepEqual(proceedOmitted, { status: "external_step" });
+  assert.equal("fault" in proceedOmitted, false);
+
+  const proceedNull = parseRpcResponse(
+    '{"status":"external_step","fault":null}',
+  ) as ExternalStepResponse;
+  assert.deepEqual(proceedNull, { status: "external_step" });
+  assert.equal("fault" in proceedNull, false);
+
+  for (const fault of faults) {
+    const parsed = parseRpcResponse(
+      JSON.stringify({ status: "external_step", fault }),
+    ) as ExternalStepResponse;
+    assert.deepEqual(parsed, { status: "external_step", fault });
+  }
+
+  for (const badLine of [
+    '{"status":"external_step","fault":"disconnect"}',
+    '{"status":"external_step","fault":""}',
+    '{"status":"external_step","fault":123}',
+    '{"status":"external_step","fault":false}',
+    '{"status":"external_step","fault":"timeout","extra":1}',
+    '{"status":"external_step","extra":true}',
+  ]) {
+    assert.throws(
+      () => parseRpcResponse(badLine),
+      (err: unknown) => err instanceof ControlRpcError && err.code === "INVALID_RESPONSE",
+      `expected INVALID_RESPONSE for ${badLine}`,
+    );
+  }
+});
+
+test("ControlRpcClient and Worker support externalStep", async () => {
+  const outcomes: Array<ExternalFault | undefined> = [
+    undefined,
+    "timeout",
+    "unavailable",
+    "ambiguous_outcome",
+  ];
+  let idx = 0;
+  let respondUnexpected = false;
+  let respondError = false;
+
+  const mock = await startMockRpcServer((req) => {
+    if (req.op === "external_step") {
+      if (respondUnexpected) {
+        return { status: "ok" };
+      }
+      if (respondError) {
+        return { status: "error", message: "external step rejected" };
+      }
+      const fault = outcomes[idx % outcomes.length];
+      idx += 1;
+      return fault === undefined
+        ? { status: "external_step" }
+        : { status: "external_step", fault };
+    }
+    return { status: "ok" };
+  });
+
+  try {
+    const rpc = await ControlRpcClient.fromAddr(mock.addr);
+    try {
+      const worker = new Worker(2, rpc);
+
+      assert.equal(await rpc.externalStep(1, "charge_stripe"), undefined);
+      assert.equal(await worker.externalStep("charge_stripe"), "timeout");
+      assert.equal(await rpc.externalStep(parseWorkerId(3), parseEffectLabel("send_email")), "unavailable");
+      assert.equal(await worker.externalStep("webhook_notify"), "ambiguous_outcome");
+
+      assert.deepEqual(mock.rawRequests, [
+        { op: "external_step", worker: 1, label: "charge_stripe" },
+        { op: "external_step", worker: 2, label: "charge_stripe" },
+        { op: "external_step", worker: 3, label: "send_email" },
+        { op: "external_step", worker: 2, label: "webhook_notify" },
+      ]);
+
+      await assert.rejects(
+        () => worker.externalStep(""),
+        (err: unknown) => err instanceof ParseError && err.field === "label",
+      );
+      await assert.rejects(
+        () => worker.externalStep("bad\x00label"),
+        (err: unknown) => err instanceof ParseError && err.field === "label",
+      );
+      await assert.rejects(
+        () => rpc.externalStep(-1, "charge_stripe"),
+        (err: unknown) => err instanceof ParseError && err.field === "workerId",
+      );
+      await assert.rejects(
+        () => rpc.externalStep(1, "€".repeat(43)),
+        (err: unknown) => err instanceof ParseError && err.field === "label",
+      );
+
+      respondError = true;
+      await assert.rejects(
+        () => worker.externalStep("charge_stripe"),
+        (err: unknown) =>
+          err instanceof ControlRpcError &&
+          err.code === "RPC_ERROR" &&
+          err.message.includes("external step rejected"),
+      );
+
+      respondError = false;
+      respondUnexpected = true;
+      await assert.rejects(
+        () => rpc.externalStep(1, "charge_stripe"),
+        (err: unknown) => err instanceof ControlRpcError && err.code === "UNEXPECTED_STATUS",
+      );
+      await assert.rejects(
+        () => worker.externalStep("charge_stripe"),
+        (err: unknown) => err instanceof ControlRpcError && err.code === "UNEXPECTED_STATUS",
+      );
+    } finally {
+      rpc.close();
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
+test("externalFaults flag emission and validation across sidecar and all 6 runners", () => {
+  assert.deepEqual(parseExternalFaultSpecs([]), []);
+  assert.deepEqual(parseExternalFaultSpecs(["1:0:timeout", "w2:charge:1:unavailable"]), [
+    "1:0:timeout",
+    "w2:charge:1:unavailable",
+  ]);
+  assert.throws(
+    () => parseExternalFaultSpecs("1:0:timeout"),
+    (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
+  );
+  for (const bad of ["", "   ", "-1:0:timeout", "--fault", 42 as unknown as string]) {
+    assert.throws(
+      () => parseExternalFaultSpecs([bad]),
+      (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
+      `expected ParseError for ${String(bad)}`,
+    );
+  }
+
+  const upstreamStr = "postgres://postgres@127.0.0.1:5432/db";
+  const upstreamEp = parsePostgresEndpoint(upstreamStr);
+  type ExternalFaultOpts = { readonly externalFaults?: readonly string[] };
+
+  const builders: readonly {
+    readonly name: string;
+    readonly build: (opts: ExternalFaultOpts) => readonly string[];
+  }[] = [
+    {
+      name: "sidecar:proxy",
+      build: (opts) => buildSidecarArgs({ kind: "proxy", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "sidecar:replay",
+      build: (opts) =>
+        buildSidecarArgs({ kind: "replay", tracePath: "t.trace", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "explore",
+      build: (opts) => buildExploreArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "sweep",
+      build: (opts) => buildSweepArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "fuzz",
+      build: (opts) => buildFuzzArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "shrink",
+      build: (opts) =>
+        buildShrinkArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "replay",
+      build: (opts) =>
+        buildReplayArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "verify",
+      build: (opts) =>
+        buildVerifyArgs("./traces", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+  ];
+
+  const extractExternalFaults = (args: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === "--external-fault") {
+        assert(i + 1 < args.length, "missing value after --external-fault");
+        out.push(args[i + 1]!);
+      }
+    }
+    return out;
+  };
+
+  for (const builder of builders) {
+    assert.deepEqual(
+      extractExternalFaults(builder.build({})),
+      [],
+      `${builder.name} omits --external-fault by default`,
+    );
+    assert.deepEqual(
+      extractExternalFaults(builder.build({ externalFaults: [] })),
+      [],
+      `${builder.name} omits --external-fault for empty array`,
+    );
+    const specs = ["1:0:timeout", "w2:charge_stripe:1:ambiguous_outcome"];
+    assert.deepEqual(
+      extractExternalFaults(builder.build({ externalFaults: specs })),
+      specs,
+      `${builder.name} emits repeated --external-fault flags in order`,
+    );
+
+    for (const bad of ["", "   ", "-1:0:timeout", "--foo"]) {
+      assert.throws(
+        () => builder.build({ externalFaults: ["1:0:timeout", bad] }),
+        (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
+        `${builder.name} rejects bad externalFaults entry ${JSON.stringify(bad)}`,
+      );
+    }
+  }
+});
+
+test("ProxySidecar.start and ProxySidecar.replay forward externalFaults flags", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-ext-"));
+  const argsFile = path.join(tmpDir, "args.json");
+  const mock = await startMockRpcServer(() => ({ status: "ok" }));
+
+  try {
+    const script = path.join(tmpDir, "mock-pgsim.mjs");
+    fs.writeFileSync(
+      script,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  event: "ready",
+  protocol_version: 1,
+  pgsim_version: "0.1.0-dev",
+  proxy_listen: "127.0.0.1:1",
+  rpc_listen: ${JSON.stringify(mock.addr)}
+}) + "\\n");
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  event: "completed",
+  trace: { format_version: 1 },
+  observed_sites: [],
+  faults_fired: [],
+  deadlocks: [],
+  choices: [],
+  coverage_features: 0,
+  duration_ms: 1
+}) + "\\n");
+setTimeout(() => {}, 10_000);
+`,
+      { mode: 0o755 },
+    );
+
+    const upstream = "postgres://postgres@127.0.0.1:5432/db";
+    const specs = ["1:0:timeout", "w2:charge:0:unavailable"];
+
+    const proxy = await ProxySidecar.start(upstream, {
+      binary: script,
+      externalFaults: specs,
+      startupTimeoutMs: 2_000,
+      shutdownTimeoutMs: 200,
+    });
+    await proxy.close();
+    const proxyArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    const proxyFlags = proxyArgs.flatMap((arg, i) =>
+      arg === "--external-fault" ? [proxyArgs[i + 1]] : [],
+    );
+    assert.deepEqual(proxyFlags, specs);
+
+    const replaySidecar = await ProxySidecar.replay("/tmp/sample.trace", {
+      upstream,
+      binary: script,
+      externalFaults: specs,
+      startupTimeoutMs: 2_000,
+      shutdownTimeoutMs: 200,
+    });
+    await replaySidecar.close();
+    const replayArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    const replayFlags = replayArgs.flatMap((arg, i) =>
+      arg === "--external-fault" ? [replayArgs[i + 1]] : [],
+    );
+    assert.deepEqual(replayFlags, specs);
+
+    await assert.rejects(
+      () =>
+        ProxySidecar.start(upstream, {
+          binary: script,
+          externalFaults: ["-bad"],
+        }),
+      (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
+    );
+    await assert.rejects(
+      () =>
+        ProxySidecar.replay("/tmp/sample.trace", {
+          upstream,
+          binary: script,
+          externalFaults: [""],
+        }),
+      (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
     );
   } finally {
     await mock.close();

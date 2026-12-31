@@ -96,20 +96,26 @@ impl<'a> WireReader<'a> {
         self.0
     }
 
-    pub(crate) fn read_u8(&mut self, message: &'static str) -> Result<u8, error::WireError> {
+    pub(crate) fn read_u8(
+        &mut self,
+        message: error::WireMessageKind,
+    ) -> Result<u8, error::WireError> {
         let (&first, rest) = self
             .0
             .split_first()
             .ok_or(error::WireError::InvalidPayload {
                 message,
-                reason: "unexpected end of payload",
+                reason: error::PayloadViolation::UnexpectedEnd,
             })?;
         self.0 = rest;
 
         Ok(first)
     }
 
-    pub(crate) fn read_i16(&mut self, message: &'static str) -> Result<i16, error::WireError> {
+    pub(crate) fn read_i16(
+        &mut self,
+        message: error::WireMessageKind,
+    ) -> Result<i16, error::WireError> {
         let bytes = self.read_exact(2, message)?;
 
         Ok(i16::from_be_bytes([bytes[0], bytes[1]]))
@@ -117,23 +123,29 @@ impl<'a> WireReader<'a> {
 
     pub(crate) fn read_non_negative_i16(
         &mut self,
-        message: &'static str,
+        message: error::WireMessageKind,
     ) -> Result<u16, error::WireError> {
         let raw = self.read_i16(message)?;
 
         u16::try_from(raw).map_err(|_| error::WireError::InvalidPayload {
             message,
-            reason: "negative count",
+            reason: error::PayloadViolation::NegativeCount,
         })
     }
 
-    pub(crate) fn read_i32(&mut self, message: &'static str) -> Result<i32, error::WireError> {
+    pub(crate) fn read_i32(
+        &mut self,
+        message: error::WireMessageKind,
+    ) -> Result<i32, error::WireError> {
         let bytes = self.read_exact(4, message)?;
 
         Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    pub(crate) fn read_u32(&mut self, message: &'static str) -> Result<u32, error::WireError> {
+    pub(crate) fn read_u32(
+        &mut self,
+        message: error::WireMessageKind,
+    ) -> Result<u32, error::WireError> {
         let bytes = self.read_exact(4, message)?;
 
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -142,12 +154,12 @@ impl<'a> WireReader<'a> {
     pub(crate) fn read_exact(
         &mut self,
         len: usize,
-        message: &'static str,
+        message: error::WireMessageKind,
     ) -> Result<&'a [u8], error::WireError> {
         if self.0.len() < len {
             return Err(error::WireError::InvalidPayload {
                 message,
-                reason: "unexpected end of payload",
+                reason: error::PayloadViolation::UnexpectedEnd,
             });
         }
 
@@ -168,11 +180,14 @@ impl<'a> WireReader<'a> {
         Ok(WireStr(s))
     }
 
-    pub(crate) const fn ensure_eof(&self, message: &'static str) -> Result<(), error::WireError> {
+    pub(crate) const fn ensure_eof(
+        &self,
+        message: error::WireMessageKind,
+    ) -> Result<(), error::WireError> {
         if !self.0.is_empty() {
             return Err(error::WireError::InvalidPayload {
                 message,
-                reason: "unexpected trailing bytes",
+                reason: error::PayloadViolation::TrailingBytes,
             });
         }
 

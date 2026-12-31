@@ -19,6 +19,8 @@ from .types import (
     CheckpointLabel,
     ChoiceDomain,
     DivergenceMode,
+    EffectLabel,
+    ExternalFault,
     FaultPolicy,
     HostPort,
     MAX_SIM_TIMESTAMP_MICROS,
@@ -61,6 +63,7 @@ _HELLO_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
 _CHOICE_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "value"})
 _STATUS_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "workers", "step"})
 _CLOCK_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "now_us"})
+_EXTERNAL_STEP_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "fault"})
 _ERROR_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "message"})
 
 _READY_EVENT_KEYS: Final[frozenset[str]] = frozenset(
@@ -115,6 +118,8 @@ __all__ = [
     "DoneRequest",
     "ErrorEvent",
     "ErrorResponse",
+    "ExternalStepRequest",
+    "ExternalStepResponse",
     "FaultPolicy",
     "HelloRequest",
     "HelloResponse",
@@ -142,6 +147,7 @@ __all__ = [
     "encode_request_line",
     "expect_choice",
     "expect_clock",
+    "expect_external_step",
     "expect_hello",
     "expect_ok",
     "expect_status",
@@ -339,6 +345,14 @@ class CheckpointRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalStepRequest:
+    """Schedule a cross-service external side-effect step for ``(worker, label)``."""
+
+    worker: WorkerId
+    label: EffectLabel
+
+
+@dataclass(frozen=True, slots=True)
 class ParkedRequest:
     """Mark a worker temporarily parked outside the database."""
 
@@ -403,6 +417,7 @@ RpcRequest: TypeAlias = (
     HelloRequest
     | RegisterRequest
     | CheckpointRequest
+    | ExternalStepRequest
     | ParkedRequest
     | UnparkedRequest
     | DoneRequest
@@ -465,6 +480,19 @@ class ClockResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalStepResponse:
+    """Outcome returned in reply to ``external_step``."""
+
+    fault: ExternalFault | None = None
+
+    def __post_init__(self) -> None:
+        if self.fault is not None and not isinstance(self.fault, ExternalFault):
+            raise ValueError(
+                f"fault must be ExternalFault or None, got {self.fault!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class ErrorResponse:
     """Server error response (``{"status": "error", "message": ...}``)."""
 
@@ -472,7 +500,13 @@ class ErrorResponse:
 
 
 RpcResponse: TypeAlias = (
-    OkResponse | HelloResponse | ChoiceResponse | StatusResponse | ClockResponse | ErrorResponse
+    OkResponse
+    | HelloResponse
+    | ChoiceResponse
+    | StatusResponse
+    | ClockResponse
+    | ExternalStepResponse
+    | ErrorResponse
 )
 
 
@@ -492,6 +526,12 @@ def encode_request_line(req: RpcRequest) -> bytes:
         case CheckpointRequest():
             payload = {
                 "op": "checkpoint",
+                "worker": req.worker.value,
+                "label": req.label.value,
+            }
+        case ExternalStepRequest():
+            payload = {
+                "op": "external_step",
                 "worker": req.worker.value,
                 "label": req.label.value,
             }
@@ -634,6 +674,19 @@ def decode_response_line(raw: bytes, max_line_bytes: int) -> RpcResponse:
             raise ControlRpcError(f"invalid now_us in clock response: {decoded!r}")
         return ClockResponse(now_us=now_us)
 
+    if status == "external_step":
+        _check_allowed_rpc_keys(decoded, _EXTERNAL_STEP_RESPONSE_KEYS, "external_step")
+        raw_fault = decoded.get("fault")
+        if raw_fault is None:
+            return ExternalStepResponse(fault=None)
+        try:
+            fault = ExternalFault.parse(raw_fault)
+        except ValueError as exc:
+            raise ControlRpcError(
+                f"invalid fault in external_step response: {exc}"
+            ) from exc
+        return ExternalStepResponse(fault=fault)
+
     if status == "error":
         _check_allowed_rpc_keys(decoded, _ERROR_RESPONSE_KEYS, "error")
         message = decoded.get("message")
@@ -720,6 +773,18 @@ def expect_clock(resp: RpcResponse) -> int:
             status_code="unexpected_status",
         )
     return resp.now_us
+
+
+def expect_external_step(resp: RpcResponse) -> ExternalFault | None:
+    """Validate ``resp`` is an :class:`ExternalStepResponse` and return ``fault``."""
+    if isinstance(resp, ErrorResponse):
+        raise ControlRpcError(resp.message, status_code="error")
+    if not isinstance(resp, ExternalStepResponse):
+        raise ControlRpcError(
+            f"expected 'external_step' response, got {resp!r}",
+            status_code="unexpected_status",
+        )
+    return resp.fault
 
 
 # ---------------------------------------------------------------------------

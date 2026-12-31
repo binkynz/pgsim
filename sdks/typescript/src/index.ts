@@ -56,10 +56,14 @@ export type {
   ReplaySidecarOptions,
 } from "./sidecar.ts";
 export {
+  MAX_EFFECT_LABEL_BYTES,
   MAX_SIM_TIMESTAMP_MICROS,
   MIN_SIM_TIMESTAMP_MICROS,
   VIRTUAL_CLOCK_SEARCH_PATH_SQL,
   parseAttributionMode,
+  parseEffectLabel,
+  parseExternalFault,
   parseUpstreamTlsMode,
 } from "./types.ts";
+export type { EffectLabel, ExternalFault } from "./types.ts";
 export { Worker } from "./worker.ts";

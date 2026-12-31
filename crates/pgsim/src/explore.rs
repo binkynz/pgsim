@@ -2,10 +2,10 @@
 
 use std::{
     future::{self, Future},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-use pgsim_core::{choice, error as core_error, ids, policy::dpor, trace};
+use pgsim_core::{choice, error as core_error, ids, policy::dpor};
 
 use crate::{diagnostics, shrink, sim, sweep};
 
@@ -188,50 +188,17 @@ impl diagnostics::HasFailureArtifacts for ExploreOutcome {
     }
 }
 
+diagnostics::impl_outcome_artifact_accessors!(
+    ExploreOutcome,
+    passed_doc = "Returns `true` when every explored choice tape and DPOR schedule passed.",
+    failed_doc = "Returns `true` when exploration stopped on an invariant violation.",
+    reason_doc = "Returns the invariant violation message when exploration failed.",
+    assert_passed_doc = "Asserts that every explored schedule passed the invariant.",
+    assert_failed_doc = "Asserts that exploration discovered an invariant violation.",
+    assert_failed_msg = "expected exploration to fail, but all runs passed",
+);
+
 impl ExploreOutcome {
-    /// Returns `true` when every explored choice tape and DPOR schedule passed.
-    #[must_use]
-    pub const fn is_passed(&self) -> bool {
-        matches!(self, Self::AllPassed { .. })
-    }
-
-    /// Returns `true` when exploration stopped on an invariant violation.
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        !self.is_passed()
-    }
-
-    /// Returns the invariant violation message when exploration failed.
-    #[must_use]
-    pub fn failure_reason(&self) -> Option<&str> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.reason)
-    }
-
-    /// Returns the auto-shrink outcome when shrinking ran after a failure.
-    #[must_use]
-    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.shrunk)
-    }
-
-    /// Returns the saved failing trace path, if `save_trace()` persisted one.
-    #[must_use]
-    pub fn trace_path(&self) -> Option<&Path> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.trace_path)
-    }
-
-    /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
-    /// trace, or the initial failing trace otherwise.
-    #[must_use]
-    pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.failing_trace())
-    }
-
-    /// Asserts that every explored schedule passed the invariant.
-    #[track_caller]
-    pub fn assert_passed(&self) {
-        assert!(self.is_passed(), "{}", self.format_failure_report());
-    }
-
     /// Formats a rich multi-line diagnostic report for failure variants.
     pub(crate) fn format_failure_report(&self) -> String {
         let Self::FailureFound {
@@ -253,26 +220,6 @@ impl ExploreOutcome {
             secondary_field: Some(("choices", diagnostics::format_display_list(choices))),
             primary_initial_field: None,
         })
-    }
-
-    /// Asserts that exploration discovered an invariant violation.
-    #[track_caller]
-    pub fn assert_failed(&self) {
-        assert!(
-            self.is_failed(),
-            "expected exploration to fail, but all runs passed"
-        );
-    }
-
-    /// Attaches post-failure auto-shrink and saved-trace metadata.
-    pub(crate) fn attach_failure_artifacts(
-        &mut self,
-        shrunk_outcome: Option<shrink::ShrinkOutcome>,
-        saved_trace_path: Option<PathBuf>,
-    ) {
-        if let Some(slot) = diagnostics::HasFailureArtifacts::failure_artifacts_mut(self) {
-            slot.attach(shrunk_outcome, saved_trace_path);
-        }
     }
 }
 

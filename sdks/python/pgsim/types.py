@@ -13,6 +13,7 @@ from urllib.parse import quote
 APP_NAME_PREFIX: Final[str] = "pgsim:"
 DEFAULT_POSTGRES_PORT: Final[int] = 5432
 MAX_CHECKPOINT_LABEL_BYTES: Final[int] = 128
+MAX_EFFECT_LABEL_BYTES: Final[int] = MAX_CHECKPOINT_LABEL_BYTES
 MAX_SIM_TIMESTAMP_MICROS: Final[int] = 253_402_300_799_999_999
 MAX_WORKER_ID: Final[int] = 0xFFFF_FFFF
 MIN_LISTEN_PORT: Final[int] = 0
@@ -232,8 +233,10 @@ __all__ = [
     "DEFAULT_POSTGRES_PORT",
     "DivergenceMode",
     "DivergenceModeInput",
+    "EffectLabel",
     "ExploreDivergence",
     "ExploreDivergenceInput",
+    "ExternalFault",
     "FaultKind",
     "FaultPolicy",
     "FaultPolicyInput",
@@ -242,6 +245,7 @@ __all__ = [
     "IsolationLevel",
     "ListenAddress",
     "MAX_CHECKPOINT_LABEL_BYTES",
+    "MAX_EFFECT_LABEL_BYTES",
     "MAX_SIM_TIMESTAMP_MICROS",
     "MAX_TCP_PORT",
     "MAX_WORKER_ID",
@@ -451,6 +455,21 @@ class ChoiceDomain:
         return checked_start, cls(checked_stop - checked_start)
 
 
+def _validate_redacted_label(value: str, label_name: str) -> None:
+    if not isinstance(value, str):
+        raise ValueError(f"{label_name} must be a str, got {type(value).__name__}")
+    if not value:
+        raise ValueError(f"{label_name} must not be empty")
+    encoded = value.encode("utf-8")
+    if len(encoded) > MAX_CHECKPOINT_LABEL_BYTES:
+        raise ValueError(
+            f"{label_name} exceeds {MAX_CHECKPOINT_LABEL_BYTES} UTF-8 bytes "
+            f"({len(encoded)})"
+        )
+    if any(b <= _MAX_ASCII_CONTROL_BYTE or b == _DEL_CONTROL_BYTE for b in encoded):
+        raise ValueError(f"{label_name} must not contain ASCII control characters")
+
+
 @dataclass(frozen=True, slots=True)
 class CheckpointLabel:
     """Validated non-secret developer checkpoint label (1..=128 UTF-8 bytes, no controls)."""
@@ -458,20 +477,7 @@ class CheckpointLabel:
     value: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.value, str):
-            raise ValueError(
-                f"checkpoint label must be a str, got {type(self.value).__name__}"
-            )
-        if not self.value:
-            raise ValueError("checkpoint label must not be empty")
-        encoded = self.value.encode("utf-8")
-        if len(encoded) > MAX_CHECKPOINT_LABEL_BYTES:
-            raise ValueError(
-                f"checkpoint label exceeds {MAX_CHECKPOINT_LABEL_BYTES} UTF-8 bytes "
-                f"({len(encoded)})"
-            )
-        if any(b <= _MAX_ASCII_CONTROL_BYTE or b == _DEL_CONTROL_BYTE for b in encoded):
-            raise ValueError("checkpoint label must not contain ASCII control characters")
+        _validate_redacted_label(self.value, "checkpoint label")
 
     @classmethod
     def parse(cls, raw: str) -> CheckpointLabel:
@@ -482,6 +488,28 @@ class CheckpointLabel:
     def coerce(cls, raw: CheckpointLabel | str) -> CheckpointLabel:
         """Return ``raw`` if already a :class:`CheckpointLabel`, otherwise parse it."""
         if isinstance(raw, CheckpointLabel):
+            return raw
+        return cls.parse(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class EffectLabel:
+    """Validated non-secret external side-effect label (1..=128 UTF-8 bytes, no controls)."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        _validate_redacted_label(self.value, "effect label")
+
+    @classmethod
+    def parse(cls, raw: str) -> EffectLabel:
+        """Validate ``raw`` and construct an :class:`EffectLabel`."""
+        return cls(raw)
+
+    @classmethod
+    def coerce(cls, raw: EffectLabel | str) -> EffectLabel:
+        """Return ``raw`` if already an :class:`EffectLabel`, otherwise parse it."""
+        if isinstance(raw, EffectLabel):
             return raw
         return cls.parse(raw)
 
@@ -631,6 +659,14 @@ class FaultKind(_ParsedStrEnum):
     STATEMENT_TIMEOUT = "statement_timeout"
     READ_ONLY_TRANSACTION = "read_only_transaction"
     DISCONNECT = "disconnect"
+
+
+class ExternalFault(_ParsedStrEnum):
+    """Fault classes injectable at cross-service external side-effect boundaries."""
+
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+    AMBIGUOUS_OUTCOME = "ambiguous_outcome"
 
 
 class SiteKind(_ParsedStrEnum):

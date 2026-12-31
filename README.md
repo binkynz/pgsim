@@ -13,6 +13,7 @@ Deterministic simulation testing and bounded model checking for applications bac
 - **Database and failover faults** — serialization failures (`40001`), deadlocks (`40P01`), lock timeouts (`55P03`), statement timeouts (`57014`), read-only failover (`25006`), and abrupt disconnects.
 - **Nondeterministic workload paths** — bounded `any()` choice trees and wire-coverage-guided evolutionary fuzzing.
 - **Time-dependent bugs** — deterministic virtual SQL clock (`ClockPolicy::Virtual` / `--clock-initial-us` / `--clock-step-us`) catching lease-expiry and TTL races with zero `sleep()` calls. (`NOW()` and `clock_timestamp()` virtualize via `search_path`; SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` in PostgreSQL's grammar.)
+- **Cross-service side-effect bugs** — `worker.external_step(...)` and `ExternalFaultPlan` / `--external-fault` modeling external APIs (e.g., Stripe, webhooks) with DPOR effect dependence and `timeout`, `unavailable`, and `ambiguous_outcome` injection.
 
 ## The 6-Step Developer Loop
 

@@ -76,7 +76,7 @@ pub enum WorkerErrors {
 #[cfg_attr(feature = "tokio-postgres", doc = "")]
 #[cfg_attr(
     feature = "tokio-postgres",
-    doc = "The query helpers ([`Self::query_one`], [`Self::query_opt`], [`Self::query_all`], [`Self::query_scalar`], [`Self::query_scalar_with`], [`Self::query_scalar_opt`], [`Self::query_scalar_opt_with`]) lazily cache a single direct `NoTls` upstream connection shared across clones of this context. If a cached connection is already closed, the next call reconnects; if an in-flight query fails because the connection closed, that call returns an error once and evicts the handle so the *next* call reconnects (it does not transparently retry). Use [`Self::connect`] when a fresh, independent connection is needed."
+    doc = "The query helpers ([`Self::query_one`], [`Self::query_opt`], [`Self::query_all`], [`Self::query_scalar`], [`Self::query_scalar_with`], [`Self::query_scalar_opt`], [`Self::query_scalar_opt_with`]) lazily cache a single direct upstream connection honoring the scenario's [`tls::UpstreamTls`] policy, shared across clones of this context. If a cached connection is already closed, the next call reconnects; if an in-flight query fails because the connection closed, that call returns an error once and evicts the handle so the *next* call reconnects (it does not transparently retry). Use [`Self::connect`] when a fresh, independent connection is needed."
 )]
 #[derive(Clone)]
 pub struct CheckContext {
@@ -290,8 +290,8 @@ impl CheckContext {
         }
     }
 
-    /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
-    /// and reconnecting if closed), returning its single row.
+    /// Executes `sql` against the cached direct upstream connection honoring [`tls::UpstreamTls`]
+    /// (opening one lazily and reconnecting if closed), returning its single row.
     ///
     /// # Errors
     ///
@@ -306,8 +306,8 @@ impl CheckContext {
         self.exec_cached(QueryOne, sql, params).await
     }
 
-    /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
-    /// and reconnecting if closed), returning `None` if no rows were returned.
+    /// Executes `sql` against the cached direct upstream connection honoring [`tls::UpstreamTls`]
+    /// (opening one lazily and reconnecting if closed), returning `None` if no rows were returned.
     ///
     /// # Errors
     ///
@@ -322,8 +322,8 @@ impl CheckContext {
         self.exec_cached(QueryOpt, sql, params).await
     }
 
-    /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
-    /// and reconnecting if closed), returning all rows.
+    /// Executes `sql` against the cached direct upstream connection honoring [`tls::UpstreamTls`]
+    /// (opening one lazily and reconnecting if closed), returning all rows.
     ///
     /// # Errors
     ///
@@ -337,8 +337,8 @@ impl CheckContext {
         self.exec_cached(QueryAll, sql, params).await
     }
 
-    /// Executes `sql` against the cached direct upstream `NoTls` connection and decodes the first
-    /// column of the single returned row as `T`.
+    /// Executes `sql` against the cached direct upstream connection honoring [`tls::UpstreamTls`]
+    /// and decodes the first column of the single returned row as `T`.
     ///
     /// # Errors
     ///
@@ -351,8 +351,8 @@ impl CheckContext {
         self.query_scalar_with(sql, &[]).await
     }
 
-    /// Executes parameterized `sql` against the cached direct upstream `NoTls` connection and
-    /// decodes the first column of the single returned row as `T`.
+    /// Executes parameterized `sql` against the cached direct upstream connection honoring
+    /// [`tls::UpstreamTls`] and decodes the first column of the single returned row as `T`.
     ///
     /// # Errors
     ///
@@ -371,8 +371,8 @@ impl CheckContext {
         Ok(row.try_get(0)?)
     }
 
-    /// Executes `sql` against the cached direct upstream `NoTls` connection, returning `None` when
-    /// no row is returned or decoding the first column as `T` otherwise.
+    /// Executes `sql` against the cached direct upstream connection honoring [`tls::UpstreamTls`],
+    /// returning `None` when no row is returned or decoding the first column as `T` otherwise.
     ///
     /// To accept a SQL `NULL` value in a returned row without failing decoding, pass `T = Option<U>`
     /// (which returns `Ok(Some(None))`).
@@ -389,8 +389,9 @@ impl CheckContext {
         self.query_scalar_opt_with(sql, &[]).await
     }
 
-    /// Executes parameterized `sql` against the cached direct upstream `NoTls` connection,
-    /// returning `None` when no row is returned or decoding the first column as `T` otherwise.
+    /// Executes parameterized `sql` against the cached direct upstream connection honoring
+    /// [`tls::UpstreamTls`], returning `None` when no row is returned or decoding the first column
+    /// as `T` otherwise.
     ///
     /// To accept a SQL `NULL` value in a returned row without failing decoding, pass `T = Option<U>`
     /// (which returns `Ok(Some(None))`).

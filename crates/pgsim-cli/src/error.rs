@@ -101,6 +101,14 @@ pub(crate) enum CliError {
         /// Explanation of the parse failure.
         reason: String,
     },
+    /// An `--external-fault` argument could not be parsed.
+    #[error("invalid external fault spec `{raw}`: {reason}")]
+    InvalidExternalFaultSpec {
+        /// Original CLI argument value.
+        raw: String,
+        /// Explanation of the parse failure.
+        reason: String,
+    },
     /// A `--worker` argument could not be parsed.
     #[error("invalid worker id `{raw}`: expected non-negative integer or `w<id>`")]
     InvalidWorkerId {
@@ -156,6 +164,7 @@ impl CliError {
         let code = match self {
             Self::Interrupted { signal } => signal.exit_code(),
             Self::InvalidFaultSpec { .. }
+            | Self::InvalidExternalFaultSpec { .. }
             | Self::InvalidWorkerId { .. }
             | Self::InvalidTlsFlags(_)
             | Self::Tls(_)
@@ -195,6 +204,7 @@ impl CliError {
         match self {
             Self::Interrupted { .. } => "interrupted",
             Self::InvalidFaultSpec { .. } => "invalid_fault_spec",
+            Self::InvalidExternalFaultSpec { .. } => "invalid_external_fault_spec",
             Self::InvalidWorkerId { .. } => "invalid_worker_id",
             Self::InvalidTlsFlags(_) | Self::Tls(_) => "invalid_tls_config",
             Self::EmptyCommand => "empty_command",
@@ -265,6 +275,9 @@ const fn is_input_core_error(err: &core_error::CoreError) -> bool {
             | core_error::CoreError::InvalidScheduledFault { .. }
             | core_error::CoreError::InvalidSqlFingerprint { .. }
             | core_error::CoreError::InvalidCheckpointLabel { .. }
+            | core_error::CoreError::InvalidEffectLabel { .. }
+            | core_error::CoreError::InvalidExternalFault { .. }
+            | core_error::CoreError::InvalidExternalFaultSpec { .. }
             | core_error::CoreError::InvalidYieldBudget { .. }
             | core_error::CoreError::InvalidYieldBudgetParse { .. }
             | core_error::CoreError::InvalidEstimatedSteps { .. }

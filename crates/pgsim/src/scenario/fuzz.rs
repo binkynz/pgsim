@@ -127,7 +127,6 @@ impl<'a> ScenarioFuzz<'a> {
 
         let fault_policy = self.config.fault.fault_policy;
         let estimated_steps = self.config.schedule.estimated_steps;
-        let default_yield_budget = self.config.schedule.max_yield_budget;
         let lock_observation = self.scenario.config.proxy.lock_observation;
 
         let runner = fuzz::CoverageGuidedRunner::new(self.config);
@@ -148,30 +147,28 @@ impl<'a> ScenarioFuzz<'a> {
             )
             .await?;
 
-        let yield_budget = match &outcome {
-            fuzz::FuzzOutcome::FailureFound { input, .. } => input.yield_budget,
-            _ => default_yield_budget,
-        };
-        let shrink_ctx = super::ShrinkContext {
-            lock_observation,
-            fault_policy,
-            pct_options: pct::PctOptions::new()
-                .max_preemptions(self.scenario.pct.max_preemptions)
-                .yield_budget(yield_budget),
-            estimated_steps,
-            clock: self.scenario.config.proxy.clock,
-        };
+        if let fuzz::FuzzOutcome::FailureFound { input, .. } = &outcome {
+            let shrink_ctx = super::ShrinkContext {
+                lock_observation,
+                fault_policy,
+                pct_options: pct::PctOptions::new()
+                    .max_preemptions(input.max_preemptions)
+                    .yield_budget(input.yield_budget),
+                estimated_steps,
+                clock: self.scenario.config.proxy.clock,
+            };
 
-        let (shrunk, saved_path) = super::finalize_failing_run(
-            self.scenario,
-            shrink_ctx,
-            &self.run,
-            outcome.failing_trace(),
-            &evaluator,
-        )
-        .await?;
+            let (shrunk, saved_path) = super::finalize_failing_run(
+                self.scenario,
+                shrink_ctx,
+                &self.run,
+                outcome.failing_trace(),
+                &evaluator,
+            )
+            .await?;
 
-        outcome.attach_failure_artifacts(shrunk, saved_path);
+            outcome.attach_failure_artifacts(shrunk, saved_path);
+        }
 
         Ok(outcome)
     }

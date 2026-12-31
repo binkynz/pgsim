@@ -4,7 +4,6 @@ use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{error as sim_error, scenario, suite, sweep};
-use pgsim_proxy::config as proxy_config;
 
 use crate::{args, cmd::replay, error, harness, output};
 
@@ -102,27 +101,12 @@ Example:
 pub(crate) struct VerifyCmd {
     /// Directory containing `.trace` v1 JSON files to replay deterministically.
     pub(crate) trace_dir: PathBuf,
-    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Optional SQL executed once on the control connection before replaying any traces.
-    #[arg(long)]
-    pub(crate) setup_sql: Option<String>,
-    /// Optional SQL executed on the control connection before each trace replay.
-    #[arg(long)]
-    pub(crate) reset_sql: Option<String>,
+    /// Shared proxy, control SQL, attribution, clock, TLS, and external-fault flags.
+    #[command(flatten)]
+    pub(crate) proxy: args::CommonProxyArgs,
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = args::FaultPolicyArg::Strict)]
     pub(crate) fault_policy: args::FaultPolicyArg,
-    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
-    #[arg(long, value_enum, default_value_t = args::AttributionModeArg::Explicit)]
-    pub(crate) attribution: args::AttributionModeArg,
-    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
-    #[command(flatten)]
-    pub(crate) clock: args::ClockArgs,
-    /// Upstream and client TLS flags.
-    #[command(flatten)]
-    pub(crate) tls: args::TlsArgs,
     /// Divergence handling mode when scheduling steps or choices no longer match a trace.
     #[arg(long, value_enum, default_value_t = replay::DivergenceMode::Strict)]
     pub(crate) divergence: replay::DivergenceMode,
@@ -148,15 +132,17 @@ impl VerifyCmd {
             suite::TraceSuite::load_dir(&self.trace_dir).map_err(sim_error::SimError::from)?;
         let resolved_clocks: Vec<_> = loaded_suite
             .iter()
-            .map(|entry| self.clock.resolve_or_inherit(entry.trace().clock()))
+            .map(|entry| self.proxy.clock.resolve_or_inherit(entry.trace().clock()))
             .collect::<Result<_, _>>()?;
 
-        let tls = self.tls.resolve(&self.upstream)?;
-        let ext_harness = harness::ExternalHarness::new(command, self.upstream)
-            .with_reset_sql(self.reset_sql)
-            .with_attribution(self.attribution.to_attribution_mode())
+        let tls = self.proxy.tls_resolved()?;
+        let ext_harness = harness::ExternalHarness::new(command, self.proxy.target.upstream)
+            .with_reset_sql(self.proxy.reset_sql)
+            .with_attribution(self.proxy.attribution.to_attribution_mode())
             .with_tls(tls);
-        ext_harness.run_setup_sql(self.setup_sql.as_deref()).await?;
+        ext_harness
+            .run_setup_sql(self.proxy.setup_sql.as_deref())
+            .await?;
 
         let session = harness::HarnessSession::new(ext_harness);
         let fault_policy = self.fault_policy.to_fault_policy();
@@ -164,12 +150,17 @@ impl VerifyCmd {
 
         for (entry, clock) in loaded_suite.iter().zip(resolved_clocks) {
             let trace_started = Instant::now();
+            let external_faults = args::resolve_external_fault_plan(
+                &self.proxy.external_faults,
+                Some(entry.trace()),
+            )?;
             let run_result = replay::run_trace_on_session(
                 &session,
                 entry.trace(),
                 fault_policy,
                 self.divergence,
                 clock,
+                external_faults,
             )
             .await;
             let trace_elapsed_ms = output::duration_ms(trace_started.elapsed());

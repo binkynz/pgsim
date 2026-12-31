@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pgsim::core::{choice, clock, coordinator, fault, ids, observer, policy};
+use pgsim::core::{choice, clock, coordinator, effect, fault, ids, observer, policy};
 use pgsim_proxy::{
     config as proxy_config, error as proxy_error,
     pg_control::{self, ControlBackend as _},
@@ -42,6 +42,8 @@ pub(crate) struct RuntimeStartSpec {
     pub(crate) clock: clock::ClockPolicy,
     /// Upstream and client TLS policy.
     pub(crate) tls: tls::TlsPolicy,
+    /// Scheduled external side-effect fault plan for this run.
+    pub(crate) external_faults: effect::ExternalFaultPlan,
 }
 
 /// Starts a [`runtime::ProxyRuntime`] with Control RPC enabled and verifies its RPC bind address.
@@ -66,6 +68,10 @@ where
 
     if let Some(sql) = spec.reset_sql.as_deref() {
         options = options.with_reset_sql(sql);
+    }
+
+    if !spec.external_faults.is_empty() {
+        options = options.with_external_faults(&spec.external_faults);
     }
 
     let coord = coordinator::Coordinator::with_observer(sched_policy, observer::Noop);

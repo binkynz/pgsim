@@ -3,7 +3,7 @@
 
 use std::{fmt, future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
-use pgsim_core::{choice, clock, coordinator, fault, ids, observer, policy};
+use pgsim_core::{choice, clock, coordinator, effect, fault, ids, observer, policy};
 use tokio::{task::JoinHandle, time::timeout};
 
 use crate::{
@@ -112,11 +112,13 @@ pub struct RuntimeOptions<'a> {
     pub reset_sql: Option<&'a str>,
     /// Optional explicit isolation override replacing `doctor.detected_isolation`.
     pub isolation_override: Option<fault::IsolationLevel>,
+    /// Optional scheduled external side-effect fault plan for this run.
+    pub external_faults: Option<&'a effect::ExternalFaultPlan>,
 }
 
 impl<'a> RuntimeOptions<'a> {
-    /// Constructs runtime options for `seed` and `mode` with no RPC server, reset SQL, or
-    /// isolation override.
+    /// Constructs runtime options for `seed` and `mode` with no RPC server, reset SQL,
+    /// isolation override, or external fault plan.
     #[must_use]
     pub const fn new(seed: ids::Seed, mode: policy::ExplorationMode) -> Self {
         Self {
@@ -125,6 +127,7 @@ impl<'a> RuntimeOptions<'a> {
             rpc_listen: None,
             reset_sql: None,
             isolation_override: None,
+            external_faults: None,
         }
     }
 
@@ -146,6 +149,13 @@ impl<'a> RuntimeOptions<'a> {
     #[must_use]
     pub const fn with_isolation_override(mut self, level: fault::IsolationLevel) -> Self {
         self.isolation_override = Some(level);
+        self
+    }
+
+    /// Configures the scheduled external side-effect fault plan for this run.
+    #[must_use]
+    pub const fn with_external_faults(mut self, plan: &'a effect::ExternalFaultPlan) -> Self {
+        self.external_faults = Some(plan);
         self
     }
 }
@@ -330,7 +340,12 @@ where
             deps.control.sync_virtual_clock(cfg.initial).await?;
         }
 
-        let broker_cfg = broker::BrokerConfig::new(proxy_cfg.clone(), options.seed, options.mode);
+        let mut broker_cfg =
+            broker::BrokerConfig::new(proxy_cfg.clone(), options.seed, options.mode);
+
+        if let Some(plan) = options.external_faults {
+            broker_cfg = broker_cfg.with_external_faults(plan.clone());
+        }
         let (mut sim_broker, handle) =
             broker::SimBroker::new(broker_cfg, coord, fault_injector, deps.control);
 
@@ -541,13 +556,37 @@ where
     }
 
     async fn shutdown_inner(&mut self) -> Result<broker::BrokerRunOutput<P>, error::ProxyError> {
+        let pre_shutdown_signal = self.handle.shutdown_signal();
+        let proxy_exited_early = Self::is_slot_finished(&self.proxy.task);
+        let rpc_exited_early = self
+            .rpc
+            .as_ref()
+            .is_some_and(|slot| Self::is_slot_finished(&slot.task));
+
         self.handle.signal_shutdown();
 
-        let proxy_res =
-            Self::finish_listener_slot(&mut self.proxy.task, error::ListenerKind::Proxy).await;
+        let proxy_res = Self::finish_listener_slot(
+            &mut self.proxy.task,
+            error::ListenerKind::Proxy,
+            if proxy_exited_early {
+                pre_shutdown_signal
+            } else {
+                broker::ShutdownSignal::Stopping
+            },
+        )
+        .await;
         let rpc_res = match self.rpc.as_mut() {
             Some(slot) => {
-                Self::finish_listener_slot(&mut slot.task, error::ListenerKind::Rpc).await
+                Self::finish_listener_slot(
+                    &mut slot.task,
+                    error::ListenerKind::Rpc,
+                    if rpc_exited_early {
+                        pre_shutdown_signal
+                    } else {
+                        broker::ShutdownSignal::Stopping
+                    },
+                )
+                .await
             }
             None => None,
         };
@@ -626,19 +665,20 @@ where
         }
     }
 
+    fn is_slot_finished(slot: &TaskSlot<Result<(), error::ProxyError>>) -> bool {
+        matches!(slot, TaskSlot::Running(handle) if handle.is_finished())
+    }
+
     async fn finish_listener_slot(
         slot: &mut TaskSlot<Result<(), error::ProxyError>>,
         listener: error::ListenerKind,
+        signal: broker::ShutdownSignal,
     ) -> Option<Result<(), error::ProxyError>> {
         match slot {
             TaskSlot::Running(handle) => {
                 let joined = handle.await;
                 *slot = TaskSlot::Drained;
-                Some(Self::map_listener_result(
-                    listener,
-                    joined,
-                    broker::ShutdownSignal::Stopping,
-                ))
+                Some(Self::map_listener_result(listener, joined, signal))
             }
             TaskSlot::Completed(_) => match std::mem::replace(slot, TaskSlot::Drained) {
                 TaskSlot::Completed(res) => Some(res),

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use pgsim_core::{ids, policy::dpor::dependence};
+use pgsim_core::{effect, ids, policy::dpor::dependence, trace};
 use pgwire_core::cancel;
 use tokio::sync::oneshot;
 
@@ -70,6 +70,44 @@ pub(super) enum WorkerLifecycle {
 
 /// Waiter channel resolving when the broker grants a connection its next DB step turn.
 pub(super) type StepGrantReply = oneshot::Sender<Result<(), error::ProxyError>>;
+
+/// Waiter channel resolving when the broker grants and evaluates a worker's external step.
+pub(super) type ExternalStepReply =
+    oneshot::Sender<Result<effect::ExternalStepOutcome, error::ProxyError>>;
+
+/// Queued scheduler waiter belonging to a worker.
+///
+/// Closing or terminating a database connection cancels only matching [`Self::Database`] waiters,
+/// preserving pending [`Self::External`] waiters.
+pub(super) enum StepWaiter {
+    /// Database wire step awaiting a broker turn for `conn`.
+    Database {
+        conn: ids::ConnectionId,
+        reply: StepGrantReply,
+    },
+    /// Cross-service external side-effect step awaiting a broker turn and fault evaluation.
+    External {
+        label: trace::EffectLabel,
+        reply: ExternalStepReply,
+    },
+}
+
+impl StepWaiter {
+    const fn is_for_conn(&self, target: ids::ConnectionId) -> bool {
+        matches!(self, Self::Database { conn, .. } if conn.get() == target.get())
+    }
+
+    fn fail(self, err: error::ProxyError) {
+        match self {
+            Self::Database { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::External { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
 
 /// Execution phase of a connection currently holding a broker-granted step token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +335,7 @@ enum DrainStatus {
 #[derive(Default)]
 struct WorkerSlot {
     connections: BTreeSet<ids::ConnectionId>,
-    waiter_queue: VecDeque<(ids::ConnectionId, StepGrantReply)>,
+    waiter_queue: VecDeque<StepWaiter>,
     intent: WorkerIntent,
     drain: DrainStatus,
     lifecycle: WorkerLifecycle,
@@ -346,13 +384,16 @@ impl ConnectionRegistry {
         })
     }
 
-    fn alloc_conn_id(&mut self) -> ids::ConnectionId {
+    fn alloc_conn_id(&mut self) -> Result<ids::ConnectionId, error::ProxyError> {
         let conn_id = self.next_conn_id;
-        let next_raw = conn_id.get().checked_add(1).unwrap_or(conn_id.get());
+        let next_raw = conn_id
+            .get()
+            .checked_add(1)
+            .ok_or(error::ProxyError::ConnectionIdExhausted)?;
 
         self.next_conn_id = ids::ConnectionId::new(next_raw);
 
-        conn_id
+        Ok(conn_id)
     }
 
     fn index_pid(&mut self, conn_id: ids::ConnectionId, pid: Option<cancel::BackendPid>) {
@@ -370,8 +411,8 @@ impl ConnectionRegistry {
         &mut self,
         worker: ids::WorkerId,
         pid: Option<cancel::BackendPid>,
-    ) -> ids::ConnectionId {
-        let conn_id = self.alloc_conn_id();
+    ) -> Result<ids::ConnectionId, error::ProxyError> {
+        let conn_id = self.alloc_conn_id()?;
         self.index_pid(conn_id, pid);
 
         let slot = ConnectionSlot {
@@ -386,11 +427,14 @@ impl ConnectionRegistry {
             .connections
             .insert(conn_id);
 
-        conn_id
+        Ok(conn_id)
     }
 
-    pub(super) fn attach_unbound(&mut self, pid: Option<cancel::BackendPid>) -> ids::ConnectionId {
-        let conn_id = self.alloc_conn_id();
+    pub(super) fn attach_unbound(
+        &mut self,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<ids::ConnectionId, error::ProxyError> {
+        let conn_id = self.alloc_conn_id()?;
         self.index_pid(conn_id, pid);
 
         let slot = ConnectionSlot {
@@ -400,7 +444,7 @@ impl ConnectionRegistry {
 
         self.conns.insert(conn_id, slot);
 
-        conn_id
+        Ok(conn_id)
     }
 
     /// Checks whether `conn` is live and idle (eligible for safe rebinding) without mutating
@@ -739,28 +783,43 @@ impl ConnectionRegistry {
         let queue = &mut self.workers.entry(worker).or_default().waiter_queue;
         // If the connection was somehow already waiting, fail the previous reply rather than
         // leaking a duplicate queue entry.
-        if let Some(pos) = queue.iter().position(|(queued, _)| *queued == conn)
-            && let Some((_old_conn, old_reply)) = queue.remove(pos)
+        if let Some(pos) = queue.iter().position(|waiter| waiter.is_for_conn(conn))
+            && let Some(old_waiter) = queue.remove(pos)
         {
-            let _ = old_reply.send(Err(error::ProxyError::SessionClosed {
+            old_waiter.fail(error::ProxyError::SessionClosed {
                 detail: "replaced by newer step request on same connection",
-            }));
+            });
         }
 
-        queue.push_back((conn, reply));
+        queue.push_back(StepWaiter::Database { conn, reply });
 
         Ok(())
     }
 
-    pub(super) fn pop_waiter(
+    pub(super) fn enqueue_external_waiter(
         &mut self,
         worker: ids::WorkerId,
-    ) -> Option<(ids::ConnectionId, StepGrantReply)> {
+        label: trace::EffectLabel,
+        reply: ExternalStepReply,
+    ) {
+        let queue = &mut self.workers.entry(worker).or_default().waiter_queue;
+
+        queue.push_back(StepWaiter::External { label, reply });
+    }
+
+    pub(super) fn pop_waiter(&mut self, worker: ids::WorkerId) -> Option<StepWaiter> {
         let queue = &mut self.workers.get_mut(&worker)?.waiter_queue;
 
-        while let Some((conn, reply)) = queue.pop_front() {
-            if self.conns.get(&conn).is_some_and(|c| c.state.is_live()) {
-                return Some((conn, reply));
+        while let Some(waiter) = queue.pop_front() {
+            match waiter {
+                StepWaiter::Database { conn, reply } => {
+                    if self.conns.get(&conn).is_some_and(|c| c.state.is_live()) {
+                        return Some(StepWaiter::Database { conn, reply });
+                    }
+                }
+                StepWaiter::External { label, reply } => {
+                    return Some(StepWaiter::External { label, reply });
+                }
             }
         }
 
@@ -950,7 +1009,9 @@ impl ConnectionRegistry {
             && let Some(w_slot) = self.workers.get_mut(&worker)
         {
             w_slot.connections.remove(&conn);
-            w_slot.waiter_queue.retain(|(c, _)| *c != conn);
+            w_slot
+                .waiter_queue
+                .retain(|waiter| !waiter.is_for_conn(conn));
         }
 
         Some(removed)
@@ -958,8 +1019,12 @@ impl ConnectionRegistry {
 
     pub(super) fn prune_closed_waiters(&mut self) {
         for slot in self.workers.values_mut() {
-            slot.waiter_queue
-                .retain(|(conn, reply)| !reply.is_closed() && self.conns.contains_key(conn));
+            slot.waiter_queue.retain(|waiter| match waiter {
+                StepWaiter::Database { conn, reply } => {
+                    !reply.is_closed() && self.conns.contains_key(conn)
+                }
+                StepWaiter::External { reply, .. } => !reply.is_closed(),
+            });
         }
     }
 
@@ -988,8 +1053,8 @@ impl ConnectionRegistry {
         let worker_order: Vec<ids::WorkerId> = self.workers.keys().copied().collect();
 
         for worker in worker_order {
-            if let Some((_conn, reply)) = self.pop_waiter(worker) {
-                let _ = reply.send(Err(error::ProxyError::Core(err)));
+            if let Some(waiter) = self.pop_waiter(worker) {
+                waiter.fail(error::ProxyError::Core(err));
                 return;
             }
         }
@@ -999,8 +1064,8 @@ impl ConnectionRegistry {
         let worker_order: Vec<ids::WorkerId> = self.workers.keys().copied().collect();
 
         for worker in worker_order {
-            while let Some((_conn, reply)) = self.pop_waiter(worker) {
-                let _ = reply.send(Err(error::ProxyError::BrokerClosed));
+            while let Some(waiter) = self.pop_waiter(worker) {
+                waiter.fail(error::ProxyError::BrokerClosed);
             }
         }
     }
@@ -1012,8 +1077,8 @@ impl ConnectionRegistry {
         let worker_order: Vec<ids::WorkerId> = self.workers.keys().copied().collect();
 
         for worker in worker_order {
-            while let Some((_conn, reply)) = self.pop_waiter(worker) {
-                let _ = reply.send(Err(make_err()));
+            while let Some(waiter) = self.pop_waiter(worker) {
+                waiter.fail(make_err());
             }
         }
     }
@@ -1030,10 +1095,10 @@ impl ConnectionRegistry {
 
         let mut idx = 0;
         while idx < slot.waiter_queue.len() {
-            if slot.waiter_queue[idx].0 == conn
-                && let Some((_c, reply)) = slot.waiter_queue.remove(idx)
+            if slot.waiter_queue[idx].is_for_conn(conn)
+                && let Some(waiter) = slot.waiter_queue.remove(idx)
             {
-                let _ = reply.send(Err(make_err()));
+                waiter.fail(make_err());
             } else {
                 idx += 1;
             }
@@ -1105,7 +1170,11 @@ impl ConnectionRegistry {
             }
 
             let mut seen_queued = BTreeSet::new();
-            for (conn, _reply) in &w_slot.waiter_queue {
+            for waiter in &w_slot.waiter_queue {
+                let StepWaiter::Database { conn, .. } = waiter else {
+                    continue;
+                };
+
                 debug_assert!(
                     seen_queued.insert(*conn),
                     "duplicate waiter {conn} in worker {worker} queue"

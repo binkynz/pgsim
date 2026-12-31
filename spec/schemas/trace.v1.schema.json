@@ -266,6 +266,13 @@
         }
       ]
     },
+    "EffectLabel": {
+      "description": "Non-empty external effect label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
     "ExplorationMode": {
       "description": "Exploration strategy driving schedule and fault selection.",
       "oneOf": [
@@ -293,6 +300,26 @@
           "description": "Replay an explicit breakpoint schedule or committed `.trace` file.",
           "type": "string",
           "const": "scripted"
+        }
+      ]
+    },
+    "ExternalFault": {
+      "description": "Fault classes injectable at cross-service external side-effect boundaries.",
+      "oneOf": [
+        {
+          "description": "External call timed out before returning a response.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "External service was unreachable or returned a transient unavailability error.",
+          "type": "string",
+          "const": "unavailable"
+        },
+        {
+          "description": "External call may or may not have executed its side effect before the response was lost.",
+          "type": "string",
+          "const": "ambiguous_outcome"
         }
       ]
     },
@@ -414,25 +441,42 @@
       "minimum": 0
     },
     "StepMetadata": {
-      "description": "Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].\n\nContains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL\nfingerprints, and blocking worker IDs — never raw SQL text or parameter values.",
+      "description": "Wire representation of [`StepMetadata`] keeping `external_effect` and `external_fault` flat in\n`.trace` v1 JSON while rejecting orphan `external_fault` entries on deserialization.",
       "type": "object",
       "properties": {
         "blocked_by": {
-          "description": "Workers currently blocking this worker when the step completed.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WorkerId"
           }
         },
         "commands": {
-          "description": "Coarse `CommandComplete` buckets observed during this step.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/CommandBucket"
           }
         },
+        "external_effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectLabel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "external_fault": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalFault"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sql_fingerprint": {
-          "description": "Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.",
           "anyOf": [
             {
               "$ref": "#/$defs/SqlFingerprint"
@@ -443,7 +487,6 @@
           ]
         },
         "sqlstate": {
-          "description": "Validated SQLSTATE error observed during this step, if any.",
           "anyOf": [
             {
               "$ref": "#/$defs/SqlState"
@@ -454,7 +497,6 @@
           ]
         },
         "tx_status": {
-          "description": "Backend transaction status reported on `ReadyForQuery` at step completion.",
           "anyOf": [
             {
               "$ref": "#/$defs/TransactionStatus"
@@ -465,7 +507,12 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "dependentRequired": {
+        "external_fault": [
+          "external_effect"
+        ]
+      }
     },
     "TraceEvent": {
       "oneOf": [

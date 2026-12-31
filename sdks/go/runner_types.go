@@ -462,6 +462,7 @@ type ExploreOptions struct {
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
 	TLS            TLSOptions
+	ExternalFaults []string
 	AutoShrink     bool
 	Dir            string
 	Env            []string
@@ -510,6 +511,7 @@ type SweepOptions struct {
 	ClockInitialUs   *int64
 	ClockStepUs      *uint64
 	TLS              TLSOptions
+	ExternalFaults   []string
 	MaxFaults        *int
 	Workers          []WorkerID
 	SiteKinds        []SiteKind
@@ -564,6 +566,7 @@ type FuzzOptions struct {
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
 	TLS            TLSOptions
+	ExternalFaults []string
 	MaxPreemptions *uint32
 	YieldBudget    int
 	AutoShrink     bool
@@ -613,6 +616,7 @@ type ShrinkOptions struct {
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
 	TLS            TLSOptions
+	ExternalFaults []string
 	Dir            string
 	Env            []string
 	ExtraArgs      []string
@@ -654,6 +658,7 @@ type ReplayOptions struct {
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
 	TLS            TLSOptions
+	ExternalFaults []string
 	Dir            string
 	Env            []string
 	ExtraArgs      []string
@@ -732,6 +737,7 @@ type VerifyOptions struct {
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
 	TLS            TLSOptions
+	ExternalFaults []string
 	FailFast       bool
 	Dir            string
 	Env            []string

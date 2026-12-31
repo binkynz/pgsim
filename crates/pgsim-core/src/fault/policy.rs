@@ -278,48 +278,35 @@ impl FromStr for ScheduledFault {
             });
         };
 
-        let Some(worker_digits) = worker_raw.strip_prefix('w') else {
-            return Err(error::CoreError::InvalidScheduledFault {
-                raw: s.to_owned(),
-                reason: "worker prefix must be `w`",
-            });
-        };
-
-        if worker_digits.is_empty() || !worker_digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(error::CoreError::InvalidScheduledFault {
-                raw: s.to_owned(),
-                reason: "worker id must be an unsigned integer",
-            });
-        }
-
-        let worker_id =
-            worker_digits
-                .parse::<u32>()
-                .map_err(|_| error::CoreError::InvalidScheduledFault {
+        let worker =
+            ids::parse_worker_id(worker_raw, ids::WorkerPrefix::Required).map_err(|err| {
+                error::CoreError::InvalidScheduledFault {
                     raw: s.to_owned(),
-                    reason: "worker id overflows u32",
-                })?;
+                    reason: match err {
+                        ids::ParseWorkerIdError::MissingPrefix => "worker prefix must be `w`",
+                        ids::ParseWorkerIdError::InvalidDigits => {
+                            "worker id must be an unsigned integer"
+                        }
+                        ids::ParseWorkerIdError::Overflow => "worker id overflows u32",
+                    },
+                }
+            })?;
 
-        if site_raw.is_empty() || !site_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(error::CoreError::InvalidScheduledFault {
+        let site_index = ids::parse_u32_digits(site_raw)
+            .map(ids::SiteIndex)
+            .map_err(|err| error::CoreError::InvalidScheduledFault {
                 raw: s.to_owned(),
-                reason: "site index must be an unsigned integer",
-            });
-        }
-
-        let site_index =
-            site_raw
-                .parse::<u32>()
-                .map_err(|_| error::CoreError::InvalidScheduledFault {
-                    raw: s.to_owned(),
-                    reason: "site index overflows u32",
-                })?;
+                reason: match err {
+                    ids::ParseU32Error::InvalidDigits => "site index must be an unsigned integer",
+                    ids::ParseU32Error::Overflow => "site index overflows u32",
+                },
+            })?;
 
         let kind = fault::FaultKind::from_str(kind_raw)?;
 
         Ok(Self {
-            worker: ids::WorkerId(worker_id),
-            site_index: ids::SiteIndex(site_index),
+            worker,
+            site_index,
             kind,
         })
     }

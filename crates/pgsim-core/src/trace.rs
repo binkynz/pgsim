@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{choice, clock, error, fault, ids, policy};
+use crate::{choice, clock, effect, error, fault, ids, policy};
 
 mod diff;
 mod event;
@@ -18,7 +18,10 @@ pub use diff::{
     TraceDiff, TraceDifferences,
 };
 pub use event::TraceEvent;
-pub use fingerprint::{CheckpointLabel, MAX_CHECKPOINT_LABEL_BYTES, SqlFingerprint, StepMetadata};
+pub use fingerprint::{
+    CheckpointLabel, EffectLabel, ExternalStepMeta, MAX_CHECKPOINT_LABEL_BYTES,
+    MAX_EFFECT_LABEL_BYTES, SqlFingerprint, StepMetadata,
+};
 pub use timeline::{TraceSummary, is_unsafe_terminal_char};
 
 /// Format version written and accepted by [`Trace`].
@@ -272,6 +275,50 @@ impl Trace {
     #[must_use]
     pub fn to_fault_plan(&self, policy: fault::FaultPolicy) -> fault::FaultPlan {
         fault::FaultPlan::new(self.faults.clone(), policy)
+    }
+
+    /// Reconstructs a replayable [`effect::ExternalFaultPlan`] from [`TraceEvent::Step`] events
+    /// recording external effect boundaries and injected external faults.
+    ///
+    /// Occurrence indices advance monotonically per worker across all steps whose
+    /// `meta.external` is `Some(_)`, matching [`effect::ExternalFaultPlan::evaluate`] so replaying
+    /// the trace reproduces each external fault at the exact same occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::SiteOverflow`] if a worker's external-step occurrence counter
+    /// overflows `u32::MAX`.
+    pub fn to_external_fault_plan(&self) -> Result<effect::ExternalFaultPlan, error::CoreError> {
+        let mut counters = ids::SiteCounter::new();
+        let mut scheduled = Vec::new();
+
+        for event in &self.events {
+            let TraceEvent::Step {
+                worker,
+                meta: Some(meta),
+                ..
+            } = event
+            else {
+                continue;
+            };
+
+            let Some(ref ext) = meta.external else {
+                continue;
+            };
+
+            let occurrence = counters.allocate(*worker)?;
+
+            if let Some(ext_fault) = ext.fault {
+                scheduled.push(effect::ScheduledExternalFault {
+                    worker: *worker,
+                    occurrence,
+                    label: Some(ext.label.clone()),
+                    fault: ext_fault,
+                });
+            }
+        }
+
+        Ok(effect::ExternalFaultPlan::new(scheduled))
     }
 
     fn from_raw(raw: RawTrace) -> Result<Self, error::CoreError> {

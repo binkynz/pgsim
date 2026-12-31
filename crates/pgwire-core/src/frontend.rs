@@ -206,14 +206,14 @@ impl<'a> FrontendView<'a> {
         match frame.tag() {
             FE_QUERY => {
                 let sql = reader.read_cstr()?;
-                reader.ensure_eof("Query")?;
+                reader.ensure_eof(error::WireMessageKind::Query)?;
 
                 Ok(Self::Query { sql })
             }
             FE_PARSE => {
                 let statement = reader.read_cstr()?;
                 let sql = reader.read_cstr()?;
-                let param_count = reader.read_non_negative_i16("Parse")?;
+                let param_count = reader.read_non_negative_i16(error::WireMessageKind::Parse)?;
 
                 let expected_bytes = usize::from(param_count)
                     .checked_mul(size_of::<u32>())
@@ -221,8 +221,8 @@ impl<'a> FrontendView<'a> {
                 let raw_param_types = reader.remaining();
                 if raw_param_types.len() != expected_bytes {
                     return Err(error::WireError::InvalidPayload {
-                        message: "Parse",
-                        reason: "parameter type array length mismatch",
+                        message: error::WireMessageKind::Parse,
+                        reason: error::PayloadViolation::ParameterTypeLengthMismatch,
                     });
                 }
 
@@ -244,47 +244,49 @@ impl<'a> FrontendView<'a> {
                 })
             }
             FE_DESCRIBE => {
-                let (kind, name) = Self::decode_target_and_name(&mut reader, "Describe")?;
+                let (kind, name) =
+                    Self::decode_target_and_name(&mut reader, error::WireMessageKind::Describe)?;
 
                 Ok(Self::Describe { kind, name })
             }
             FE_EXECUTE => {
                 let portal = reader.read_cstr()?;
-                let max_rows = reader.read_i32("Execute")?;
-                reader.ensure_eof("Execute")?;
+                let max_rows = reader.read_i32(error::WireMessageKind::Execute)?;
+                reader.ensure_eof(error::WireMessageKind::Execute)?;
 
                 Ok(Self::Execute { portal, max_rows })
             }
             FE_CLOSE => {
-                let (kind, name) = Self::decode_target_and_name(&mut reader, "Close")?;
+                let (kind, name) =
+                    Self::decode_target_and_name(&mut reader, error::WireMessageKind::Close)?;
 
                 Ok(Self::Close { kind, name })
             }
             FE_FLUSH => {
-                reader.ensure_eof("Flush")?;
+                reader.ensure_eof(error::WireMessageKind::Flush)?;
 
                 Ok(Self::Flush)
             }
             FE_SYNC => {
-                reader.ensure_eof("Sync")?;
+                reader.ensure_eof(error::WireMessageKind::Sync)?;
 
                 Ok(Self::Sync)
             }
             FE_COPY_DATA => Ok(Self::CopyData { data: payload }),
             FE_COPY_DONE => {
-                reader.ensure_eof("CopyDone")?;
+                reader.ensure_eof(error::WireMessageKind::CopyDone)?;
 
                 Ok(Self::CopyDone)
             }
             FE_COPY_FAIL => {
                 let message = reader.read_cstr()?;
-                reader.ensure_eof("CopyFail")?;
+                reader.ensure_eof(error::WireMessageKind::CopyFail)?;
 
                 Ok(Self::CopyFail { message })
             }
             FE_PASSWORD => Ok(Self::Password { data: payload }),
             FE_TERMINATE => {
-                reader.ensure_eof("Terminate")?;
+                reader.ensure_eof(error::WireMessageKind::Terminate)?;
 
                 Ok(Self::Terminate)
             }
@@ -329,7 +331,7 @@ impl<'a> FrontendView<'a> {
 
     fn decode_target_and_name(
         reader: &mut wire::WireReader<'a>,
-        message: &'static str,
+        message: error::WireMessageKind,
     ) -> Result<(TargetKind, wire::WireStr<'a>), error::WireError> {
         let kind_byte = reader.read_u8(message)?;
         let kind = TargetKind::from_byte(kind_byte)?;

@@ -12,6 +12,7 @@ mod readme {}
 pub mod choice;
 pub mod clock;
 pub mod coordinator;
+pub mod effect;
 pub mod error;
 pub mod fault;
 pub mod ids;

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use pgsim_core::{choice, clock, fault, ids, trace};
+use pgsim_core::{choice, clock, effect, fault, ids, trace};
 use pgwire_core::cancel;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -39,7 +39,8 @@ pub(super) enum LifecycleCmd {
     },
 }
 
-/// Deterministic scheduler step-turn commands scoped to a `(WorkerId, ConnectionId)`.
+/// Deterministic scheduler step-turn commands scoped to a `(WorkerId, ConnectionId)` or external
+/// effect boundary.
 pub(super) enum StepCmd {
     RequestStep {
         conn: ids::ConnectionId,
@@ -52,6 +53,11 @@ pub(super) enum StepCmd {
         worker: ids::WorkerId,
         completion: broker::StepCompletion,
         reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
+    External {
+        worker: ids::WorkerId,
+        label: trace::EffectLabel,
+        reply: oneshot::Sender<Result<effect::ExternalStepOutcome, error::ProxyError>>,
     },
 }
 
@@ -177,6 +183,12 @@ impl BrokerHandle {
         self.shutdown_rx.clone()
     }
 
+    /// Returns the broker's currently observed shutdown lifecycle signal.
+    #[must_use]
+    pub(crate) fn shutdown_signal(&self) -> broker::ShutdownSignal {
+        *self.shutdown_rx.borrow()
+    }
+
     /// Broadcasts the shutdown signal without blocking or awaiting the broker loop.
     ///
     /// Safe to invoke from synchronous [`Drop`] implementations.
@@ -206,6 +218,28 @@ impl BrokerHandle {
     ) -> Result<(), error::ProxyError> {
         self.request(|reply| {
             BrokerCmd::Lifecycle(LifecycleCmd::Checkpoint {
+                worker,
+                label,
+                reply,
+            })
+        })
+        .await?
+    }
+
+    /// Schedules a cross-service external side-effect step for `(worker, label)` and returns
+    /// whether the caller should proceed or simulate a scheduled external fault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::BrokerClosed`] if the broker stopped, or
+    /// [`error::ProxyError::Core`] if scheduling or virtual clock advancement fails.
+    pub async fn external_step(
+        &self,
+        worker: ids::WorkerId,
+        label: trace::EffectLabel,
+    ) -> Result<effect::ExternalStepOutcome, error::ProxyError> {
+        self.request(|reply| {
+            BrokerCmd::Step(StepCmd::External {
                 worker,
                 label,
                 reply,

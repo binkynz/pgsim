@@ -5,7 +5,7 @@
 use std::{collections::VecDeque, fmt, sync::Arc};
 
 use pgsim_core::{
-    choice, clock, coordinator, error as core_error, fault, ids, observer, policy, trace,
+    choice, clock, coordinator, effect, error as core_error, fault, ids, observer, policy, trace,
 };
 use pgwire_core::cancel;
 use tokio::sync::watch;
@@ -181,11 +181,12 @@ impl BrokerHealth {
     }
 }
 
-/// Grouped deterministic scheduling, fault injection, choice, and virtual-clock engines owned by
-/// [`BrokerState`].
+/// Grouped deterministic scheduling, fault injection, external-effect fault, choice, and
+/// virtual-clock engines owned by [`BrokerState`].
 struct SimEngines<P, O, F> {
     coordinator: coordinator::Coordinator<P, observer::Tee<observer::TraceRecorder, O>>,
     fault_injector: F,
+    external_faults: effect::ExternalFaultPlan,
     choice_oracle: Box<dyn choice::ChoiceOracle + Send>,
     clock: clock::SimClock,
 }
@@ -264,6 +265,9 @@ impl ClockSyncState {
             effects::SyncClockReply::StepComplete { reply } => {
                 let _ = reply.send(reply_res);
             }
+            effects::SyncClockReply::ExternalStepComplete { outcome, reply } => {
+                let _ = reply.send(reply_res.map(|()| outcome));
+            }
         }
 
         if let Some(err) = failed_err {
@@ -303,6 +307,9 @@ impl ClockSyncState {
                     let _ = reply.send(Err(err));
                 }
                 effects::SyncClockReply::StepComplete { reply } => {
+                    let _ = reply.send(Err(err));
+                }
+                effects::SyncClockReply::ExternalStepComplete { reply, .. } => {
                     let _ = reply.send(Err(err));
                 }
             }
@@ -378,6 +385,7 @@ where
     ) -> Self {
         let seed = config.seed;
         let clock = clock::SimClock::new(config.proxy.clock);
+        let external_faults = config.external_faults.clone();
         let attribution = AttributionState::from_mode(config.proxy.attribution);
         let unified_coordinator =
             coordinator.map_observer(|obs| observer::Tee::new(observer::TraceRecorder::new(), obs));
@@ -387,6 +395,7 @@ where
             engines: SimEngines {
                 coordinator: unified_coordinator,
                 fault_injector,
+                external_faults,
                 choice_oracle: Box::new(choice::SeededChoices::new(seed)),
                 clock,
             },
@@ -482,6 +491,84 @@ where
         out
     }
 
+    fn finish_dispatch_epilogue(&mut self, out: &mut Vec<effects::BrokerEffect>) {
+        if self.health.should_stop_immediately()
+            && !out.iter().any(|e| matches!(e, effects::BrokerEffect::Stop))
+        {
+            out.push(effects::BrokerEffect::Stop);
+        }
+
+        self.debug_check();
+    }
+
+    fn dispatch_step_completion(
+        &mut self,
+        now: Option<clock::SimTimestamp>,
+        reply: tokio::sync::oneshot::Sender<Result<(), error::ProxyError>>,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        match now {
+            Some(ts) => {
+                if let Some(effect) = self
+                    .clock_sync
+                    .enqueue(ts, effects::SyncClockReply::StepComplete { reply })
+                {
+                    out.push(effect);
+                }
+            }
+            None => {
+                let _ = reply.send(Ok(()));
+                if self.health.is_healthy() {
+                    self.pump_decisions(out);
+                }
+            }
+        }
+    }
+
+    fn reconcile_worker_after_conn_removed(
+        &mut self,
+        worker: ids::WorkerId,
+        conn: ids::ConnectionId,
+        was_active: bool,
+        has_remaining: bool,
+    ) -> Result<(), error::ProxyError> {
+        let is_terminating = matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Terminating)
+        );
+
+        if !has_remaining {
+            if self.take_should_finish_done(worker) {
+                return self.finish_worker_done(worker);
+            }
+
+            if is_terminating {
+                self.engines.coordinator.mark_teardown_parked(worker)?;
+                return Ok(());
+            }
+        } else if is_terminating && !self.connections.has_terminating_connections(worker) {
+            tracing::warn!(
+                worker = %worker,
+                conn = %conn,
+                "terminating connection detached while live siblings remained; exiting Terminating"
+            );
+            self.engines.coordinator.mark_teardown_parked(worker)?;
+
+            if self.connections.has_waiters(worker) {
+                self.engines.coordinator.mark_runnable(worker)?;
+            }
+
+            return Ok(());
+        }
+
+        if was_active || !has_remaining {
+            self.release_removed_step_state(worker)?;
+            self.park_if_idle(worker);
+        }
+
+        Ok(())
+    }
+
     pub(super) fn handle_cmd(&mut self, cmd: handle::BrokerCmd) -> Vec<effects::BrokerEffect> {
         let mut out = Vec::new();
 
@@ -500,13 +587,7 @@ where
             handle::BrokerCmd::Clock(sub) => self.handle_clock_cmd(sub, &mut out),
         }
 
-        if self.health.should_stop_immediately()
-            && !out.iter().any(|e| matches!(e, effects::BrokerEffect::Stop))
-        {
-            out.push(effects::BrokerEffect::Stop);
-        }
-
-        self.debug_check();
+        self.finish_dispatch_epilogue(&mut out);
 
         out
     }
@@ -556,20 +637,7 @@ where
                 snapshot,
                 reply,
             } => match self.finish_step_locks(conn, worker, step, completion, snapshot) {
-                Ok(Some(now)) => {
-                    if let Some(effect) = self
-                        .clock_sync
-                        .enqueue(now, effects::SyncClockReply::StepComplete { reply })
-                    {
-                        out.push(effect);
-                    }
-                }
-                Ok(None) => {
-                    let _ = reply.send(Ok(()));
-                    if self.health.is_healthy() {
-                        self.pump_decisions(&mut out);
-                    }
-                }
+                Ok(now) => self.dispatch_step_completion(now, reply, &mut out),
                 Err(err) => {
                     let _ = reply.send(Err(err));
                     if self.health.is_healthy() {
@@ -604,13 +672,7 @@ where
             }
         }
 
-        if self.health.should_stop_immediately()
-            && !out.iter().any(|e| matches!(e, effects::BrokerEffect::Stop))
-        {
-            out.push(effects::BrokerEffect::Stop);
-        }
-
-        self.debug_check();
+        self.finish_dispatch_epilogue(&mut out);
 
         out
     }
@@ -701,6 +763,9 @@ where
                 handle::StepCmd::RequestStep { reply, .. }
                 | handle::StepCmd::CompleteStep { reply, .. },
             ) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Step(handle::StepCmd::External { reply, .. }) => {
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
             handle::BrokerCmd::Fault(handle::FaultCmd::EvaluateSite { reply, .. }) => {
@@ -796,6 +861,13 @@ where
                 reply,
             } => {
                 self.handle_complete_step(conn, worker, completion, reply, out);
+            }
+            handle::StepCmd::External {
+                worker,
+                label,
+                reply,
+            } => {
+                self.handle_external_step(worker, label, reply, out);
             }
         }
     }
@@ -896,7 +968,7 @@ where
                 let _ = reply.send(self.do_attach_connection(worker, pid));
             }
             handle::ControlCmd::AttachUnbound { pid, reply } => {
-                let _ = reply.send(Ok(self.connections.attach_unbound(pid)));
+                let _ = reply.send(self.connections.attach_unbound(pid));
             }
             handle::ControlCmd::AttachAutoAssigned { pid, reply } => {
                 let _ = reply.send(self.do_attach_auto_assigned(pid));
@@ -973,7 +1045,7 @@ where
             _ => {}
         }
 
-        Ok(self.connections.attach(worker, pid))
+        self.connections.attach(worker, pid)
     }
 
     fn do_attach_auto_assigned(
@@ -1005,7 +1077,7 @@ where
                     next: next_opt,
                 };
                 self.ensure_worker_registered(candidate)?;
-                let conn = self.connections.attach(candidate, pid);
+                let conn = self.connections.attach(candidate, pid)?;
                 self.connections.set_worker_lifecycle(
                     candidate,
                     connections::WorkerLifecycle::AutoAssigned(auto_cfg.on_disconnect),
@@ -1095,6 +1167,37 @@ where
         self.pump_decisions(out);
     }
 
+    fn handle_external_step(
+        &mut self,
+        worker: ids::WorkerId,
+        label: trace::EffectLabel,
+        reply: connections::ExternalStepReply,
+        out: &mut Vec<effects::BrokerEffect>,
+    ) {
+        if self.is_stopping() {
+            let _ = reply.send(Err(error::ProxyError::BrokerClosed));
+            return;
+        }
+
+        if let Err(err) = self.ensure_worker_registered(worker) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+
+        self.connections
+            .enqueue_external_waiter(worker, label, reply);
+        self.connections.set_explicitly_parked(worker, false);
+
+        if matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Parked)
+        ) {
+            let _ = self.engines.coordinator.mark_runnable(worker);
+        }
+
+        self.pump_decisions(out);
+    }
+
     fn ensure_worker_registered(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
         if self.engines.coordinator.worker_state(worker).is_some() {
             return Ok(());
@@ -1171,43 +1274,7 @@ where
             } => (worker, was_active, has_remaining),
         };
 
-        if !has_remaining {
-            if self.take_should_finish_done(worker) {
-                return self.finish_worker_done(worker);
-            }
-
-            if matches!(
-                self.engines.coordinator.worker_state(worker),
-                Some(coordinator::WorkerState::Terminating)
-            ) {
-                self.engines.coordinator.mark_teardown_parked(worker)?;
-                return Ok(());
-            }
-        } else if matches!(
-            self.engines.coordinator.worker_state(worker),
-            Some(coordinator::WorkerState::Terminating)
-        ) && !self.connections.has_terminating_connections(worker)
-        {
-            tracing::warn!(
-                worker = %worker,
-                conn = %conn,
-                "terminating connection detached while live siblings remained; exiting Terminating"
-            );
-            self.engines.coordinator.mark_teardown_parked(worker)?;
-
-            if self.connections.has_waiters(worker) {
-                self.engines.coordinator.mark_runnable(worker)?;
-            }
-
-            return Ok(());
-        }
-
-        if was_active || !has_remaining {
-            self.release_removed_step_state(worker)?;
-            self.park_if_idle(worker);
-        }
-
-        Ok(())
+        self.reconcile_worker_after_conn_removed(worker, conn, was_active, has_remaining)
     }
 
     fn do_mark_done(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
@@ -1476,7 +1543,7 @@ where
         &mut self,
         pid: Option<cancel::BackendPid>,
     ) -> ids::ConnectionId {
-        self.connections.attach_unbound(pid)
+        self.connections.attach_unbound(pid).unwrap()
     }
 
     /// Clears `done_pending` and returns `true` when `worker` should transition to `Done`

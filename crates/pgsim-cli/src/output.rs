@@ -273,17 +273,6 @@ pub(crate) struct RunMetricsJson {
     pub(crate) coverage_features: usize,
 }
 
-impl RunMetricsJson {
-    /// Projects broker site, deadlock, and coverage metrics without cloning fault/choice vectors.
-    pub(crate) fn from_broker(broker: &pgsim::BrokerOutcome) -> Self {
-        Self {
-            observed_site_count: broker.observed_sites.len(),
-            deadlocks: broker.deadlocks.clone(),
-            coverage_features: broker.coverage.len(),
-        }
-    }
-}
-
 /// Full broker summary counters and recorded outcomes flattened into `replay`, `verify`, and
 /// `fuzz` DTOs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,15 +288,6 @@ pub(crate) struct RunSummaryJson {
 }
 
 impl RunSummaryJson {
-    /// Projects a [`pgsim::BrokerOutcome`] into its summary DTO.
-    pub(crate) fn from_broker(broker: &pgsim::BrokerOutcome) -> Self {
-        Self {
-            metrics: RunMetricsJson::from_broker(broker),
-            faults_fired: broker.faults_fired.clone(),
-            choices: broker.choices.clone(),
-        }
-    }
-
     /// Consumes a [`pgsim::BrokerOutcome`] into its summary DTO without cloning vectors.
     pub(crate) fn into_from_broker(broker: pgsim::BrokerOutcome) -> Self {
         Self {
@@ -322,35 +302,60 @@ impl RunSummaryJson {
     }
 }
 
+/// Shared candidate fields for reproduced shrink summaries and `pgsim shrink` payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct ShrunkCandidateJson {
+    /// Size of the initial candidate before shrinking.
+    pub(crate) initial_size: usize,
+    /// Size of the minimized candidate after shrinking.
+    pub(crate) final_size: usize,
+    /// Total number of harness evaluations executed during shrinking.
+    pub(crate) evaluations: usize,
+    /// Active worker IDs retained in the minimal reproducing scenario.
+    pub(crate) workers: Vec<ids::WorkerId>,
+    /// Scheduled faults retained in the minimal reproducing scenario.
+    pub(crate) faults: Vec<fault::ScheduledFault>,
+    /// Preemption points retained in the minimal reproducing scenario.
+    pub(crate) preemptions: Vec<shrink::PreemptionPoint>,
+    /// Choice decisions retained in the minimal reproducing scenario.
+    pub(crate) choices: Vec<choice::ChoiceDecision>,
+}
+
+/// Shared fields for non-reproduced shrink summaries and `pgsim shrink` payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct ShrunkNotReproducedJson {
+    /// Size of the initial candidate before shrinking.
+    pub(crate) initial_size: usize,
+    /// Total number of harness evaluations executed during shrinking.
+    pub(crate) evaluations: usize,
+}
+
+/// Shared failure reason, child harness diagnostics, and optional saved trace metadata flattened
+/// into failure command DTOs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct FailureTailJson {
+    /// Invariant failure message reported for the failing run.
+    pub(crate) reason: String,
+    /// Child harness stdout/stderr tails and exit code on failure.
+    #[serde(flatten)]
+    pub(crate) harness: HarnessDiagnosticsJson,
+    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
+}
+
 /// Minimized failure summary attached when `--auto-shrink` runs on a failing command result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(crate) enum ShrunkSummaryJson {
     /// The failing trace reproduced and delta debugging completed.
-    Reproduced {
-        /// Size of the initial candidate before shrinking.
-        initial_size: usize,
-        /// Size of the minimized candidate after shrinking.
-        final_size: usize,
-        /// Total number of harness evaluations executed during shrinking.
-        evaluations: usize,
-        /// Active worker IDs retained in the minimal reproducing scenario.
-        workers: Vec<ids::WorkerId>,
-        /// Scheduled faults retained in the minimal reproducing scenario.
-        faults: Vec<fault::ScheduledFault>,
-        /// Preemption points retained in the minimal reproducing scenario.
-        preemptions: Vec<shrink::PreemptionPoint>,
-        /// Choice decisions retained in the minimal reproducing scenario.
-        choices: Vec<choice::ChoiceDecision>,
-    },
+    Reproduced(ShrunkCandidateJson),
     /// The failing trace did not reproduce during auto-shrinking.
-    NotReproduced {
-        /// Size of the initial candidate before shrinking.
-        initial_size: usize,
-        /// Total number of harness evaluations executed during shrinking.
-        evaluations: usize,
-    },
+    NotReproduced(ShrunkNotReproducedJson),
 }
 
 /// Detailed metadata for the fault site that triggered a failing sweep run.
@@ -564,17 +569,12 @@ pub(crate) struct ReplayPassedData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ReplayFailedData {
-    /// Invariant failure message reported for the replayed run.
-    pub(crate) reason: String,
     /// Broker run summary for the replayed execution.
     #[serde(flatten)]
     pub(crate) summary: RunSummaryJson,
-    /// Child harness stdout/stderr tails and exit code on failure.
+    /// Shared failure reason, harness diagnostics, and saved-trace metadata.
     #[serde(flatten)]
-    pub(crate) harness: HarnessDiagnosticsJson,
-    /// Coupled path and follow-up commands for the persisted failing `.trace` v1 file.
-    #[serde(flatten)]
-    pub(crate) saved_trace: Option<SavedTraceJson>,
+    pub(crate) failure: FailureTailJson,
 }
 
 /// Tagged per-trace status and reason pairing inside [`VerifyTraceResultJson`], preventing
@@ -714,19 +714,14 @@ pub(crate) struct SweepAllPassedData {
 pub(crate) struct SweepBaselineFailedData {
     /// Number of single-fault runs executed after the baseline (always `0`).
     pub(crate) faults_tested: usize,
-    /// Invariant failure message reported for the baseline run.
-    pub(crate) reason: String,
     /// Shared site, deadlock, and coverage metrics for the baseline run.
     #[serde(flatten)]
     pub(crate) metrics: RunMetricsJson,
     /// Scheduled faults that fired during the baseline run.
     pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Child harness stdout/stderr tails and exit code on failure.
+    /// Shared failure reason, harness diagnostics, and saved-trace metadata.
     #[serde(flatten)]
-    pub(crate) harness: HarnessDiagnosticsJson,
-    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
-    #[serde(flatten)]
-    pub(crate) saved_trace: Option<SavedTraceJson>,
+    pub(crate) failure: FailureTailJson,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -738,8 +733,6 @@ pub(crate) struct SweepBaselineFailedData {
 pub(crate) struct SweepFailureFoundData {
     /// Number of single-fault runs executed up to and including this failure.
     pub(crate) faults_tested: usize,
-    /// Invariant failure message reported for the failing run.
-    pub(crate) reason: String,
     /// Single fault that triggered failure.
     pub(crate) fault: fault::ScheduledFault,
     /// Enriched details for the triggered fault site, when available.
@@ -750,12 +743,9 @@ pub(crate) struct SweepFailureFoundData {
     pub(crate) metrics: RunMetricsJson,
     /// Scheduled faults that fired during the failing run.
     pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Child harness stdout/stderr tails and exit code on failure.
+    /// Shared failure reason, harness diagnostics, and saved-trace metadata.
     #[serde(flatten)]
-    pub(crate) harness: HarnessDiagnosticsJson,
-    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
-    #[serde(flatten)]
-    pub(crate) saved_trace: Option<SavedTraceJson>,
+    pub(crate) failure: FailureTailJson,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -765,20 +755,9 @@ pub(crate) struct SweepFailureFoundData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ShrinkReproducedData {
-    /// Size of the initial candidate before shrinking.
-    pub(crate) initial_size: usize,
-    /// Size of the minimized candidate after shrinking.
-    pub(crate) final_size: usize,
-    /// Total number of harness evaluations executed during shrinking.
-    pub(crate) evaluations: usize,
-    /// Active worker IDs retained in the minimal reproducing scenario.
-    pub(crate) workers: Vec<ids::WorkerId>,
-    /// Scheduled faults retained in the minimal reproducing scenario.
-    pub(crate) faults: Vec<fault::ScheduledFault>,
-    /// Preemption points retained in the minimal reproducing scenario.
-    pub(crate) preemptions: Vec<shrink::PreemptionPoint>,
-    /// Choice decisions retained in the minimal reproducing scenario.
-    pub(crate) choices: Vec<choice::ChoiceDecision>,
+    /// Minimized candidate sizes, evaluations, and retained elements.
+    #[serde(flatten)]
+    pub(crate) candidate: ShrunkCandidateJson,
     /// Coupled path and follow-up commands for the persisted minimal `.trace` v1 file.
     #[serde(flatten)]
     pub(crate) saved_trace: Option<SavedTraceJson>,
@@ -788,10 +767,9 @@ pub(crate) struct ShrinkReproducedData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ShrinkNotReproducedData {
-    /// Size of the initial candidate before shrinking.
-    pub(crate) initial_size: usize,
-    /// Total number of harness evaluations executed during shrinking.
-    pub(crate) evaluations: usize,
+    /// Non-reproduced shrink attempt counts.
+    #[serde(flatten)]
+    pub(crate) attempt: ShrunkNotReproducedJson,
 }
 
 /// Nested `"data"` payload for `pgsim explore` when outcome is `"all_passed"`.
@@ -819,19 +797,14 @@ pub(crate) struct ExploreFailureFoundData {
     pub(crate) runs_executed: usize,
     /// Zero-based index of the failing execution.
     pub(crate) run_index: usize,
-    /// Invariant failure message reported for the failing execution.
-    pub(crate) reason: String,
     /// Choice decisions recorded during the failing execution.
     pub(crate) choices: Vec<choice::ChoiceDecision>,
     /// Shared site, deadlock, and coverage metrics for the failing execution.
     #[serde(flatten)]
     pub(crate) metrics: RunMetricsJson,
-    /// Child harness stdout/stderr tails and exit code on failure.
+    /// Shared failure reason, harness diagnostics, and saved-trace metadata.
     #[serde(flatten)]
-    pub(crate) harness: HarnessDiagnosticsJson,
-    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
-    #[serde(flatten)]
-    pub(crate) saved_trace: Option<SavedTraceJson>,
+    pub(crate) failure: FailureTailJson,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -862,19 +835,14 @@ pub(crate) struct FuzzFailureFoundData {
     pub(crate) runs_attempted: usize,
     /// Zero-based index of the failing iteration.
     pub(crate) run_index: usize,
-    /// Invariant failure message reported for the failing iteration.
-    pub(crate) reason: String,
     /// Genome that triggered the failure.
     pub(crate) input: Box<policy::coverage::EvolutionInput>,
     /// Broker run summary for the failing execution (with total coverage across runs).
     #[serde(flatten)]
     pub(crate) summary: RunSummaryJson,
-    /// Child harness stdout/stderr tails and exit code on failure.
+    /// Shared failure reason, harness diagnostics, and saved-trace metadata.
     #[serde(flatten)]
-    pub(crate) harness: HarnessDiagnosticsJson,
-    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
-    #[serde(flatten)]
-    pub(crate) saved_trace: Option<SavedTraceJson>,
+    pub(crate) failure: FailureTailJson,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -1134,7 +1102,7 @@ mod tests {
 
     #[test]
     fn shrunk_summary_round_trips_both_variants() {
-        let repro = ShrunkSummaryJson::Reproduced {
+        let repro = ShrunkSummaryJson::Reproduced(ShrunkCandidateJson {
             initial_size: 4,
             final_size: 2,
             evaluations: 6,
@@ -1146,7 +1114,7 @@ mod tests {
             }],
             preemptions: Vec::new(),
             choices: Vec::new(),
-        };
+        });
         let encoded = serde_json::to_value(&repro).unwrap();
         assert_eq!(encoded["outcome"], "reproduced");
         assert_eq!(
@@ -1154,10 +1122,10 @@ mod tests {
             repro
         );
 
-        let not_repro = ShrunkSummaryJson::NotReproduced {
+        let not_repro = ShrunkSummaryJson::NotReproduced(ShrunkNotReproducedJson {
             initial_size: 4,
             evaluations: 1,
-        };
+        });
         let encoded = serde_json::to_value(&not_repro).unwrap();
         assert_eq!(encoded["outcome"], "not_reproduced");
         assert!(encoded.get("final_size").is_none());

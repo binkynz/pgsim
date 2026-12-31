@@ -14,6 +14,7 @@ import {
   parseAttributionMode,
   parseClockDelta,
   parseExploreDivergence,
+  parseExternalFaultSpecs,
   parseExtraArgs,
   parseFaultKind,
   parseFaultPolicy,
@@ -53,6 +54,7 @@ function parseSiteKindsOption(siteKinds: readonly SiteKind[]): readonly SiteKind
 function parseBaseOptions(options: BaseRunnerOptions): {
   readonly upstreamUrl: string | undefined;
   readonly tls: ParsedTlsConfig;
+  readonly externalFaults: readonly string[];
 } {
   const upstreamUrl =
     options.upstream !== undefined
@@ -74,6 +76,10 @@ function parseBaseOptions(options: BaseRunnerOptions): {
     parseClockDelta(options.clockStepUs, "clockStepUs");
   }
   const tls = parseTlsConfig(options);
+  const externalFaults =
+    options.externalFaults !== undefined
+      ? parseExternalFaultSpecs(options.externalFaults, "externalFaults")
+      : [];
   if (options.extraArgs !== undefined) {
     parseExtraArgs(options.extraArgs, "extraArgs");
   }
@@ -81,26 +87,28 @@ function parseBaseOptions(options: BaseRunnerOptions): {
     validatePositiveTimeout(options.timeoutMs, "timeoutMs");
   }
 
-  return { upstreamUrl, tls };
+  return { upstreamUrl, tls, externalFaults };
 }
 
 function parseCommonOptions(options: CommonRunnerOptions): {
   readonly upstreamUrl: string;
   readonly tls: ParsedTlsConfig;
+  readonly externalFaults: readonly string[];
 } {
   const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
-  const { tls } = parseBaseOptions({ ...options, upstream: undefined });
+  const { tls, externalFaults } = parseBaseOptions({ ...options, upstream: undefined });
   if (options.traceOut !== undefined) {
     parseNonEmptyPath(options.traceOut, "traceOut");
   }
 
-  return { upstreamUrl, tls };
+  return { upstreamUrl, tls, externalFaults };
 }
 
 function appendBaseArgs(
   args: string[],
   upstreamUrl: string | undefined,
   tls: ParsedTlsConfig,
+  externalFaults: readonly string[],
   options: BaseRunnerOptions,
 ): void {
   if (upstreamUrl !== undefined) {
@@ -136,6 +144,9 @@ function appendBaseArgs(
   if (tls.clientTlsKey !== undefined) {
     args.push("--client-tls-key", tls.clientTlsKey);
   }
+  for (const externalFault of externalFaults) {
+    args.push("--external-fault", externalFault);
+  }
 }
 
 function appendExtraArgs(args: string[], options: BaseRunnerOptions): void {
@@ -148,9 +159,10 @@ function appendCommonArgs(
   args: string[],
   upstreamUrl: string,
   tls: ParsedTlsConfig,
+  externalFaults: readonly string[],
   options: CommonRunnerOptions,
 ): void {
-  appendBaseArgs(args, upstreamUrl, tls, options);
+  appendBaseArgs(args, upstreamUrl, tls, externalFaults, options);
   if (options.traceOut !== undefined) {
     args.push("--trace-out", options.traceOut);
   }
@@ -183,7 +195,7 @@ export function buildExploreArgs(
   options: ExploreOptions,
 ): string[] {
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseCommonOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseCommonOptions(options);
   const args: string[] = ["explore"];
 
   if (options.maxChoiceDepth !== undefined) {
@@ -213,7 +225,7 @@ export function buildExploreArgs(
     }
   }
 
-  appendCommonArgs(args, upstreamUrl, tls, options);
+  appendCommonArgs(args, upstreamUrl, tls, externalFaults, options);
   args.push("--", ...parsedCommand);
 
   return args;
@@ -224,7 +236,7 @@ export function buildSweepArgs(
   options: SweepOptions,
 ): string[] {
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseCommonOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseCommonOptions(options);
   const args: string[] = ["sweep"];
 
   if (options.seed !== undefined) {
@@ -285,7 +297,7 @@ export function buildSweepArgs(
     }
   }
 
-  appendCommonArgs(args, upstreamUrl, tls, options);
+  appendCommonArgs(args, upstreamUrl, tls, externalFaults, options);
   args.push("--", ...parsedCommand);
 
   return args;
@@ -296,7 +308,7 @@ export function buildFuzzArgs(
   options: FuzzOptions,
 ): string[] {
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseCommonOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseCommonOptions(options);
   const args: string[] = ["fuzz"];
 
   if (options.seed !== undefined) {
@@ -334,7 +346,7 @@ export function buildFuzzArgs(
     }
   }
 
-  appendCommonArgs(args, upstreamUrl, tls, options);
+  appendCommonArgs(args, upstreamUrl, tls, externalFaults, options);
   args.push("--", ...parsedCommand);
 
   return args;
@@ -351,7 +363,7 @@ export function buildShrinkArgs(
 ): string[] {
   const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseCommonOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseCommonOptions(options);
   const args: string[] = ["shrink", positionalTracePathArg(validatedTracePath)];
 
   if (options.yieldBudget !== undefined) {
@@ -361,7 +373,7 @@ export function buildShrinkArgs(
     args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
   }
 
-  appendCommonArgs(args, upstreamUrl, tls, options);
+  appendCommonArgs(args, upstreamUrl, tls, externalFaults, options);
   args.push("--", ...parsedCommand);
 
   return args;
@@ -374,7 +386,7 @@ export function buildReplayArgs(
 ): string[] {
   const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseCommonOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseCommonOptions(options);
   const args: string[] = ["replay", positionalTracePathArg(validatedTracePath)];
 
   if (options.divergence !== undefined) {
@@ -384,7 +396,7 @@ export function buildReplayArgs(
     args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
   }
 
-  appendCommonArgs(args, upstreamUrl, tls, options);
+  appendCommonArgs(args, upstreamUrl, tls, externalFaults, options);
   args.push("--", ...parsedCommand);
 
   return args;
@@ -397,7 +409,7 @@ export function buildVerifyArgs(
 ): string[] {
   const validatedTraceDir = parseNonEmptyPath(traceDir, "traceDir");
   const parsedCommand = parseNonEmptyCommand(command);
-  const { upstreamUrl, tls } = parseBaseOptions(options);
+  const { upstreamUrl, tls, externalFaults } = parseBaseOptions(options);
   const args: string[] = ["verify", positionalTracePathArg(validatedTraceDir)];
 
   if (options.divergence !== undefined) {
@@ -415,7 +427,7 @@ export function buildVerifyArgs(
     }
   }
 
-  appendBaseArgs(args, upstreamUrl, tls, options);
+  appendBaseArgs(args, upstreamUrl, tls, externalFaults, options);
   appendExtraArgs(args, options);
   args.push("--", ...parsedCommand);
 

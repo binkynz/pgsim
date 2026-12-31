@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::ExitCode, time::Instant};
 use clap::{Args, ValueEnum};
 use pgsim::{
     core::{
-        choice, clock, fault,
+        choice, clock, effect, fault,
         policy::{self, pct, scripted},
         trace,
     },
@@ -85,6 +85,7 @@ pub(crate) async fn run_trace_on_session(
     fault_policy: fault::FaultPolicy,
     divergence: DivergenceMode,
     clock_policy: clock::ClockPolicy,
+    external_faults: effect::ExternalFaultPlan,
 ) -> Result<harness::HarnessRunResult, error::CliError> {
     let workers = (!recorded.workers().is_empty()).then(|| recorded.workers().to_vec());
     let meta = harness::HarnessRunMeta {
@@ -106,6 +107,7 @@ pub(crate) async fn run_trace_on_session(
                     choice_oracle: Some(plan.choice_oracle),
                     lock_observation: plan.lock_observation,
                     clock: clock_policy,
+                    external_faults,
                 })
                 .await
         }
@@ -120,6 +122,7 @@ pub(crate) async fn run_trace_on_session(
                     choice_oracle: Some(plan.choice_oracle),
                     lock_observation: plan.lock_observation,
                     clock: clock_policy,
+                    external_faults,
                 })
                 .await
         }
@@ -248,23 +251,26 @@ impl ParsedReplayCmd {
     ) -> Result<ExitCode, error::CliError> {
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
-        let clock = server.clock.resolve_or_inherit(recorded.clock())?;
-        let tls = server.tls.resolve(&server.upstream)?;
+        let clock = server.proxy.clock.resolve_or_inherit(recorded.clock())?;
+        let tls = server.proxy.tls_resolved()?;
+        let external_faults =
+            args::resolve_external_fault_plan(&server.proxy.external_faults, Some(&recorded))?;
         let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
                 listen: server.listen,
                 rpc_listen: server.rpc_listen,
-                upstream: server.upstream,
+                upstream: server.proxy.target.upstream,
                 seed: recorded.seed(),
                 mode: policy::ExplorationMode::Scripted,
-                reset_sql: server.reset_sql,
+                reset_sql: server.proxy.reset_sql,
                 lock_observation: plan.lock_observation,
-                attribution: server.attribution.to_attribution_mode(),
+                attribution: server.proxy.attribution.to_attribution_mode(),
                 clock,
                 tls,
+                external_faults,
             },
-            setup_sql: server.setup_sql,
+            setup_sql: server.proxy.setup_sql,
             trace_out: server.trace_out,
         };
 
@@ -292,21 +298,30 @@ impl ParsedReplayCmd {
         let started = Instant::now();
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
-        let clock = server.clock.resolve_or_inherit(recorded.clock())?;
-        let tls = server.tls.resolve(&server.upstream)?;
-        let upstream = server.upstream.clone();
-        let ext_harness = harness::ExternalHarness::new(command, server.upstream)
-            .with_reset_sql(server.reset_sql)
-            .with_attribution(server.attribution.to_attribution_mode())
+        let clock = server.proxy.clock.resolve_or_inherit(recorded.clock())?;
+        let tls = server.proxy.tls_resolved()?;
+        let external_faults =
+            args::resolve_external_fault_plan(&server.proxy.external_faults, Some(&recorded))?;
+        let upstream = server.proxy.target.upstream.clone();
+        let ext_harness = harness::ExternalHarness::new(command, server.proxy.target.upstream)
+            .with_reset_sql(server.proxy.reset_sql)
+            .with_attribution(server.proxy.attribution.to_attribution_mode())
             .with_tls(tls);
 
         ext_harness
-            .run_setup_sql(server.setup_sql.as_deref())
+            .run_setup_sql(server.proxy.setup_sql.as_deref())
             .await?;
 
         let session = harness::HarnessSession::new(ext_harness);
-        let run_result =
-            run_trace_on_session(&session, &recorded, fault_policy, divergence, clock).await;
+        let run_result = run_trace_on_session(
+            &session,
+            &recorded,
+            fault_policy,
+            divergence,
+            clock,
+            external_faults,
+        )
+        .await;
 
         let run = session.finish(run_result)?;
         let snapshot = harness::LastChildSnapshot {
@@ -334,10 +349,12 @@ impl ParsedReplayCmd {
                 )?;
                 let saved_trace = output::SavedTraceJson::from_optional(written, &upstream);
                 let data = output::ReplayFailedData {
-                    reason,
                     summary: output::RunSummaryJson::into_from_broker(run.sim.broker),
-                    harness: snapshot.to_diagnostics(),
-                    saved_trace,
+                    failure: output::FailureTailJson {
+                        reason,
+                        harness: snapshot.to_diagnostics(),
+                        saved_trace,
+                    },
                 };
                 let envelope = output::CommandEnvelope::new("replay", "failed", elapsed, data);
 
@@ -384,7 +401,7 @@ mod tests {
                 let parsed = cmd.into_parsed().unwrap();
                 assert!(parsed.is_streaming());
                 assert!(matches!(parsed.mode, ReplayMode::Sidecar));
-                assert_eq!(parsed.server.reset_sql.as_deref(), Some("--"));
+                assert_eq!(parsed.server.proxy.reset_sql.as_deref(), Some("--"));
             }
             other => panic!("expected Replay command, got {other:?}"),
         }

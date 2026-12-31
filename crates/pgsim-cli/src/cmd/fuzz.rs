@@ -9,7 +9,7 @@ use pgsim::{
     fuzz,
 };
 
-use crate::{args, error, harness, output};
+use crate::{args, error, output};
 
 /// Arguments for `pgsim fuzz`.
 #[derive(Debug, Args)]
@@ -60,21 +60,8 @@ impl FuzzCmd {
         let fault_policy = self.fault_policy.to_fault_policy();
         let cfg = self.build_config(fault_policy);
         let auto_shrink = self.auto_shrink;
-        let parsed = self.harness.parse_command()?;
-        let upstream = parsed.upstream.clone();
-        let trace_out = parsed.trace_out;
-
-        let clock = parsed.clock.resolve()?;
-        let tls = parsed.tls.resolve(&parsed.upstream)?;
-        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution)
-            .with_clock(clock)
-            .with_tls(tls);
-        ext_harness
-            .run_setup_sql(parsed.setup_sql.as_deref())
-            .await?;
-        let session = harness::HarnessSession::new(ext_harness);
+        let prepared = self.harness.parse_command()?.build_session(None).await?;
+        let session = prepared.session;
         let fuzzer = fuzz::CoverageGuidedRunner::new(cfg);
 
         let result = fuzzer
@@ -90,7 +77,7 @@ impl FuzzCmd {
 
         let runs_attempted = session.runs_started();
         let fuzz_outcome = session.finish(result)?;
-        let harness_diag = session.take_failure_diagnostics();
+        let harness = session.take_failure_diagnostics();
         let (shrunk, saved_trace) = match &fuzz_outcome {
             fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
                 let auto_shrink = auto_shrink.then_some(super::shrink::AutoShrinkConfig {
@@ -101,19 +88,26 @@ impl FuzzCmd {
                     &session,
                     &outcome.broker.trace,
                     auto_shrink,
-                    trace_out.as_deref(),
-                    &upstream,
+                    prepared.trace_out.as_deref(),
+                    &prepared.upstream,
                 )
                 .await?
             }
             _ => (None, None),
         };
 
+        let ctx = super::shrink::FailureContext {
+            harness,
+            shrunk,
+            saved_trace,
+        };
+
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            (&fuzz_outcome, runs_attempted),
-            (harness_diag, shrunk, saved_trace),
+            fuzz_outcome,
+            runs_attempted,
+            ctx,
         )
     }
 
@@ -145,12 +139,9 @@ impl FuzzCmd {
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        (fuzz_outcome, runs_attempted): (&fuzz::FuzzOutcome, usize),
-        (harness, shrunk, saved_trace): (
-            output::HarnessDiagnosticsJson,
-            Option<output::ShrunkSummaryJson>,
-            Option<output::SavedTraceJson>,
-        ),
+        fuzz_outcome: fuzz::FuzzOutcome,
+        runs_attempted: usize,
+        ctx: super::shrink::FailureContext,
     ) -> Result<ExitCode, error::CliError> {
         match fuzz_outcome {
             fuzz::FuzzOutcome::AllPassed {
@@ -160,11 +151,11 @@ impl FuzzCmd {
                 ..
             } => {
                 let mut summary = output::RunSummaryJson::default();
-                summary.metrics.coverage_features = *coverage_features;
+                summary.metrics.coverage_features = coverage_features;
                 let data = output::FuzzAllPassedData {
-                    runs_executed: *runs_executed,
+                    runs_executed,
                     runs_attempted,
-                    corpus_size: *corpus_size,
+                    corpus_size,
                     summary,
                 };
                 let envelope = output::CommandEnvelope::new("fuzz", "all_passed", elapsed, data);
@@ -181,17 +172,16 @@ impl FuzzCmd {
                 coverage_features,
                 ..
             } => {
-                let mut summary = output::RunSummaryJson::from_broker(&outcome.broker);
-                summary.metrics.coverage_features = *coverage_features;
+                let mut summary = output::RunSummaryJson::into_from_broker(outcome.broker);
+                summary.metrics.coverage_features = coverage_features;
+                let (failure, shrunk) = ctx.into_parts(reason);
                 let data = output::FuzzFailureFoundData {
                     runs_executed: run_index.saturating_add(1),
                     runs_attempted,
-                    run_index: *run_index,
-                    reason: reason.clone(),
-                    input: Box::new(input.clone()),
+                    run_index,
+                    input: Box::new(input),
                     summary,
-                    harness,
-                    saved_trace,
+                    failure,
                     shrunk,
                 };
                 let envelope = output::CommandEnvelope::new("fuzz", "failure_found", elapsed, data);

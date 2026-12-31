@@ -39,6 +39,7 @@ from .runner import (
 from .sidecar import AsyncProxySidecar, ProxySidecar
 from .types import (
     AttributionMode,
+    ExternalFault,
     MAX_SIM_TIMESTAMP_MICROS,
     MIN_SIM_TIMESTAMP_MICROS,
     UpstreamTlsMode,
@@ -58,6 +59,7 @@ __all__ = [
     "EvolutionInput",
     "ExploreDivergence",
     "ExploreResult",
+    "ExternalFault",
     "FuzzResult",
     "Harness",
     "MAX_SIM_TIMESTAMP_MICROS",

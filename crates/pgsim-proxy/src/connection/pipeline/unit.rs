@@ -4,7 +4,7 @@
 use std::{collections::VecDeque, time::Duration};
 
 use pgsim_core::{fault, observer, trace};
-use pgwire_core::{backend, command_tag, frame, sqlstate};
+use pgwire_core::{backend, cancel, command_tag, frame, sqlstate};
 
 use super::super::sql_scan;
 use crate::{broker, connection::pipeline};
@@ -564,6 +564,234 @@ impl InFlightUnit {
         match self {
             Self::Client(unit) => &mut unit.wire_signals,
             Self::InternalSync { wire_signals, .. } => wire_signals,
+        }
+    }
+}
+
+/// FIFO queue of in-flight execution units and internal sync barriers awaiting `ReadyForQuery`.
+pub(super) struct UnitQueue {
+    entries: VecDeque<InFlightUnit>,
+}
+
+impl UnitQueue {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn front_mut(&mut self) -> Option<&mut InFlightUnit> {
+        self.entries.front_mut()
+    }
+
+    pub(super) fn back(&self) -> Option<&InFlightUnit> {
+        self.entries.back()
+    }
+
+    pub(super) fn push_back(&mut self, unit: InFlightUnit) {
+        self.entries.push_back(unit);
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<InFlightUnit> {
+        self.entries.pop_front()
+    }
+
+    pub(super) fn pop_back(&mut self) -> Option<InFlightUnit> {
+        self.entries.pop_back()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &InFlightUnit> {
+        self.entries.iter()
+    }
+
+    pub(super) fn extended_batch_grant(&self) -> ExtendedBatchGrant {
+        if matches!(
+            self.entries.back(),
+            Some(InFlightUnit::Client(client_unit))
+                if client_unit.protocol.is_unsynced_extended()
+                    && matches!(client_unit.step_ownership, StepOwnership::BrokerGranted)
+        ) {
+            return ExtendedBatchGrant::Held;
+        }
+
+        ExtendedBatchGrant::NotHeld
+    }
+
+    pub(super) fn armed_poll_delay(&self) -> Option<Duration> {
+        match self.entries.front() {
+            Some(InFlightUnit::Client(client_unit)) => client_unit.armed_poll_delay(),
+            Some(InFlightUnit::InternalSync { .. }) | None => None,
+        }
+    }
+
+    pub(super) fn set_poll_delay(&mut self, next_delay: Duration) {
+        if let Some(InFlightUnit::Client(client_unit)) = self.entries.front_mut() {
+            client_unit.set_poll_delay(next_delay);
+        }
+    }
+
+    pub(super) fn disarm_probe(&mut self) {
+        if let Some(InFlightUnit::Client(client_unit)) = self.entries.front_mut() {
+            client_unit.wait_probe = WaitProbe::Disarmed;
+        }
+    }
+
+    pub(super) fn record_extended_execute(
+        &mut self,
+        tx_status: backend::TransactionStatus,
+        ownership: StepOwnership,
+        wait_probe: WaitProbe,
+        sql_fingerprint: Option<trace::SqlFingerprint>,
+    ) {
+        if let Some(InFlightUnit::Client(client_unit)) = self.entries.back_mut()
+            && client_unit.protocol.is_unsynced_extended()
+        {
+            if matches!(ownership, StepOwnership::BrokerGranted) {
+                client_unit.step_ownership = StepOwnership::BrokerGranted;
+            }
+            client_unit.wait_probe = wait_probe;
+            client_unit
+                .protocol
+                .push_extended_fingerprint(sql_fingerprint);
+            return;
+        }
+
+        let client_unit = ClientUnit::new(
+            UnitProtocol::extended(UnitSyncState::Unsynced, sql_fingerprint),
+            tx_status,
+            ownership,
+            RfqDisposition::Forward,
+            wait_probe,
+        );
+        self.entries.push_back(InFlightUnit::Client(client_unit));
+    }
+
+    pub(super) fn finish_extended_sync(&mut self, tx_status: backend::TransactionStatus) {
+        if let Some(InFlightUnit::Client(client_unit)) = self.entries.back_mut()
+            && client_unit.protocol.is_unsynced_extended()
+        {
+            client_unit.protocol.mark_synced();
+            return;
+        }
+
+        self.entries.push_back(InFlightUnit::Client(ClientUnit::new(
+            UnitProtocol::extended_empty_synced(),
+            tx_status,
+            StepOwnership::Ungranted,
+            RfqDisposition::Forward,
+            WaitProbe::Disarmed,
+        )));
+    }
+
+    pub(super) fn pop_ready_for_query(
+        &mut self,
+        status: backend::TransactionStatus,
+    ) -> Option<InFlightUnit> {
+        let popped = self.entries.pop_front()?;
+
+        if let Some(next) = self.entries.front_mut() {
+            match next {
+                InFlightUnit::Client(client_unit) => {
+                    client_unit.tx.effective_status = status;
+                    client_unit.wire_signals.reset_tx_status(status);
+                }
+                InFlightUnit::InternalSync { wire_signals, .. } => {
+                    wire_signals.reset_tx_status(status);
+                }
+            }
+        }
+
+        Some(popped)
+    }
+
+    pub(super) fn buffer_or_forward(&mut self, frame: &frame::RawFrame) -> pipeline::FrameEmit {
+        if let Some(InFlightUnit::Client(client_unit)) = self.entries.front_mut() {
+            return client_unit.buffer_if_pending(frame);
+        }
+
+        pipeline::FrameEmit::Current
+    }
+
+    pub(super) fn finalize_client_unit(
+        mut client_unit: ClientUnit,
+        pid: Option<cancel::BackendPid>,
+        status: backend::TransactionStatus,
+        frame: &frame::RawFrame,
+        pre_rfq_isolation: Option<fault::IsolationLevel>,
+    ) -> pipeline::BackendOutcome {
+        let (site_kind, sql_fingerprint, site_isolation, mut pass_through_frames) =
+            client_unit.take_site_and_frames(status);
+        let tx_transition = client_unit.tx_transition(status);
+        let mut wire_signals = std::mem::take(&mut client_unit.wire_signals);
+        wire_signals.finish_at(status);
+
+        let disposition = match client_unit.step_ownership {
+            StepOwnership::BrokerGranted => {
+                pipeline::UnitDisposition::BrokerGranted(broker::StepCompletion {
+                    pid,
+                    tx_status: status,
+                    tx_transition,
+                    wire_signals,
+                    sql_fingerprint: sql_fingerprint.or(client_unit.last_sql_fingerprint),
+                })
+            }
+            StepOwnership::Ungranted => pipeline::UnitDisposition::Ungranted(wire_signals),
+        };
+
+        if let Some(kind) = site_kind {
+            if matches!(client_unit.rfq_disposition, RfqDisposition::Forward) {
+                pass_through_frames.push(frame.clone());
+            }
+
+            return pipeline::BackendOutcome::CommitSite(Box::new(pipeline::CommitSiteEvent {
+                site: pipeline::FaultSiteContext {
+                    kind,
+                    sql_fingerprint,
+                    isolation: site_isolation.or(pre_rfq_isolation),
+                },
+                pass_through_frames,
+                disposition,
+            }));
+        }
+
+        let disposition = match disposition {
+            granted @ pipeline::UnitDisposition::BrokerGranted(_) => Some(granted),
+            pipeline::UnitDisposition::Ungranted(signals) => {
+                (!signals.is_empty()).then_some(pipeline::UnitDisposition::Ungranted(signals))
+            }
+        };
+
+        let emit = match (pass_through_frames.is_empty(), client_unit.rfq_disposition) {
+            (true, RfqDisposition::Forward) => pipeline::FrameEmit::Current,
+            (true, RfqDisposition::Swallow) => pipeline::FrameEmit::None,
+            (false, RfqDisposition::Forward) => {
+                pipeline::FrameEmit::FlushThenCurrent(pass_through_frames)
+            }
+            (false, RfqDisposition::Swallow) => pipeline::FrameEmit::FlushOnly(pass_through_frames),
+        };
+
+        let drain = match client_unit.rfq_disposition {
+            RfqDisposition::Swallow => pipeline::DrainSignal::InjectedSwallowed,
+            RfqDisposition::Forward => pipeline::DrainSignal::None,
+        };
+
+        pipeline::BackendOutcome::Continue {
+            emit,
+            disposition,
+            drain,
         }
     }
 }

@@ -5,7 +5,7 @@ use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
-    core::{clock, fault, policy, policy::pct, trace},
+    core::{clock, effect, fault, policy, policy::pct, trace},
     sweep,
 };
 use pgsim_proxy::config as proxy_config;
@@ -61,9 +61,6 @@ impl SweepCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let parsed = self.harness.parse_command()?;
-        let upstream = parsed.upstream.clone();
-        let trace_out = parsed.trace_out;
         let pct_args = self.pct.resolve();
         let fault_policy = self.fault_policy.to_fault_policy();
         let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
@@ -78,17 +75,8 @@ impl SweepCmd {
         if self.include_tx_control {
             site = site.include_tx_control();
         }
-        let clock = parsed.clock.resolve()?;
-        let tls = parsed.tls.resolve(&parsed.upstream)?;
-        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution)
-            .with_clock(clock)
-            .with_tls(tls);
-        ext_harness
-            .run_setup_sql(parsed.setup_sql.as_deref())
-            .await?;
-        let session = harness::HarnessSession::new(ext_harness);
+        let prepared = self.harness.parse_command()?.build_session(None).await?;
+        let session = prepared.session;
 
         let result = if self.max_faults == Some(0) {
             Self::run_baseline_only(&session, &pct_args, fault_policy).await
@@ -120,6 +108,7 @@ impl SweepCmd {
                             &pct_args,
                             fault_plan,
                             session.clock(),
+                            session.external_faults(),
                         );
                         let session = &session;
 
@@ -135,7 +124,7 @@ impl SweepCmd {
         };
 
         let sweep_outcome = session.finish(result)?;
-        let failure_diag = session.take_failure_diagnostics();
+        let harness = session.take_failure_diagnostics();
         let failing_trace = match &sweep_outcome {
             sweep::SweepOutcome::BaselineFailed { outcome, .. }
             | sweep::SweepOutcome::FailureFound { outcome, .. } => Some(&outcome.broker.trace),
@@ -151,22 +140,21 @@ impl SweepCmd {
                     &session,
                     recorded,
                     auto_shrink,
-                    trace_out.as_deref(),
-                    &upstream,
+                    prepared.trace_out.as_deref(),
+                    &prepared.upstream,
                 )
                 .await?
             }
             None => (None, None),
         };
 
-        Self::finish_outcome(
-            formatting,
-            started.elapsed(),
-            &sweep_outcome,
-            failure_diag,
+        let ctx = super::shrink::FailureContext {
+            harness,
             shrunk,
             saved_trace,
-        )
+        };
+
+        Self::finish_outcome(formatting, started.elapsed(), sweep_outcome, ctx)
     }
 
     async fn run_baseline_only(
@@ -182,6 +170,7 @@ impl SweepCmd {
             pct_args,
             fault_plan,
             session.clock(),
+            session.external_faults(),
         );
         let baseline = session.run_spec(spec).await?;
 
@@ -206,6 +195,7 @@ impl SweepCmd {
         pct_args: &args::ResolvedPctArgs,
         fault_injector: fault::FaultPlan,
         clock: clock::ClockPolicy,
+        external_faults: effect::ExternalFaultPlan,
     ) -> harness::HarnessRunSpec<pct::Pct, fault::FaultPlan> {
         harness::HarnessRunSpec {
             meta: harness::HarnessRunMeta {
@@ -220,26 +210,26 @@ impl SweepCmd {
             choice_oracle: None,
             lock_observation: proxy_config::LockObservationMode::WaitOnly,
             clock,
+            external_faults,
         }
     }
 
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        sweep_outcome: &sweep::SweepOutcome,
-        harness: output::HarnessDiagnosticsJson,
-        shrunk: Option<output::ShrunkSummaryJson>,
-        saved_trace: Option<output::SavedTraceJson>,
+        sweep_outcome: sweep::SweepOutcome,
+        ctx: super::shrink::FailureContext,
     ) -> Result<ExitCode, error::CliError> {
         match sweep_outcome {
             sweep::SweepOutcome::AllPassed {
                 baseline,
                 faults_tested,
             } => {
+                let summary = output::RunSummaryJson::into_from_broker(baseline.broker);
                 let data = output::SweepAllPassedData {
-                    faults_tested: *faults_tested,
-                    metrics: output::RunMetricsJson::from_broker(&baseline.broker),
-                    faults_fired: baseline.broker.faults_fired.clone(),
+                    faults_tested,
+                    metrics: summary.metrics,
+                    faults_fired: summary.faults_fired,
                 };
                 let envelope = output::CommandEnvelope::new("sweep", "all_passed", elapsed, data);
 
@@ -250,13 +240,13 @@ impl SweepCmd {
             sweep::SweepOutcome::BaselineFailed {
                 outcome, reason, ..
             } => {
+                let summary = output::RunSummaryJson::into_from_broker(outcome.broker);
+                let (failure, shrunk) = ctx.into_parts(reason);
                 let data = output::SweepBaselineFailedData {
                     faults_tested: 0,
-                    reason: reason.clone(),
-                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
-                    faults_fired: outcome.broker.faults_fired.clone(),
-                    harness,
-                    saved_trace,
+                    metrics: summary.metrics,
+                    faults_fired: summary.faults_fired,
+                    failure,
                     shrunk,
                 };
                 let envelope =
@@ -273,18 +263,19 @@ impl SweepCmd {
                 faults_tested,
                 ..
             } => {
+                let triggered_fault = Some(output::TriggeredFaultJson::from_scheduled(
+                    &fault,
+                    &outcome.broker.observed_sites,
+                ));
+                let summary = output::RunSummaryJson::into_from_broker(outcome.broker);
+                let (failure, shrunk) = ctx.into_parts(reason);
                 let data = output::SweepFailureFoundData {
-                    faults_tested: *faults_tested,
-                    reason: reason.clone(),
-                    fault: fault.clone(),
-                    triggered_fault: Some(output::TriggeredFaultJson::from_scheduled(
-                        fault,
-                        &outcome.broker.observed_sites,
-                    )),
-                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
-                    faults_fired: outcome.broker.faults_fired.clone(),
-                    harness,
-                    saved_trace,
+                    faults_tested,
+                    fault,
+                    triggered_fault,
+                    metrics: summary.metrics,
+                    faults_fired: summary.faults_fired,
+                    failure,
                     shrunk,
                 };
                 let envelope =

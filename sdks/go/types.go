@@ -358,6 +358,22 @@ func (id WorkerID) String() string {
 	return strconv.FormatUint(uint64(id), 10)
 }
 
+func validateLabel(label string, sentinel error) error {
+	if len(label) == 0 {
+		return fmt.Errorf("%w: must not be empty", sentinel)
+	}
+	if len(label) > MaxCheckpointLabelBytes {
+		return fmt.Errorf("%w: exceeds %d UTF-8 bytes (%d)", sentinel, MaxCheckpointLabelBytes, len(label))
+	}
+	for i := 0; i < len(label); i++ {
+		b := label[i]
+		if b <= 0x1f || b == 0x7f {
+			return fmt.Errorf("%w: must not contain ASCII control characters", sentinel)
+		}
+	}
+	return nil
+}
+
 // CheckpointLabel is a validated non-secret developer tag (1..=128 UTF-8 bytes, no ASCII control bytes).
 type CheckpointLabel struct {
 	value string
@@ -365,17 +381,8 @@ type CheckpointLabel struct {
 
 // ParseCheckpointLabel validates and constructs a CheckpointLabel.
 func ParseCheckpointLabel(label string) (CheckpointLabel, error) {
-	if len(label) == 0 {
-		return CheckpointLabel{}, fmt.Errorf("%w: must not be empty", ErrInvalidCheckpointLabel)
-	}
-	if len(label) > MaxCheckpointLabelBytes {
-		return CheckpointLabel{}, fmt.Errorf("%w: exceeds %d UTF-8 bytes (%d)", ErrInvalidCheckpointLabel, MaxCheckpointLabelBytes, len(label))
-	}
-	for i := 0; i < len(label); i++ {
-		b := label[i]
-		if b <= 0x1f || b == 0x7f {
-			return CheckpointLabel{}, fmt.Errorf("%w: must not contain ASCII control characters", ErrInvalidCheckpointLabel)
-		}
+	if err := validateLabel(label, ErrInvalidCheckpointLabel); err != nil {
+		return CheckpointLabel{}, err
 	}
 	return CheckpointLabel{value: label}, nil
 }
@@ -385,6 +392,74 @@ func (l CheckpointLabel) String() string { return l.value }
 
 // IsZero reports whether l is the uninitialized zero value.
 func (l CheckpointLabel) IsZero() bool { return l.value == "" }
+
+// EffectLabel is a validated non-secret external side-effect label (1..=128 UTF-8 bytes, no ASCII control bytes).
+type EffectLabel struct {
+	value string
+}
+
+// ValidateEffectLabel validates label against the shared 1..=128 byte, zero ASCII control character rule.
+func ValidateEffectLabel(label string) error {
+	return validateLabel(label, ErrInvalidEffectLabel)
+}
+
+// ParseEffectLabel validates and constructs an EffectLabel.
+func ParseEffectLabel(label string) (EffectLabel, error) {
+	if err := ValidateEffectLabel(label); err != nil {
+		return EffectLabel{}, err
+	}
+	return EffectLabel{value: label}, nil
+}
+
+// String returns the validated effect label text.
+func (l EffectLabel) String() string { return l.value }
+
+// IsZero reports whether l is the uninitialized zero value.
+func (l EffectLabel) IsZero() bool { return l.value == "" }
+
+// ExternalFault identifies a fault class injectable at cross-service external side-effect boundaries.
+type ExternalFault string
+
+const (
+	// ExternalFaultTimeout indicates an external call timed out before returning a response.
+	ExternalFaultTimeout ExternalFault = "timeout"
+	// ExternalFaultUnavailable indicates an external service was unreachable or transiently unavailable.
+	ExternalFaultUnavailable ExternalFault = "unavailable"
+	// ExternalFaultAmbiguousOutcome indicates an external call may or may not have executed its side effect.
+	ExternalFaultAmbiguousOutcome ExternalFault = "ambiguous_outcome"
+)
+
+// ParseExternalFault validates raw as a snake_case ExternalFault.
+func ParseExternalFault(raw string) (ExternalFault, error) {
+	f := ExternalFault(raw)
+	if err := f.Validate(); err != nil {
+		return "", err
+	}
+	return f, nil
+}
+
+// Valid reports whether f is a recognized ExternalFault value.
+func (f ExternalFault) Valid() bool {
+	switch f {
+	case ExternalFaultTimeout,
+		ExternalFaultUnavailable,
+		ExternalFaultAmbiguousOutcome:
+		return true
+	default:
+		return false
+	}
+}
+
+// Validate returns an error if f is not a recognized ExternalFault value.
+func (f ExternalFault) Validate() error {
+	if !f.Valid() {
+		return fmt.Errorf("invalid external fault %q: expected %q, %q, or %q", f, ExternalFaultTimeout, ExternalFaultUnavailable, ExternalFaultAmbiguousOutcome)
+	}
+	return nil
+}
+
+// String returns the wire string representation of f.
+func (f ExternalFault) String() string { return string(f) }
 
 // ChoiceDomain is a validated positive choice domain size (n >= 1).
 type ChoiceDomain struct {

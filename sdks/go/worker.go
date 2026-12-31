@@ -108,6 +108,15 @@ func (w *Worker) Checkpoint(ctx context.Context, label string) error {
 	return w.rpc.Checkpoint(ctx, w.id, parsed)
 }
 
+// ExternalStep validates label and notifies the broker of a cross-service external side-effect
+// step for this worker. Returns an empty ExternalFault ("") when no fault is injected.
+func (w *Worker) ExternalStep(ctx context.Context, label string) (ExternalFault, error) {
+	if err := ValidateEffectLabel(label); err != nil {
+		return "", err
+	}
+	return w.rpc.ExternalStep(ctx, w.id, label)
+}
+
 // Parked marks this worker temporarily parked outside the database.
 func (w *Worker) Parked(ctx context.Context) error {
 	return w.rpc.Parked(ctx, w.id)

@@ -6,7 +6,7 @@ use std::{
 };
 
 use pgsim_core::{
-    choice, clock, error as core_error, fault, ids, policy, shrink as core_shrink, trace,
+    choice, clock, effect, error as core_error, fault, ids, policy, shrink as core_shrink, trace,
 };
 use pgsim_proxy::config as proxy_config;
 
@@ -103,23 +103,32 @@ where
         shrink_ctx.clock = clock::ClockPolicy::Virtual(cfg);
     }
 
+    let external_faults = recorded.to_external_fault_plan()?;
+
     shrink_with_evaluator(initial, |candidate| {
         let invariant = &invariant;
+        let external_faults = &external_faults;
         async move {
             if candidate.workers().is_empty() {
                 return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
             }
 
-            let outcome =
-                match run_shrink_candidate(scenario, seed, shrink_ctx, schedule_mode, &candidate)
-                    .await
-                {
-                    Ok(out) => out,
-                    Err(err) if err.is_choice_diverged() || err.is_schedule_diverged() => {
-                        return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
-                    }
-                    Err(err) => return Err(err),
-                };
+            let outcome = match run_shrink_candidate(
+                scenario,
+                seed,
+                shrink_ctx,
+                schedule_mode,
+                external_faults,
+                &candidate,
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(err) if err.is_choice_diverged() || err.is_schedule_diverged() => {
+                    return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
+                }
+                Err(err) => return Err(err),
+            };
 
             let candidate_trace = outcome.broker.trace.clone();
             let status = invariant(outcome).await?;
@@ -226,6 +235,7 @@ async fn run_shrink_candidate(
     seed: ids::Seed,
     shrink_ctx: super::ShrinkContext,
     schedule_mode: core_shrink::ShrinkScheduleMode,
+    external_faults: &effect::ExternalFaultPlan,
     candidate: &core_shrink::ShrinkCandidate,
 ) -> Result<sim::SimOutcome, error::SimError> {
     let (sched_policy, recorded_mode, fault_plan) =
@@ -244,6 +254,7 @@ async fn run_shrink_candidate(
         .policy(seed, sched_policy)
         .trace_mode(recorded_mode)
         .fault_injector(fault_plan)
+        .external_faults(external_faults.clone())
         .choice_oracle(oracle)
         .run()
         .await

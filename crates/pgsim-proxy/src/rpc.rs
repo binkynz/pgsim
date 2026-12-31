@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, net::SocketAddr, time::Duration};
 
-use pgsim_core::{choice, clock, coordinator, ids, trace};
+use pgsim_core::{choice, clock, coordinator, effect, ids, trace};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -30,7 +30,13 @@ const MAX_RPC_LINE_TERMINATOR_BYTES: usize = 2;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Capability flags advertised by [`RpcResponse::Hello`].
-const RPC_CAPABILITIES: [&str; 4] = ["checkpoint", "reset_sql", "replay", "clock"];
+const RPC_CAPABILITIES: [&str; 5] = [
+    "checkpoint",
+    "reset_sql",
+    "replay",
+    "clock",
+    "external_effects",
+];
 
 /// Maximum accepted NDJSON request line length on [`ControlRpcServer`] in bytes.
 ///
@@ -65,6 +71,13 @@ pub enum RpcRequest {
         worker: ids::WorkerId,
         /// Validated non-secret developer label.
         label: trace::CheckpointLabel,
+    },
+    /// Schedules a cross-service external side-effect step for `(worker, label)`.
+    ExternalStep {
+        /// Worker identifier.
+        worker: ids::WorkerId,
+        /// Validated non-secret external effect label.
+        label: trace::EffectLabel,
     },
     /// Marks a worker temporarily parked outside the database.
     Parked {
@@ -144,6 +157,12 @@ pub enum RpcResponse {
     Clock {
         /// Virtual UTC timestamp in microseconds since Unix epoch.
         now_us: clock::SimTimestamp,
+    },
+    /// Outcome returned in reply to [`RpcRequest::ExternalStep`].
+    ExternalStep {
+        /// External fault class injected at this step, or omitted when execution may proceed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fault: Option<effect::ExternalFault>,
     },
     /// Request failed with a human-readable error message.
     Error {
@@ -500,6 +519,12 @@ impl ControlRpcServer {
                 .checkpoint(worker, label)
                 .await
                 .map(|()| RpcResponse::Ok),
+            RpcRequest::ExternalStep { worker, label } => broker
+                .external_step(worker, label)
+                .await
+                .map(|outcome| RpcResponse::ExternalStep {
+                    fault: outcome.fault(),
+                }),
             RpcRequest::Parked { worker } => {
                 broker.mark_parked(worker).await.map(|()| RpcResponse::Ok)
             }
@@ -680,6 +705,33 @@ impl ControlRpcClient {
         label: trace::CheckpointLabel,
     ) -> Result<RpcResponse, error::ProxyError> {
         self.send(&RpcRequest::Checkpoint { worker, label }).await
+    }
+
+    /// Sends [`RpcRequest::ExternalStep`] and returns the broker's typed outcome.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, framing, server error responses, or unexpected response variants.
+    pub async fn external_step(
+        &mut self,
+        worker: ids::WorkerId,
+        label: trace::EffectLabel,
+    ) -> Result<effect::ExternalStepOutcome, error::ProxyError> {
+        match self
+            .send(&RpcRequest::ExternalStep { worker, label })
+            .await?
+        {
+            RpcResponse::ExternalStep { fault: None } => Ok(effect::ExternalStepOutcome::Proceed),
+            RpcResponse::ExternalStep { fault: Some(fault) } => {
+                Ok(effect::ExternalStepOutcome::InjectFault { fault })
+            }
+            RpcResponse::Error { message } => Err(error::RpcError::Server { message }.into()),
+            other => Err(error::RpcError::UnexpectedResponse {
+                expected: "external_step",
+                got: format!("{other:?}"),
+            }
+            .into()),
+        }
     }
 
     /// Sends [`RpcRequest::Parked`].
@@ -915,6 +967,81 @@ mod tests {
                 error::ProxyError::Rpc(error::RpcError::ClientClosed)
             ),
             "expected poisoned/closed client error, got: {closed_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_external_step_round_trips_and_advertises_capability() {
+        let w1 = ids::WorkerId(1);
+        let label = trace::EffectLabel::new("charge_stripe").unwrap();
+        let cfg = broker::BrokerConfig::new(
+            crate::test_support::default_proxy_config(),
+            ids::Seed(1),
+            pgsim_core::policy::ExplorationMode::Pct,
+        )
+        .with_external_faults(effect::ExternalFaultPlan::new(vec![
+            effect::ScheduledExternalFault {
+                worker: w1,
+                occurrence: ids::SiteIndex(0),
+                label: Some(label.clone()),
+                fault: effect::ExternalFault::Timeout,
+            },
+        ]));
+        let coord = coordinator::Coordinator::with_observer(
+            pgsim_core::policy::round_robin::RoundRobin::new(),
+            pgsim_core::observer::Noop,
+        );
+        let (sim_broker, handle_with_faults) = broker::SimBroker::new(
+            cfg,
+            coord,
+            pgsim_core::fault::NoFaults,
+            std::sync::Arc::new(crate::test_support::StubControl::new()),
+        );
+
+        let broker_task = tokio::spawn(sim_broker.run());
+        let server =
+            ControlRpcServer::bind("127.0.0.1:0".parse().unwrap(), handle_with_faults.clone())
+                .await
+                .unwrap();
+        let addr = server.local_addr();
+        let server_task = tokio::spawn(server.serve());
+
+        let mut client = ControlRpcClient::connect(addr).await.unwrap();
+        let RpcResponse::Hello { capabilities, .. } = client.hello(None, None).await.unwrap()
+        else {
+            panic!("expected hello response");
+        };
+        assert!(capabilities.iter().any(|c| c == "external_effects"));
+
+        let first = client.external_step(w1, label.clone()).await.unwrap();
+        assert_eq!(
+            first,
+            effect::ExternalStepOutcome::InjectFault {
+                fault: effect::ExternalFault::Timeout
+            }
+        );
+
+        let second = client.external_step(w1, label).await.unwrap();
+        assert_eq!(second, effect::ExternalStepOutcome::Proceed);
+
+        let _ = client.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+        drop(client);
+        handle_with_faults.shutdown().await.unwrap();
+        let _ = broker_task.await.unwrap().outcome.unwrap();
+
+        let proceed_json = serde_json::to_value(RpcResponse::ExternalStep { fault: None }).unwrap();
+        assert_eq!(
+            proceed_json,
+            serde_json::json!({ "status": "external_step" })
+        );
+        let fault_json = serde_json::to_value(RpcResponse::ExternalStep {
+            fault: Some(effect::ExternalFault::AmbiguousOutcome),
+        })
+        .unwrap();
+        assert_eq!(
+            fault_json,
+            serde_json::json!({ "status": "external_step", "fault": "ambiguous_outcome" })
         );
     }
 }

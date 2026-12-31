@@ -22,7 +22,10 @@ from ._protocol import (
     _validate_timeout,
 )
 from ._runner_exec import (
+    _append_external_fault_args,
     _append_tls_args,
+    _validate_external_fault_spec,
+    _validate_external_fault_specs,
     _validate_extra_args,
     _validate_fault_spec,
     _validate_fault_specs,
@@ -149,6 +152,7 @@ class SidecarConfig:
     upstream_ca_cert: str | None = None
     client_tls_cert: str | None = None
     client_tls_key: str | None = None
+    external_faults: tuple[str, ...] = ()
     setup_sql: str | None = None
     reset_sql: str | None = None
     trace_out: str | None = None
@@ -197,6 +201,12 @@ class SidecarConfig:
         object.__setattr__(self, "upstream_ca_cert", ca_cert)
         object.__setattr__(self, "client_tls_cert", client_cert)
         object.__setattr__(self, "client_tls_key", client_key)
+        if not isinstance(self.external_faults, tuple) or not all(
+            isinstance(spec, str) for spec in self.external_faults
+        ):
+            raise ValueError("external_faults must be a tuple of strings")
+        for spec in self.external_faults:
+            _validate_external_fault_spec(spec)
         if self.trace_out is not None and (
             not isinstance(self.trace_out, str) or not self.trace_out.strip()
         ):
@@ -230,6 +240,7 @@ class SidecarConfig:
         upstream_ca_cert: str | os.PathLike[str] | None = None,
         client_tls_cert: str | os.PathLike[str] | None = None,
         client_tls_key: str | os.PathLike[str] | None = None,
+        external_faults: Sequence[str] = (),
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
@@ -242,6 +253,7 @@ class SidecarConfig:
         """Build a validated :class:`SidecarConfig`, rejecting illegal cross-mode options."""
         resolved_binary = resolve_binary(binary)
         faults_tuple = tuple(_validate_fault_specs(faults))
+        external_faults_tuple = tuple(_validate_external_fault_specs(external_faults))
         extra_args_tuple = tuple(_validate_extra_args(extra_args))
         validated_trace_out = _validate_optional_trace_out(trace_out)
         parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
@@ -297,6 +309,7 @@ class SidecarConfig:
             upstream_ca_cert=ca_cert,
             client_tls_cert=client_cert,
             client_tls_key=client_key,
+            external_faults=external_faults_tuple,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
@@ -366,6 +379,7 @@ class SidecarConfig:
             client_tls_cert=self.client_tls_cert,
             client_tls_key=self.client_tls_key,
         )
+        _append_external_fault_args(cmd, self.external_faults)
         if self.setup_sql is not None:
             cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:

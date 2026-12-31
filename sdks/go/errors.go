@@ -15,6 +15,8 @@ var (
 	ErrInvalidEndpoint = errors.New("invalid postgres endpoint URL")
 	// ErrInvalidCheckpointLabel is returned when a checkpoint label violates length or character rules.
 	ErrInvalidCheckpointLabel = errors.New("invalid checkpoint label")
+	// ErrInvalidEffectLabel is returned when an external effect label violates length or character rules.
+	ErrInvalidEffectLabel = errors.New("invalid effect label")
 	// ErrInvalidChoiceDomain is returned when a choice domain length or range is invalid or overflows.
 	ErrInvalidChoiceDomain = errors.New("invalid choice domain")
 	// ErrInvalidWorkerID is returned when a worker ID string is not a valid uint32 decimal integer.

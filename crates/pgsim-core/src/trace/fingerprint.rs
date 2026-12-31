@@ -5,12 +5,35 @@ use std::{fmt, str::FromStr};
 use pgwire_core::{backend, sqlstate};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{error, ids, observer};
+use crate::{effect, error, ids, observer};
 
 /// Maximum UTF-8 byte length permitted for a [`CheckpointLabel`].
 ///
 /// Keeps redacted trace files compact while accommodating descriptive milestone names.
 pub const MAX_CHECKPOINT_LABEL_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length permitted for an [`EffectLabel`].
+///
+/// Shares the exact byte bound of [`MAX_CHECKPOINT_LABEL_BYTES`] so redacted traces stay compact.
+pub const MAX_EFFECT_LABEL_BYTES: usize = MAX_CHECKPOINT_LABEL_BYTES;
+
+/// Validates a non-empty redacted label containing no ASCII control characters and fitting within
+/// [`MAX_CHECKPOINT_LABEL_BYTES`].
+pub(crate) fn validate_redacted_label(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return Err("label must not be empty");
+    }
+
+    if value.len() > MAX_CHECKPOINT_LABEL_BYTES {
+        return Err("label exceeds maximum length of 128 bytes");
+    }
+
+    if value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("label must not contain ASCII control characters");
+    }
+
+    Ok(())
+}
 
 /// Standard 64-bit FNV-1a offset basis.
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -142,23 +165,8 @@ impl CheckpointLabel {
     pub fn new(raw: impl Into<String>) -> Result<Self, error::CoreError> {
         let value = raw.into();
 
-        if value.is_empty() {
-            return Err(error::CoreError::InvalidCheckpointLabel {
-                reason: "label must not be empty",
-            });
-        }
-
-        if value.len() > MAX_CHECKPOINT_LABEL_BYTES {
-            return Err(error::CoreError::InvalidCheckpointLabel {
-                reason: "label exceeds maximum length of 128 bytes",
-            });
-        }
-
-        if value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-            return Err(error::CoreError::InvalidCheckpointLabel {
-                reason: "label must not contain ASCII control characters",
-            });
-        }
+        validate_redacted_label(&value)
+            .map_err(|reason| error::CoreError::InvalidCheckpointLabel { reason })?;
 
         Ok(Self(value))
     }
@@ -215,19 +223,128 @@ impl schemars::JsonSchema for CheckpointLabel {
     }
 }
 
-/// Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].
+/// Validated non-secret label identifying a cross-service external side-effect boundary.
 ///
-/// Contains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL
-/// fingerprints, and blocking worker IDs — never raw SQL text or parameter values.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+/// Shares the validation contract of [`CheckpointLabel`]: non-empty content, length
+/// `<= MAX_EFFECT_LABEL_BYTES`, and zero ASCII control characters (`0x00..=0x1f`, `0x7f`). Callers
+/// must never place credentials, raw SQL text, request bodies, or parameter values in effect
+/// labels.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct EffectLabel(String);
+
+impl EffectLabel {
+    /// Validates and wraps an external effect label string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::InvalidEffectLabel`] if `raw` is empty, exceeds
+    /// [`MAX_EFFECT_LABEL_BYTES`], or contains ASCII control characters.
+    pub fn new(raw: impl Into<String>) -> Result<Self, error::CoreError> {
+        let value = raw.into();
+
+        validate_redacted_label(&value)
+            .map_err(|reason| error::CoreError::InvalidEffectLabel { reason })?;
+
+        Ok(Self(value))
+    }
+
+    /// Returns the validated effect label string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for EffectLabel {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for EffectLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for EffectLabel {
+    type Err = error::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for EffectLabel {
+    type Error = error::CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for EffectLabel {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("EffectLabel")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_EFFECT_LABEL_BYTES,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+            "description": "Non-empty external effect label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization."
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+fn require_external_effect_for_fault(schema: &mut schemars::Schema) {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "dependentRequired".to_owned(),
+            serde_json::json!({
+                "external_fault": ["external_effect"]
+            }),
+        );
+    }
+}
+
+/// External side-effect boundary metadata coupled with an optional injected fault.
+///
+/// Pairing `label` and `fault` prevents orphan external faults from being represented in Rust.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct StepMetadata {
-    /// Coarse `CommandComplete` buckets observed during this step.
+pub struct ExternalStepMeta {
+    /// Validated label identifying the crossed external side-effect boundary.
+    pub label: EffectLabel,
+    /// Optional external side-effect fault injected at this boundary step.
+    pub fault: Option<effect::ExternalFault>,
+}
+
+impl ExternalStepMeta {
+    /// Constructs external side-effect boundary metadata with an optional injected fault.
+    #[must_use]
+    pub const fn new(label: EffectLabel, fault: Option<effect::ExternalFault>) -> Self {
+        Self { label, fault }
+    }
+}
+
+/// Wire representation of [`StepMetadata`] keeping `external_effect` and `external_fault` flat in
+/// `.trace` v1 JSON while rejecting orphan `external_fault` entries on deserialization.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(transform = require_external_effect_for_fault)
+)]
+#[serde(deny_unknown_fields)]
+struct StepMetadataWire {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<observer::CommandBucket>,
-    /// Backend transaction status reported on `ReadyForQuery` at step completion.
+    commands: Vec<observer::CommandBucket>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -237,21 +354,98 @@ pub struct StepMetadata {
         feature = "schema",
         schemars(with = "Option<backend::TransactionStatus>")
     )]
-    pub tx_status: Option<backend::TransactionStatus>,
-    /// Validated SQLSTATE error observed during this step, if any.
+    tx_status: Option<backend::TransactionStatus>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "option_sqlstate_serde"
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<sqlstate::SqlState>"))]
+    sqlstate: Option<sqlstate::SqlState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sql_fingerprint: Option<SqlFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_by: Vec<ids::WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_effect: Option<EffectLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_fault: Option<effect::ExternalFault>,
+}
+
+/// Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].
+///
+/// Contains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL
+/// fingerprints, blocking worker IDs, and external effect metadata — never raw SQL text, request
+/// bodies, or parameter values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StepMetadataWire", into = "StepMetadataWire")]
+#[non_exhaustive]
+pub struct StepMetadata {
+    /// Coarse `CommandComplete` buckets observed during this step.
+    pub commands: Vec<observer::CommandBucket>,
+    /// Backend transaction status reported on `ReadyForQuery` at step completion.
+    pub tx_status: Option<backend::TransactionStatus>,
+    /// Validated SQLSTATE error observed during this step, if any.
     pub sqlstate: Option<sqlstate::SqlState>,
     /// Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_fingerprint: Option<SqlFingerprint>,
     /// Workers currently blocking this worker when the step completed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_by: Vec<ids::WorkerId>,
+    /// Optional external side-effect boundary label and injected fault.
+    pub external: Option<ExternalStepMeta>,
+}
+
+impl From<StepMetadata> for StepMetadataWire {
+    fn from(meta: StepMetadata) -> Self {
+        let (external_effect, external_fault) = match meta.external {
+            Some(ext) => (Some(ext.label), ext.fault),
+            None => (None, None),
+        };
+
+        Self {
+            commands: meta.commands,
+            tx_status: meta.tx_status,
+            sqlstate: meta.sqlstate,
+            sql_fingerprint: meta.sql_fingerprint,
+            blocked_by: meta.blocked_by,
+            external_effect,
+            external_fault,
+        }
+    }
+}
+
+impl TryFrom<StepMetadataWire> for StepMetadata {
+    type Error = error::CoreError;
+
+    fn try_from(wire: StepMetadataWire) -> Result<Self, Self::Error> {
+        let external = match (wire.external_effect, wire.external_fault) {
+            (Some(label), fault) => Some(ExternalStepMeta { label, fault }),
+            (None, None) => None,
+            (None, Some(fault)) => {
+                return Err(error::CoreError::OrphanExternalFault { fault });
+            }
+        };
+
+        Ok(Self {
+            commands: wire.commands,
+            tx_status: wire.tx_status,
+            sqlstate: wire.sqlstate,
+            sql_fingerprint: wire.sql_fingerprint,
+            blocked_by: wire.blocked_by,
+            external,
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for StepMetadata {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("StepMetadata")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        StepMetadataWire::json_schema(generator)
+    }
 }
 
 impl StepMetadata {
@@ -264,6 +458,7 @@ impl StepMetadata {
             sqlstate: None,
             sql_fingerprint: None,
             blocked_by: Vec::new(),
+            external: None,
         }
     }
 
@@ -275,6 +470,7 @@ impl StepMetadata {
             && self.sqlstate.is_none()
             && self.sql_fingerprint.is_none()
             && self.blocked_by.is_empty()
+            && self.external.is_none()
     }
 
     /// Normalizes empty metadata to `None` so emitted traces omit empty metadata objects.

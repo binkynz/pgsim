@@ -19,6 +19,8 @@ from ._protocol import (
     DoneRequest,
     ErrorEvent,
     ErrorResponse,
+    ExternalStepRequest,
+    ExternalStepResponse,
     HelloRequest,
     HelloResponse,
     JsonPrimitive,
@@ -42,6 +44,7 @@ from ._protocol import (
     encode_request_line,
     expect_choice,
     expect_clock,
+    expect_external_step,
     expect_hello,
     expect_ok,
     expect_status,
@@ -49,7 +52,7 @@ from ._protocol import (
 )
 from .errors import ControlRpcStatusCode
 from .harness import parse_active_workers
-from .rpc import validate_checkpoint_label
+from .rpc import validate_checkpoint_label, validate_effect_label
 from .sidecar import ProxyMode, ReplayMode, SidecarConfig, SidecarMode
 from .types import (
     APP_NAME_PREFIX,
@@ -61,8 +64,10 @@ from .types import (
     DEFAULT_POSTGRES_PORT,
     DivergenceMode,
     DivergenceModeInput,
+    EffectLabel,
     ExploreDivergence,
     ExploreDivergenceInput,
+    ExternalFault,
     FaultKind,
     FaultPolicy,
     FaultPolicyInput,
@@ -71,6 +76,7 @@ from .types import (
     IsolationLevel,
     ListenAddress,
     MAX_CHECKPOINT_LABEL_BYTES,
+    MAX_EFFECT_LABEL_BYTES,
     MAX_SIM_TIMESTAMP_MICROS,
     MAX_TCP_PORT,
     MAX_WORKER_ID,
@@ -115,10 +121,14 @@ __all__ = [
     "DivergenceMode",
     "DivergenceModeInput",
     "DoneRequest",
+    "EffectLabel",
     "ErrorEvent",
     "ErrorResponse",
     "ExploreDivergence",
     "ExploreDivergenceInput",
+    "ExternalFault",
+    "ExternalStepRequest",
+    "ExternalStepResponse",
     "FaultKind",
     "FaultPolicy",
     "FaultPolicyInput",
@@ -131,6 +141,7 @@ __all__ = [
     "JsonValue",
     "ListenAddress",
     "MAX_CHECKPOINT_LABEL_BYTES",
+    "MAX_EFFECT_LABEL_BYTES",
     "MAX_SIM_TIMESTAMP_MICROS",
     "MAX_STDERR_TAIL_BYTES",
     "MAX_TCP_PORT",
@@ -170,6 +181,7 @@ __all__ = [
     "encode_request_line",
     "expect_choice",
     "expect_clock",
+    "expect_external_step",
     "expect_hello",
     "expect_ok",
     "expect_status",
@@ -178,4 +190,5 @@ __all__ = [
     "parse_sidecar_event_line",
     "rewrite_endpoint_with_app_name",
     "validate_checkpoint_label",
+    "validate_effect_label",
 ]

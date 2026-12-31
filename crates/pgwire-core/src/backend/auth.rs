@@ -39,8 +39,8 @@ impl<'a> SaslMechanisms<'a> {
             if first == 0 {
                 if reader.remaining().len() != 1 {
                     return Err(error::WireError::InvalidPayload {
-                        message: "AuthenticationSASL",
-                        reason: "trailing bytes after mechanism list terminator",
+                        message: error::WireMessageKind::AuthenticationSasl,
+                        reason: error::PayloadViolation::TrailingBytesAfterTerminator,
                     });
                 }
 
@@ -140,23 +140,25 @@ pub enum Authentication<'a> {
 
 impl<'a> Authentication<'a> {
     pub(crate) fn decode(reader: &mut wire::WireReader<'a>) -> Result<Self, error::WireError> {
-        let code = reader.read_u32("Authentication")?;
+        let code = reader.read_u32(error::WireMessageKind::Authentication)?;
 
         match code {
             AUTH_OK => {
-                reader.ensure_eof("AuthenticationOk")?;
+                reader.ensure_eof(error::WireMessageKind::AuthenticationOk)?;
 
                 Ok(Self::Ok)
             }
             AUTH_CLEARTEXT_PASSWORD => {
-                reader.ensure_eof("AuthenticationCleartextPassword")?;
+                reader.ensure_eof(error::WireMessageKind::AuthenticationCleartextPassword)?;
 
                 Ok(Self::CleartextPassword)
             }
             AUTH_MD5_PASSWORD => {
-                let salt_bytes =
-                    reader.read_exact(AUTH_MD5_SALT_LEN, "AuthenticationMD5Password")?;
-                reader.ensure_eof("AuthenticationMD5Password")?;
+                let salt_bytes = reader.read_exact(
+                    AUTH_MD5_SALT_LEN,
+                    error::WireMessageKind::AuthenticationMd5Password,
+                )?;
+                reader.ensure_eof(error::WireMessageKind::AuthenticationMd5Password)?;
 
                 Ok(Self::Md5Password {
                     salt: [salt_bytes[0], salt_bytes[1], salt_bytes[2], salt_bytes[3]],

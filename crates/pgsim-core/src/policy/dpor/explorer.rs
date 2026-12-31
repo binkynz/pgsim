@@ -11,6 +11,8 @@ struct DporNode {
     done: BTreeSet<ids::WorkerId>,
     sleep_at_node: Option<dpor::SleepSet>,
     observed_access: BTreeMap<ids::WorkerId, dpor::dependence::AccessFootprint>,
+    /// Cached preemption count consumed along the path reaching this node.
+    preemptions_used: Option<u32>,
 }
 
 impl DporNode {
@@ -188,15 +190,14 @@ impl DporExplorer {
         best
     }
 
-    fn within_preemption_bound(
-        &self,
-        prefix: &[ids::WorkerId],
-        next_worker: ids::WorkerId,
-        enabled_at_prefix: &BTreeSet<ids::WorkerId>,
-    ) -> bool {
-        let Some(bound) = self.config.max_preemptions else {
-            return true;
-        };
+    fn preemptions_at(&self, prefix: &[ids::WorkerId]) -> u32 {
+        if let Some(cached) = self
+            .nodes
+            .get(prefix)
+            .and_then(|node| node.preemptions_used)
+        {
+            return cached;
+        }
 
         let mut used = 0u32;
 
@@ -217,6 +218,21 @@ impl DporExplorer {
                 used = used.saturating_add(1);
             }
         }
+
+        used
+    }
+
+    fn within_preemption_bound(
+        &self,
+        prefix: &[ids::WorkerId],
+        next_worker: ids::WorkerId,
+        enabled_at_prefix: &BTreeSet<ids::WorkerId>,
+    ) -> bool {
+        let Some(bound) = self.config.max_preemptions else {
+            return true;
+        };
+
+        let mut used = self.preemptions_at(prefix);
 
         if let Some(&prev) = prefix.last()
             && prev != next_worker
@@ -265,13 +281,23 @@ impl DporExplorer {
         let steps = trace.steps();
         let forced_prefix = trace.forced_prefix();
         let mut prefix = Vec::with_capacity(steps.len());
+        let mut used_preemptions = 0u32;
 
-        for step in steps {
+        for (idx, step) in steps.iter().enumerate() {
             let node = self.nodes.entry(prefix.clone()).or_default();
 
             node.enabled.extend(step.enabled.iter().copied());
             node.done.insert(step.worker);
             node.backtrack.insert(step.worker);
+
+            if idx > 0 {
+                let prev = steps[idx - 1].worker;
+                if prev != step.worker && node.enabled.contains(&prev) {
+                    used_preemptions = used_preemptions.saturating_add(1);
+                }
+            }
+
+            node.preemptions_used = Some(used_preemptions);
 
             match node.observed_access.get_mut(&step.worker) {
                 Some(existing) => existing.merge(&step.access),
@@ -336,54 +362,71 @@ impl DporExplorer {
         p_j: ids::WorkerId,
     ) {
         let prefix: Vec<ids::WorkerId> = steps[..i].iter().map(|s| s.worker).collect();
-        let enabled_i: BTreeSet<ids::WorkerId> = steps[i].enabled.iter().copied().collect();
         let p_i = steps[i].worker;
-        let initial_set: BTreeSet<ids::WorkerId> = enabled_i
-            .iter()
-            .copied()
-            .filter(|&q| {
-                q != p_i
-                    && (q == p_j
-                        || ((i + 1)..=j)
-                            .any(|k| steps[k].worker == q && (k == j || hb.is_ordered(k, j))))
-            })
-            .collect();
-
-        self.nodes.entry(prefix.clone()).or_default();
-
-        let (already_covered, sleep_at_i, remaining) = {
-            let Some(node) = self.nodes.get(&prefix) else {
-                return;
-            };
-            let covered = initial_set.iter().any(|&q| {
-                node.done.contains(&q)
-                    || (node.backtrack.contains(&q)
-                        && self.is_schedulable_backtrack(&prefix, node, q))
-            });
+        let (enabled_i, initial_set, sleep_at_i, remaining, done_workers, backtrack_candidates) = {
+            let node = self.nodes.entry(prefix.clone()).or_default();
+            let enabled_i: BTreeSet<ids::WorkerId> = node
+                .enabled
+                .iter()
+                .copied()
+                .chain(steps[i].enabled.iter().copied())
+                .collect();
+            let initial_set: BTreeSet<ids::WorkerId> = enabled_i
+                .iter()
+                .copied()
+                .filter(|&q| {
+                    q != p_i
+                        && (q == p_j
+                            || ((i + 1)..=j)
+                                .any(|k| steps[k].worker == q && (k == j || hb.is_ordered(k, j))))
+                })
+                .collect();
+            let done_workers = node.done.clone();
+            let backtrack_candidates: Vec<ids::WorkerId> = initial_set
+                .iter()
+                .copied()
+                .filter(|&q| node.backtrack.contains(&q) && !node.is_sleeping(q))
+                .collect();
             let remaining: Vec<_> = enabled_i
                 .iter()
                 .copied()
                 .filter(|q| !node.done.contains(q) && !node.is_sleeping(*q))
                 .collect();
+            let sleep_at_i = node
+                .sleep_at_node
+                .clone()
+                .unwrap_or_else(dpor::SleepSet::empty);
 
             (
-                covered,
-                node.sleep_at_node
-                    .clone()
-                    .unwrap_or_else(dpor::SleepSet::empty),
+                enabled_i,
+                initial_set,
+                sleep_at_i,
                 remaining,
+                done_workers,
+                backtrack_candidates,
             )
         };
+
+        let already_covered = initial_set.iter().any(|&q| done_workers.contains(&q))
+            || backtrack_candidates
+                .iter()
+                .any(|&q| self.within_preemption_bound(&prefix, q, &enabled_i));
 
         if already_covered {
             return;
         }
 
-        let preferred_in_bound = initial_set.iter().copied().find(|q| {
-            !sleep_at_i.contains(*q) && self.within_preemption_bound(&prefix, *q, &enabled_i)
-        });
+        let non_sleeping_init: Vec<ids::WorkerId> = initial_set
+            .iter()
+            .copied()
+            .filter(|q| !sleep_at_i.contains(*q))
+            .collect();
 
-        if let Some(preferred) = preferred_in_bound {
+        if let Some(preferred) = non_sleeping_init
+            .iter()
+            .copied()
+            .find(|&q| self.within_preemption_bound(&prefix, q, &enabled_i))
+        {
             if let Some(node) = self.nodes.get_mut(&prefix) {
                 node.backtrack.insert(preferred);
             }
@@ -391,35 +434,42 @@ impl DporExplorer {
             return;
         }
 
-        let fallback_candidates: Vec<ids::WorkerId> = {
-            let non_sleeping_init: Vec<_> = initial_set
-                .iter()
-                .copied()
-                .filter(|q| !sleep_at_i.contains(*q))
-                .collect();
+        self.insert_fallback_backtracks(&prefix, &enabled_i, non_sleeping_init, remaining);
+    }
 
-            if non_sleeping_init.is_empty() {
-                remaining
-            } else {
-                non_sleeping_init
+    fn insert_fallback_backtracks(
+        &mut self,
+        prefix: &[ids::WorkerId],
+        enabled_i: &BTreeSet<ids::WorkerId>,
+        non_sleeping_init: Vec<ids::WorkerId>,
+        remaining: Vec<ids::WorkerId>,
+    ) {
+        let fallback_candidates = if non_sleeping_init.is_empty() {
+            let mut inserted_direct = false;
+
+            for &candidate in &remaining {
+                if self.within_preemption_bound(prefix, candidate, enabled_i) {
+                    if let Some(node) = self.nodes.get_mut(prefix) {
+                        node.backtrack.insert(candidate);
+                    }
+
+                    inserted_direct = true;
+                }
             }
+
+            if inserted_direct {
+                return;
+            }
+
+            remaining
+        } else {
+            // Every member of `non_sleeping_init` was already checked against the preemption bound.
+            non_sleeping_init
         };
 
-        let mut inserted_direct = false;
-
-        for candidate in &fallback_candidates {
-            if self.within_preemption_bound(&prefix, *candidate, &enabled_i) {
-                if let Some(node) = self.nodes.get_mut(&prefix) {
-                    node.backtrack.insert(*candidate);
-                }
-
-                inserted_direct = true;
-            }
-        }
-
-        if !inserted_direct && self.config.max_preemptions.is_some() {
+        if self.config.max_preemptions.is_some() {
             for candidate in fallback_candidates {
-                self.add_preemption_fallback_backtrack(&prefix, candidate);
+                self.add_preemption_fallback_backtrack(prefix, candidate);
             }
         }
     }
@@ -669,6 +719,83 @@ mod tests {
         assert!(
             explorer.nodes[&Vec::new()].backtrack.contains(&w1),
             "unschedulable backtrack entry at [w0] must not suppress fallback to []"
+        );
+    }
+
+    #[test]
+    fn record_single_race_computes_uncached_preemptions_under_bound_one() {
+        let w0 = ids::WorkerId(0);
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let re_1 =
+            dpor::dependence::AccessFootprint::from_locks([dpor::dependence::RelationLock {
+                relation: dpor::dependence::RelationOid(1),
+                mode: dpor::dependence::PgLockMode::RowExclusive,
+                grant: dpor::dependence::LockGrantState::Granted,
+            }]);
+        let as_2 =
+            dpor::dependence::AccessFootprint::from_locks([dpor::dependence::RelationLock {
+                relation: dpor::dependence::RelationOid(2),
+                mode: dpor::dependence::PgLockMode::AccessShare,
+                grant: dpor::dependence::LockGrantState::Granted,
+            }]);
+
+        let cfg = dpor::DporConfig::new(std::num::NonZeroUsize::new(8).unwrap())
+            .with_max_preemptions(Some(ids::PreemptionBound(1)));
+        let mut explorer = DporExplorer::new(cfg);
+
+        // Root [] has w0, w1, and w2 enabled; w0 already ran.
+        let root = explorer.nodes.entry(Vec::new()).or_default();
+        root.enabled = BTreeSet::from([w0, w1, w2]);
+        root.done.insert(w0);
+
+        // [w0] switched to w1 (1 preemption used), with w2 enabled and schedulable fallback.
+        let at_w0 = explorer.nodes.entry(vec![w0]).or_default();
+        at_w0.enabled = BTreeSet::from([w0, w1]);
+        at_w0.done.insert(w1);
+
+        // [w0, w1] has NO cached preemptions_used (None) and switching w1 -> w2 costs a 2nd
+        // preemption (> bound 1), so backtrack w2 here must NOT suppress fallback to [].
+        let at_w0_w1 = explorer.nodes.entry(vec![w0, w1]).or_default();
+        at_w0_w1.enabled = BTreeSet::from([w1, w2]);
+        at_w0_w1.done.insert(w1);
+        at_w0_w1.backtrack.insert(w2);
+        assert!(at_w0_w1.preemptions_used.is_none());
+
+        let steps = vec![
+            dpor::DporStepRecord {
+                step: ids::StepIndex(0),
+                worker: w0,
+                enabled: coordinator::NonEmptyWorkers::new([w0, w1]).unwrap(),
+                access: as_2.clone(),
+            },
+            dpor::DporStepRecord {
+                step: ids::StepIndex(1),
+                worker: w1,
+                enabled: coordinator::NonEmptyWorkers::new([w0, w1]).unwrap(),
+                access: as_2,
+            },
+            dpor::DporStepRecord {
+                step: ids::StepIndex(2),
+                worker: w1,
+                enabled: coordinator::NonEmptyWorkers::new([w1, w2]).unwrap(),
+                access: re_1.clone(),
+            },
+            dpor::DporStepRecord {
+                step: ids::StepIndex(3),
+                worker: w2,
+                enabled: coordinator::NonEmptyWorkers::new([w2]).unwrap(),
+                access: re_1,
+            },
+        ];
+        let hb = dpor::race::HappensBefore::new(&steps);
+
+        explorer.record_single_race(&steps, &hb, 2, 3, w2);
+
+        assert!(
+            explorer.nodes[&vec![w0]].backtrack.contains(&w2)
+                || explorer.nodes[&Vec::new()].backtrack.contains(&w2),
+            "uncached preemptions_used at [w0, w1] must not falsely suppress fallback backtracking"
         );
     }
 }

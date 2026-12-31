@@ -35,6 +35,7 @@ from pgsim import (  # noqa: E402
     ControlRpcError,
     EvolutionInput,
     ExploreResult,
+    ExternalFault,
     FuzzResult,
     Harness,
     MAX_SIM_TIMESTAMP_MICROS,
@@ -86,9 +87,12 @@ from pgsim.protocol import (  # noqa: E402
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
     DivergenceMode,
     DoneRequest,
+    EffectLabel,
     ErrorEvent,
     ErrorResponse,
     ExploreDivergence,
+    ExternalStepRequest,
+    ExternalStepResponse,
     FaultKind,
     FaultPolicy,
     HarnessEnv,
@@ -98,6 +102,7 @@ from pgsim.protocol import (  # noqa: E402
     IsolationLevel,
     ListenAddress,
     MAX_CHECKPOINT_LABEL_BYTES,
+    MAX_EFFECT_LABEL_BYTES,
     MAX_SIM_TIMESTAMP_MICROS as PROTOCOL_MAX_SIM_TIMESTAMP_MICROS,
     MAX_WORKER_ID,
     MIN_SIM_TIMESTAMP_MICROS as PROTOCOL_MIN_SIM_TIMESTAMP_MICROS,
@@ -127,6 +132,7 @@ from pgsim.protocol import (  # noqa: E402
     encode_request_line,
     expect_choice,
     expect_clock,
+    expect_external_step,
     expect_hello,
     expect_ok,
     expect_status,
@@ -135,6 +141,7 @@ from pgsim.protocol import (  # noqa: E402
     parse_sidecar_event_line,
     rewrite_endpoint_with_app_name,
     validate_checkpoint_label,
+    validate_effect_label,
 )
 from pgsim import pytest_helpers  # noqa: E402
 
@@ -2981,9 +2988,11 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim.protocol as protocol_mod
         import pgsim.sidecar as sidecar_mod
 
-        self.assertEqual(len(pgsim.__all__), 43)
+        self.assertEqual(len(pgsim.__all__), 44)
         self.assertIn("AttributionMode", pgsim.__all__)
         self.assertIs(pgsim.AttributionMode, AttributionMode)
+        self.assertIn("ExternalFault", pgsim.__all__)
+        self.assertIs(pgsim.ExternalFault, ExternalFault)
         self.assertIn("UpstreamTlsMode", pgsim.__all__)
         self.assertIs(pgsim.UpstreamTlsMode, UpstreamTlsMode)
         self.assertIn("UpstreamTlsMode", sidecar_mod.__all__)
@@ -3008,6 +3017,13 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         self.assertIn("AttributionModeInput", protocol_mod.__all__)
         self.assertIn("UpstreamTlsMode", protocol_mod.__all__)
         self.assertIn("UpstreamTlsModeInput", protocol_mod.__all__)
+        self.assertIn("ExternalFault", protocol_mod.__all__)
+        self.assertIn("EffectLabel", protocol_mod.__all__)
+        self.assertIn("MAX_EFFECT_LABEL_BYTES", protocol_mod.__all__)
+        self.assertIn("ExternalStepRequest", protocol_mod.__all__)
+        self.assertIn("ExternalStepResponse", protocol_mod.__all__)
+        self.assertIn("expect_external_step", protocol_mod.__all__)
+        self.assertIn("validate_effect_label", protocol_mod.__all__)
 
         doc = json.loads((VECTORS_DIR / "cli-envelopes.json").read_text(encoding="utf-8"))
         for ev in doc["server_events"]:
@@ -6164,6 +6180,546 @@ class Wave3VirtualClockTests(unittest.TestCase):
                     ):
                         with self.assertRaises(ValueError):
                             invoke(binary="/usr/bin/pgsim", **bad_kwargs)
+                    self.assertEqual(len(recorded), before)
+
+class Wave5ExternalEffectsTests(unittest.TestCase):
+    def test_external_fault_enum_and_effect_label_validation(self) -> None:
+        self.assertEqual(ExternalFault.TIMEOUT.value, "timeout")
+        self.assertEqual(ExternalFault.UNAVAILABLE.value, "unavailable")
+        self.assertEqual(ExternalFault.AMBIGUOUS_OUTCOME.value, "ambiguous_outcome")
+        self.assertIs(ExternalFault.parse("timeout"), ExternalFault.TIMEOUT)
+        self.assertIs(ExternalFault.parse("unavailable"), ExternalFault.UNAVAILABLE)
+        self.assertIs(
+            ExternalFault.parse("ambiguous_outcome"),
+            ExternalFault.AMBIGUOUS_OUTCOME,
+        )
+        self.assertIs(
+            ExternalFault.coerce(ExternalFault.TIMEOUT), ExternalFault.TIMEOUT
+        )
+        self.assertIs(
+            ExternalFault.coerce("ambiguous_outcome"),
+            ExternalFault.AMBIGUOUS_OUTCOME,
+        )
+
+        for bad in (
+            "",
+            "TIMEOUT",
+            "ambiguous-outcome",
+            "unknown",
+            "disconnect",
+            123,
+            True,
+            None,
+        ):
+            with self.subTest(bad_fault=bad):
+                with self.assertRaises(ValueError):
+                    ExternalFault.parse(bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ExternalFault.coerce(bad)  # type: ignore[arg-type]
+
+        self.assertEqual(MAX_EFFECT_LABEL_BYTES, MAX_CHECKPOINT_LABEL_BYTES)
+        self.assertEqual(MAX_EFFECT_LABEL_BYTES, 128)
+        self.assertEqual(EffectLabel.parse("stripe:charge").value, "stripe:charge")
+        self.assertEqual(validate_effect_label("webhook_send"), "webhook_send")
+        parsed_label = EffectLabel.parse("email")
+        self.assertIs(EffectLabel.coerce(parsed_label), parsed_label)
+        self.assertEqual(EffectLabel.coerce("email"), parsed_label)
+        exact_128 = "a" * MAX_EFFECT_LABEL_BYTES
+        self.assertEqual(EffectLabel.parse(exact_128).value, exact_128)
+        exact_128_utf8 = "é" * (MAX_EFFECT_LABEL_BYTES // 2)
+        self.assertEqual(len(exact_128_utf8.encode("utf-8")), MAX_EFFECT_LABEL_BYTES)
+        self.assertEqual(EffectLabel.parse(exact_128_utf8).value, exact_128_utf8)
+
+        overflow_utf8 = "é" * (MAX_EFFECT_LABEL_BYTES // 2 + 1)
+        for bad_label in (
+            "",
+            "a\x00b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\x1fb",
+            "a\x7fb",
+            "x" * (MAX_EFFECT_LABEL_BYTES + 1),
+            overflow_utf8,
+            123,
+            b"bytes",
+            None,
+        ):
+            with self.subTest(bad_label=bad_label):
+                with self.assertRaises(ValueError):
+                    EffectLabel.parse(bad_label)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    validate_effect_label(bad_label)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    CheckpointLabel.parse(bad_label)  # type: ignore[arg-type]
+
+    def test_external_step_framing_decoding_and_expect(self) -> None:
+        encoded = encode_request_line(
+            ExternalStepRequest(worker=WorkerId(3), label=EffectLabel("pay_api"))
+        )
+        self.assertEqual(
+            json.loads(encoded.decode("utf-8")),
+            {"op": "external_step", "worker": 3, "label": "pay_api"},
+        )
+        self.assertTrue(encoded.endswith(b"\n"))
+
+        resp_omitted = decode_response_line(
+            b'{"status":"external_step"}\n', DEFAULT_MAX_LINE_BYTES
+        )
+        self.assertEqual(resp_omitted, ExternalStepResponse(fault=None))
+        self.assertIsNone(expect_external_step(resp_omitted))
+
+        resp_null = decode_response_line(
+            b'{"status":"external_step","fault":null}\n', DEFAULT_MAX_LINE_BYTES
+        )
+        self.assertEqual(resp_null, ExternalStepResponse(fault=None))
+        self.assertIsNone(expect_external_step(resp_null))
+
+        for fault in ExternalFault:
+            with self.subTest(fault=fault):
+                line = json.dumps(
+                    {"status": "external_step", "fault": fault.value}
+                ).encode("utf-8") + b"\n"
+                decoded = decode_response_line(line, DEFAULT_MAX_LINE_BYTES)
+                self.assertEqual(decoded, ExternalStepResponse(fault=fault))
+                self.assertIs(expect_external_step(decoded), fault)
+
+        for bad_payload in (
+            {"status": "external_step", "extra": 1},
+            {"status": "external_step", "fault": "timeout", "extra": "x"},
+            {"status": "external_step", "fault": "bogus"},
+            {"status": "external_step", "fault": "TIMEOUT"},
+            {"status": "external_step", "fault": 123},
+            {"status": "external_step", "fault": True},
+            {"status": "external_step", "fault": ["timeout"]},
+            {"status": "external_step", "fault": {"kind": "timeout"}},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                raw = (json.dumps(bad_payload) + "\n").encode("utf-8")
+                with self.assertRaises(ControlRpcError):
+                    decode_response_line(raw, DEFAULT_MAX_LINE_BYTES)
+
+        with self.assertRaises(ValueError):
+            ExternalStepResponse(fault="timeout")  # type: ignore[arg-type]
+
+        with self.assertRaises(ControlRpcError) as err_ctx:
+            expect_external_step(ErrorResponse(message="unknown worker"))
+        self.assertEqual(err_ctx.exception.status_code, "error")
+        self.assertIn("unknown worker", str(err_ctx.exception))
+
+        with self.assertRaises(ControlRpcError) as mismatch_ctx:
+            expect_external_step(OkResponse())
+        self.assertEqual(mismatch_ctx.exception.status_code, "unexpected_status")
+
+    def test_external_step_sync_and_async_clients_and_workers(self) -> None:
+        responses: list[dict[str, Any]] = [
+            {"status": "external_step"},
+            {"status": "external_step", "fault": "timeout"},
+            {"status": "external_step", "fault": "unavailable"},
+            {"status": "external_step", "fault": "ambiguous_outcome"},
+            {"status": "external_step", "fault": None},
+            {"status": "error", "message": "worker not registered"},
+        ]
+        idx = 0
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            nonlocal idx
+            if req["op"] == "external_step":
+                resp = responses[idx]
+                idx += 1
+                return resp
+            return {"status": "ok"}
+
+        with _MockRpcServer(handler) as server:
+            with ControlRpcClient.from_addr(server.addr) as rpc:
+                worker = Worker(7, rpc, proxy_addr="127.0.0.1:6432")
+                self.assertIsNone(rpc.external_step(7, "step_0"))
+                self.assertIs(
+                    rpc.external_step(WorkerId(7), EffectLabel("step_1")),
+                    ExternalFault.TIMEOUT,
+                )
+                self.assertIs(
+                    worker.external_step("step_2"), ExternalFault.UNAVAILABLE
+                )
+                self.assertIs(
+                    worker.external_step(EffectLabel("step_3")),
+                    ExternalFault.AMBIGUOUS_OUTCOME,
+                )
+                self.assertIsNone(worker.external_step("step_4"))
+
+                sent_before = len(server.requests)
+                with self.assertRaises(ValueError):
+                    rpc.external_step(7, "")
+                with self.assertRaises(ValueError):
+                    worker.external_step("bad\nlabel")
+                self.assertEqual(len(server.requests), sent_before)
+
+                with self.assertRaises(ControlRpcError) as err_ctx:
+                    worker.external_step("step_5")
+                self.assertEqual(err_ctx.exception.status_code, "error")
+                self.assertIn("worker not registered", str(err_ctx.exception))
+
+        self.assertEqual(
+            server.requests,
+            [
+                {"op": "external_step", "worker": 7, "label": "step_0"},
+                {"op": "external_step", "worker": 7, "label": "step_1"},
+                {"op": "external_step", "worker": 7, "label": "step_2"},
+                {"op": "external_step", "worker": 7, "label": "step_3"},
+                {"op": "external_step", "worker": 7, "label": "step_4"},
+                {"op": "external_step", "worker": 7, "label": "step_5"},
+            ],
+        )
+
+        idx = 0
+        async def _run_async() -> None:
+            async with await AsyncControlRpcClient.from_addr(server.addr) as rpc:
+                worker = AsyncWorker(9, rpc, proxy_addr="127.0.0.1:6432")
+                self.assertIsNone(await rpc.external_step(9, "a_0"))
+                self.assertIs(
+                    await rpc.external_step(WorkerId(9), EffectLabel("a_1")),
+                    ExternalFault.TIMEOUT,
+                )
+                self.assertIs(
+                    await worker.external_step("a_2"), ExternalFault.UNAVAILABLE
+                )
+                self.assertIs(
+                    await worker.external_step(EffectLabel("a_3")),
+                    ExternalFault.AMBIGUOUS_OUTCOME,
+                )
+                self.assertIsNone(await worker.external_step("a_4"))
+
+                sent_before = len(server.requests)
+                with self.assertRaises(ValueError):
+                    await rpc.external_step(9, "")
+                with self.assertRaises(ValueError):
+                    await worker.external_step("x" * (MAX_EFFECT_LABEL_BYTES + 1))
+                self.assertEqual(len(server.requests), sent_before)
+
+                with self.assertRaises(ControlRpcError) as err_ctx:
+                    await worker.external_step("a_5")
+                self.assertIn("worker not registered", str(err_ctx.exception))
+
+        with _MockRpcServer(handler) as server:
+            asyncio.run(_run_async())
+
+        self.assertEqual(
+            server.requests,
+            [
+                {"op": "external_step", "worker": 9, "label": "a_0"},
+                {"op": "external_step", "worker": 9, "label": "a_1"},
+                {"op": "external_step", "worker": 9, "label": "a_2"},
+                {"op": "external_step", "worker": 9, "label": "a_3"},
+                {"op": "external_step", "worker": 9, "label": "a_4"},
+                {"op": "external_step", "worker": 9, "label": "a_5"},
+            ],
+        )
+
+    def test_sidecar_and_wrappers_emit_and_validate_external_faults(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        ep = PostgresEndpoint.parse(upstream)
+        specs = ("1:0:timeout", "w2:stripe:1:ambiguous_outcome")
+
+        def _extract_repeated_flag(argv: Sequence[str], flag: str) -> list[str]:
+            return [argv[i + 1] for i, tok in enumerate(argv) if tok == flag]
+
+        default_cfg = SidecarConfig.create(upstream, binary="/usr/bin/pgsim")
+        self.assertEqual(default_cfg.external_faults, ())
+        self.assertNotIn("--external-fault", default_cfg.build_command())
+
+        proxy_cfg = SidecarConfig.create(
+            upstream, binary="/usr/bin/pgsim", external_faults=list(specs)
+        )
+        self.assertEqual(proxy_cfg.external_faults, specs)
+        self.assertEqual(
+            _extract_repeated_flag(proxy_cfg.build_command(), "--external-fault"),
+            list(specs),
+        )
+
+        replay_cfg = SidecarConfig.create(
+            upstream,
+            binary="/usr/bin/pgsim",
+            replay_trace="/tmp/in.trace",
+            external_faults=specs,
+        )
+        self.assertEqual(replay_cfg.external_faults, specs)
+        self.assertEqual(
+            _extract_repeated_flag(replay_cfg.build_command(), "--external-fault"),
+            list(specs),
+        )
+
+        # Direct SidecarConfig validation.
+        with self.assertRaises(ValueError):
+            SidecarConfig(
+                upstream=ep,
+                binary="/usr/bin/pgsim",
+                external_faults=("-1:0:timeout",),
+            )
+        with self.assertRaises(ValueError):
+            SidecarConfig(
+                upstream=ep,
+                binary="/usr/bin/pgsim",
+                external_faults=("",),
+            )
+        with self.assertRaises(ValueError):
+            SidecarConfig(
+                upstream=ep,
+                binary="/usr/bin/pgsim",
+                external_faults="1:0:timeout",  # type: ignore[arg-type]
+            )
+
+        for bad_faults, exc_type in (
+            ("1:0:timeout", TypeError),
+            (b"1:0:timeout", TypeError),
+            ([123], TypeError),
+            ([""], ValueError),
+            (["   \t"], ValueError),
+            (["-1:0:timeout"], ValueError),
+            (["--external-fault"], ValueError),
+        ):
+            with self.subTest(bad_faults=bad_faults):
+                with self.assertRaises(exc_type):
+                    SidecarConfig.create(
+                        upstream,
+                        binary="/usr/bin/pgsim",
+                        external_faults=bad_faults,  # type: ignore[arg-type]
+                    )
+
+        sync_sc = ProxySidecar(
+            upstream, binary="/usr/bin/pgsim", external_faults=specs
+        )
+        self.assertEqual(
+            _extract_repeated_flag(
+                sync_sc.config.build_command(), "--external-fault"
+            ),
+            list(specs),
+        )
+
+        replay_sc = ProxySidecar.replay(
+            "/tmp/in.trace",
+            upstream=upstream,
+            binary="/usr/bin/pgsim",
+            external_faults=specs,
+        )
+        self.assertEqual(
+            _extract_repeated_flag(
+                replay_sc.config.build_command(), "--external-fault"
+            ),
+            list(specs),
+        )
+
+        captured_configs: list[SidecarConfig] = []
+
+        async def _fake_from_config(cls: Any, config: SidecarConfig) -> str:
+            captured_configs.append(config)
+            return "started"
+
+        with patch.object(
+            AsyncProxySidecar, "from_config", classmethod(_fake_from_config)
+        ):
+            asyncio.run(
+                AsyncProxySidecar.start(
+                    upstream, binary="/usr/bin/pgsim", external_faults=specs
+                )
+            )
+            asyncio.run(
+                AsyncProxySidecar.replay(
+                    "/tmp/in.trace",
+                    upstream=upstream,
+                    binary="/usr/bin/pgsim",
+                    external_faults=("0:0:unavailable",),
+                )
+            )
+        self.assertEqual(captured_configs[0].external_faults, specs)
+        self.assertEqual(captured_configs[1].external_faults, ("0:0:unavailable",))
+
+        self.assertIn("external_faults", pytest_helpers.VerifyOptions.__annotations__)
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeSidecar:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                captured_kwargs.append(kwargs)
+
+            def __enter__(self) -> _FakeSidecar:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        with patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar):
+            with pytest_helpers.pgsim_sidecar(upstream, external_faults=specs):
+                pass
+        self.assertEqual(captured_kwargs[-1]["external_faults"], specs)
+
+        fake_pytest = types.ModuleType("pytest")
+
+        def _fake_fixture(*, scope: str = "function") -> Callable[[Any], Any]:
+            def _wrap(fn: Any) -> Any:
+                return fn
+
+            return _wrap
+
+        fake_pytest.fixture = _fake_fixture  # type: ignore[attr-defined]
+        with (
+            patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar),
+            patch.object(
+                pytest_helpers.importlib, "import_module", return_value=fake_pytest
+            ),
+        ):
+            fixture_fn = pytest_helpers.make_sidecar_fixture(
+                upstream, external_faults=("2:1:timeout",)
+            )
+            gen = fixture_fn()
+            next(gen)
+            with self.assertRaises(StopIteration):
+                next(gen)
+        self.assertEqual(captured_kwargs[-1]["external_faults"], ("2:1:timeout",))
+
+    def test_all_runners_emit_and_validate_external_fault_flags(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        specs = ("1:0:timeout", "w2:stripe:1:ambiguous_outcome")
+        envelopes: dict[str, dict[str, Any]] = {
+            "explore": {
+                "schema_version": 1,
+                "command": "explore",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "choices": [],
+                    "observed_site_count": 0,
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "sweep": {
+                "schema_version": 1,
+                "command": "sweep",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "faults_tested": 0,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "fuzz": {
+                "schema_version": 1,
+                "command": "fuzz",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "runs_attempted": 1,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "shrink": {
+                "schema_version": 1,
+                "command": "shrink",
+                "outcome": "reproduced",
+                "duration_ms": 1,
+                "data": {
+                    "initial_size": 1,
+                    "final_size": 1,
+                    "evaluations": 1,
+                    "workers": [],
+                    "faults": [],
+                    "preemptions": [],
+                    "choices": [],
+                },
+            },
+            "replay": {
+                "schema_version": 1,
+                "command": "replay",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "verify": {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "traces_replayed": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "results": [],
+                },
+            },
+        }
+
+        calls: list[tuple[str, Callable[..., Any]]] = [
+            ("explore", lambda **kw: explore(["app"], upstream=upstream, **kw)),
+            ("sweep", lambda **kw: sweep(["app"], upstream=upstream, **kw)),
+            ("fuzz", lambda **kw: fuzz(["app"], upstream=upstream, **kw)),
+            (
+                "shrink",
+                lambda **kw: shrink("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "replay",
+                lambda **kw: replay("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "verify",
+                lambda **kw: verify("/tmp/traces", ["app"], upstream=upstream, **kw),
+            ),
+        ]
+
+        for name, invoke in calls:
+            recorded: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, dict[str, Any], str]:
+                recorded.append(list(cmd))
+                return 0, envelopes[name], ""
+
+            with self.subTest(runner=name):
+                with patch("pgsim.runner._run_cli_json", side_effect=_fake_run):
+                    res_none = invoke(binary="/usr/bin/pgsim")
+                    self.assertTrue(res_none.ok)
+                    self.assertNotIn("--external-fault", recorded[-1])
+
+                    res_some = invoke(
+                        binary="/usr/bin/pgsim",
+                        external_faults=specs,
+                    )
+                    self.assertTrue(res_some.ok)
+                    cmd = recorded[-1]
+                    emitted = [
+                        cmd[i + 1]
+                        for i, tok in enumerate(cmd)
+                        if tok == "--external-fault"
+                    ]
+                    self.assertEqual(emitted, list(specs))
+
+                    before = len(recorded)
+                    for bad_faults, exc_type in (
+                        ("1:0:timeout", TypeError),
+                        ([123], TypeError),
+                        ([""], ValueError),
+                        (["  "], ValueError),
+                        (["-1:0:timeout"], ValueError),
+                    ):
+                        with self.assertRaises(exc_type):
+                            invoke(
+                                binary="/usr/bin/pgsim",
+                                external_faults=bad_faults,
+                            )
                     self.assertEqual(len(recorded), before)
 
 

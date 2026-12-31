@@ -163,6 +163,20 @@ impl RunLedger {
         (effective, next_locks)
     }
 
+    /// Appends the access footprint produced by a scheduled external side-effect step.
+    pub(super) fn record_external_step_access(
+        &mut self,
+        step: ids::StepIndex,
+        worker: ids::WorkerId,
+        access: dependence::AccessFootprint,
+    ) {
+        self.step_accesses.push(dependence::StepAccessRecord {
+            step,
+            worker,
+            access,
+        });
+    }
+
     fn merge_step_locks(
         in_tx: bool,
         tx_transition: broker::StepTxTransition,

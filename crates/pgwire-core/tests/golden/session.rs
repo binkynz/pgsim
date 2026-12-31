@@ -220,8 +220,8 @@ fn sync_cap_phase_guards_and_terminal_states() {
     assert_eq!(
         sess.on_backend(&backend::BackendView::PortalSuspended),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "PortalSuspended",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::PortalSuspended,
         })
     );
     assert_eq!(
@@ -229,8 +229,8 @@ fn sync_cap_phase_guards_and_terminal_states() {
             backend::CopyResponse::new(backend::CopyFormat::Binary, &[]).unwrap()
         )),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "CopyBothResponse",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::CopyBothResponse,
         })
     );
 
@@ -250,8 +250,8 @@ fn sync_cap_phase_guards_and_terminal_states() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Sync),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Terminated",
-            event: "FrontendMessage",
+            phase: error::ProtocolPhase::Terminated,
+            event: error::ProtocolEvent::Sync,
         })
     );
     assert_eq!(
@@ -259,8 +259,8 @@ fn sync_cap_phase_guards_and_terminal_states() {
             status: backend::TransactionStatus::Idle,
         }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Terminated",
-            event: "BackendMessage",
+            phase: error::ProtocolPhase::Terminated,
+            event: error::ProtocolEvent::ReadyForQuery,
         })
     );
 
@@ -287,8 +287,8 @@ fn session_rejects_auth_messages() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Password { data: b"x" }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "Password",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::Password,
         })
     );
     assert_eq!(
@@ -296,8 +296,8 @@ fn session_rejects_auth_messages() {
             backend::Authentication::Ok,
         )),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "Authentication",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::Authentication,
         })
     );
 
@@ -312,8 +312,8 @@ fn session_rejects_auth_messages() {
     assert_eq!(
         sess.on_backend(&backend::BackendView::BackendKeyData(bk)),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "BackendKeyData",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::BackendKeyData,
         })
     );
 }
@@ -500,8 +500,8 @@ fn query_rejected_during_unsynced_copy_and_portal_suspended() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Query { sql: empty }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "ExtendedPipeline",
-            event: "Query",
+            phase: error::ProtocolPhase::ExtendedPipeline,
+            event: error::ProtocolEvent::Query,
         })
     );
 
@@ -510,16 +510,16 @@ fn query_rejected_during_unsynced_copy_and_portal_suspended() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Query { sql: empty }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "ExtendedCopyIn",
-            event: "Query",
+            phase: error::ProtocolPhase::ExtendedCopyIn,
+            event: error::ProtocolEvent::Query,
         })
     );
     sess.step_be(&err_view);
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Query { sql: empty }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "ExtendedCopyInAborted",
-            event: "Query",
+            phase: error::ProtocolPhase::ExtendedCopyInAborted,
+            event: error::ProtocolEvent::Query,
         })
     );
 
@@ -530,8 +530,8 @@ fn query_rejected_during_unsynced_copy_and_portal_suspended() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Query { sql: empty }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "SimpleCopyOut",
-            event: "Query",
+            phase: error::ProtocolPhase::SimpleCopyOut,
+            event: error::ProtocolEvent::Query,
         })
     );
 
@@ -546,8 +546,8 @@ fn query_rejected_during_unsynced_copy_and_portal_suspended() {
     assert_eq!(
         sess.on_frontend(&frontend::FrontendView::Query { sql: empty }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "PortalSuspended",
-            event: "Query",
+            phase: error::ProtocolPhase::PortalSuspended,
+            event: error::ProtocolEvent::Query,
         })
     );
 }
@@ -602,8 +602,8 @@ fn unsolicited_ready_for_query_returns_invalid_protocol_state() {
             status: backend::TransactionStatus::Idle,
         }),
         Err(error::WireError::InvalidProtocolState {
-            phase: "Idle",
-            event: "ReadyForQuery",
+            phase: error::ProtocolPhase::Idle,
+            event: error::ProtocolEvent::ReadyForQuery,
         })
     );
 }

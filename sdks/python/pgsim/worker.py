@@ -10,6 +10,8 @@ from .types import (
     APP_NAME_PREFIX,
     CheckpointLabel,
     ChoiceDomain,
+    EffectLabel,
+    ExternalFault,
     HostPort,
     PostgresEndpoint,
     VIRTUAL_CLOCK_SEARCH_PATH_SQL,
@@ -170,6 +172,10 @@ class Worker(_BaseWorker):
         """Record a validated non-secret developer checkpoint for this worker."""
         self._rpc.checkpoint(self._id, label)
 
+    def external_step(self, label: EffectLabel | str) -> ExternalFault | None:
+        """Schedule a cross-service external side-effect step for this worker and ``label``."""
+        return self._rpc.external_step(self._id, label)
+
     def parked(self) -> None:
         """Mark this worker temporarily parked outside the database."""
         self._rpc.parked(self._id)
@@ -234,6 +240,10 @@ class AsyncWorker(_BaseWorker):
     async def checkpoint(self, label: CheckpointLabel | str) -> None:
         """Record a validated non-secret developer checkpoint for this worker."""
         await self._rpc.checkpoint(self._id, label)
+
+    async def external_step(self, label: EffectLabel | str) -> ExternalFault | None:
+        """Schedule a cross-service external side-effect step for this worker and ``label``."""
+        return await self._rpc.external_step(self._id, label)
 
     async def parked(self) -> None:
         """Mark this worker temporarily parked outside the database."""

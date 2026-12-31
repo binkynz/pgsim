@@ -757,16 +757,19 @@ fn clone_fatal_preserves_teardown_and_drain_variants() {
     ));
     assert!(cloned_drain.is_fatal_teardown());
 
-    let teardown = Arc::new(error::ProxyError::TeardownFailed {
-        detail: "boom".to_owned(),
-        source: Some(inner),
+    const SAMPLE_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+    let timeout_err = Arc::new(error::ProxyError::TeardownTimeout {
+        pid: cancel::BackendPid(42),
+        timeout: SAMPLE_TEARDOWN_TIMEOUT,
     });
-    let cloned_teardown = error::ProxyError::clone_fatal(&teardown);
+    let cloned_timeout = error::ProxyError::clone_fatal(&timeout_err);
     assert!(matches!(
-        cloned_teardown,
-        error::ProxyError::TeardownFailed { .. }
+        cloned_timeout,
+        error::ProxyError::TeardownTimeout { .. }
     ));
-    assert!(cloned_teardown.is_fatal_teardown());
+    assert!(cloned_timeout.is_fatal_teardown());
+    let _ = inner;
 }
 
 #[tokio::test]
@@ -2545,4 +2548,221 @@ async fn done_pending_completes_and_releases_locks_when_last_conn_rebinds_unboun
         Some(coordinator::WorkerState::Done)
     );
     auto_state.assert_invariants();
+}
+
+#[tokio::test]
+async fn detach_and_terminate_db_conn_preserve_pending_external_waiter() {
+    let (_shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let label = trace::EffectLabel::new("charge_stripe").unwrap();
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(5),
+        policy::ExplorationMode::Pct,
+    )
+    .with_external_faults(pgsim_core::effect::ExternalFaultPlan::new(vec![
+        pgsim_core::effect::ScheduledExternalFault {
+            worker: ids::WorkerId(1),
+            occurrence: ids::SiteIndex(0),
+            label: Some(label.clone()),
+            fault: pgsim_core::effect::ExternalFault::AmbiguousOutcome,
+        },
+    ]));
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, _shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let c1 = state.test_attach(w1, Some(cancel::BackendPid(5001)));
+    let c2 = state.test_attach(w2, Some(cancel::BackendPid(5002)));
+
+    // Keep w2 actively holding a step so w1's DB and External waiters stay queued behind it.
+    let (w2_tx, w2_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c2, w2, Some(cancel::BackendPid(5002)), w2_tx);
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(
+        handle::LifecycleCmd::Unparked {
+            worker: w2,
+            reply: oneshot::channel().0,
+        },
+    ));
+    let _ = state.test_pump();
+    assert!(w2_rx.await.unwrap().is_ok());
+
+    let (db_tx, mut db_rx) = oneshot::channel();
+    let (ext_tx, ext_rx) = oneshot::channel();
+
+    // Enqueue a DB waiter followed by an External waiter on w1.
+    state.test_enqueue_waiter(c1, w1, Some(cancel::BackendPid(5001)), db_tx);
+    let emitted = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::External {
+        worker: w1,
+        label,
+        reply: ext_tx,
+    }));
+    assert!(emitted.is_empty());
+
+    // Detach c1: ONLY the queued Database waiter must be cancelled; External must stay queued.
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::DetachConnection {
+            conn: c1,
+            reply: oneshot::channel().0,
+        },
+    ));
+    assert!(matches!(
+        db_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+
+    // Complete w2's step so the broker dispatches w1's surviving External waiter.
+    let (complete_tx, complete_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c2,
+        worker: w2,
+        completion: idle_completion(Some(cancel::BackendPid(5002))),
+        reply: complete_tx,
+    }));
+    complete_rx.await.unwrap().unwrap();
+
+    let outcome = ext_rx
+        .await
+        .expect("external waiter must not be dropped when DB conn detaches")
+        .expect("external step must succeed");
+    assert_eq!(
+        outcome,
+        pgsim_core::effect::ExternalStepOutcome::InjectFault {
+            fault: pgsim_core::effect::ExternalFault::AmbiguousOutcome
+        }
+    );
+    state.assert_invariants();
+}
+
+#[tokio::test]
+async fn closed_external_and_database_waiters_park_worker_instead_of_stalling_in_flight() {
+    let label = trace::EffectLabel::new("stripe:charge").unwrap();
+
+    // Case 1: closed StepWaiter::External discovered inside complete_external_step (after
+    // coordinator.next_decision transitioned w1 to InFlight) must park w1 and let w2 proceed.
+    {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+        let cfg = BrokerConfig::new(
+            test_support::default_proxy_config(),
+            ids::Seed(7),
+            policy::ExplorationMode::Pct,
+        );
+        let coord = coordinator::Coordinator::with_observer(
+            policy::round_robin::RoundRobin::new(),
+            observer::Noop,
+        );
+        let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let c2 = state.test_attach(w2, Some(cancel::BackendPid(6002)));
+        let (hold_tx, hold_rx) = oneshot::channel();
+        state.test_enqueue_waiter(c2, w2, Some(cancel::BackendPid(6002)), hold_tx);
+        let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(
+            handle::LifecycleCmd::Unparked {
+                worker: w2,
+                reply: oneshot::channel().0,
+            },
+        ));
+        let _ = state.test_pump();
+        assert!(hold_rx.await.unwrap().is_ok());
+
+        let (ext_tx, ext_rx) = oneshot::channel();
+        let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::External {
+            worker: w1,
+            label: label.clone(),
+            reply: ext_tx,
+        }));
+        // Release w2 without pumping so we drive next_decision + grant_step_to across the
+        // receiver-drop window.
+        state.test_detach(c2).unwrap();
+        let decision = state.test_next_decision().unwrap();
+        let coordinator::Decision::Step { step, worker } = decision else {
+            panic!("expected Step decision for w1, got {decision:?}");
+        };
+        assert_eq!(worker, w1);
+        assert_eq!(
+            state.worker_state(w1),
+            Some(coordinator::WorkerState::InFlight)
+        );
+        drop(ext_rx);
+
+        assert!(state.test_grant_step(step, w1));
+        assert_eq!(
+            state.worker_state(w1),
+            Some(coordinator::WorkerState::Parked)
+        );
+
+        let c2b = state.test_attach(w2, Some(cancel::BackendPid(6003)));
+        let (w2_next_tx, w2_next_rx) = oneshot::channel();
+        state.test_enqueue_waiter(c2b, w2, Some(cancel::BackendPid(6003)), w2_next_tx);
+        let _ = state.test_pump();
+        assert!(
+            w2_next_rx.await.unwrap().is_ok(),
+            "w2 must progress after w1 closed external waiter is parked"
+        );
+        state.assert_invariants();
+    }
+
+    // Case 2: closed StepWaiter::Database discovered inside grant_step_to (after
+    // coordinator.next_decision transitioned w1 to InFlight) must park w1 and let w2 proceed.
+    {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+        let cfg = BrokerConfig::new(
+            test_support::default_proxy_config(),
+            ids::Seed(8),
+            policy::ExplorationMode::Pct,
+        );
+        let coord = coordinator::Coordinator::with_observer(
+            policy::round_robin::RoundRobin::new(),
+            observer::Noop,
+        );
+        let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let c1 = state.test_attach(w1, Some(cancel::BackendPid(6101)));
+        let c2 = state.test_attach(w2, Some(cancel::BackendPid(6102)));
+
+        let (hold_tx, hold_rx) = oneshot::channel();
+        state.test_enqueue_waiter(c2, w2, Some(cancel::BackendPid(6102)), hold_tx);
+        let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(
+            handle::LifecycleCmd::Unparked {
+                worker: w2,
+                reply: oneshot::channel().0,
+            },
+        ));
+        let _ = state.test_pump();
+        assert!(hold_rx.await.unwrap().is_ok());
+
+        let (db_tx, db_rx) = oneshot::channel();
+        state.test_enqueue_waiter(c1, w1, Some(cancel::BackendPid(6101)), db_tx);
+        state.test_detach(c2).unwrap();
+        let decision = state.test_next_decision().unwrap();
+        let coordinator::Decision::Step { step, worker } = decision else {
+            panic!("expected Step decision for w1, got {decision:?}");
+        };
+        assert_eq!(worker, w1);
+        assert_eq!(
+            state.worker_state(w1),
+            Some(coordinator::WorkerState::InFlight)
+        );
+        drop(db_rx);
+
+        assert!(state.test_grant_step(step, w1));
+        assert_eq!(
+            state.worker_state(w1),
+            Some(coordinator::WorkerState::Parked)
+        );
+
+        let c2b = state.test_attach(w2, Some(cancel::BackendPid(6103)));
+        let (w2_next_tx, w2_next_rx) = oneshot::channel();
+        state.test_enqueue_waiter(c2b, w2, Some(cancel::BackendPid(6103)), w2_next_tx);
+        let _ = state.test_pump();
+        assert!(
+            w2_next_rx.await.unwrap().is_ok(),
+            "w2 must progress after w1 closed database waiter is parked"
+        );
+        state.assert_invariants();
+    }
 }

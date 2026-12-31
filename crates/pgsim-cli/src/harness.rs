@@ -11,7 +11,7 @@ use std::{
 };
 
 use pgsim::{
-    core::{choice, clock, fault, ids, policy},
+    core::{choice, clock, effect, fault, ids, policy},
     sim, sweep,
 };
 use pgsim_proxy::{config as proxy_config, error as proxy_error, runtime, tls};
@@ -145,6 +145,8 @@ pub(crate) struct HarnessRunSpec<P, F> {
     pub(crate) lock_observation: proxy_config::LockObservationMode,
     /// Virtual SQL clock policy applied to this run.
     pub(crate) clock: clock::ClockPolicy,
+    /// Scheduled external side-effect fault plan applied to this run.
+    pub(crate) external_faults: effect::ExternalFaultPlan,
 }
 
 /// Races `fut` against [`TerminationMonitor::wait`], returning [`error::CliError::Interrupted`]
@@ -234,6 +236,7 @@ pub(crate) struct ExternalHarness {
     attribution: proxy_config::AttributionMode,
     clock: clock::ClockPolicy,
     tls: tls::TlsPolicy,
+    external_faults: effect::ExternalFaultPlan,
     next_run_index: Arc<AtomicUsize>,
     termination: Arc<TerminationMonitor>,
 }
@@ -248,6 +251,7 @@ impl ExternalHarness {
             attribution: proxy_config::AttributionMode::Explicit,
             clock: clock::ClockPolicy::WallClock,
             tls: tls::TlsPolicy::default(),
+            external_faults: effect::ExternalFaultPlan::empty(),
             next_run_index: Arc::new(AtomicUsize::new(0)),
             termination: Arc::new(TerminationMonitor::spawn()),
         }
@@ -277,9 +281,21 @@ impl ExternalHarness {
         self
     }
 
+    /// Sets the default scheduled external side-effect fault plan passed to each fresh proxy
+    /// instance.
+    pub(crate) fn with_external_faults(mut self, plan: effect::ExternalFaultPlan) -> Self {
+        self.external_faults = plan;
+        self
+    }
+
     /// Returns the default virtual SQL clock policy configured for this harness.
     pub(crate) const fn clock(&self) -> clock::ClockPolicy {
         self.clock
+    }
+
+    /// Returns a cloned copy of the default external side-effect fault plan.
+    pub(crate) fn external_faults(&self) -> effect::ExternalFaultPlan {
+        self.external_faults.clone()
     }
 
     /// Returns and advances the monotonic zero-based run index for this harness instance.
@@ -358,6 +374,7 @@ impl ExternalHarness {
             attribution: self.attribution,
             clock: spec.clock,
             tls: self.tls.clone(),
+            external_faults: spec.external_faults,
         };
         let (mut running, rpc_addr) = self
             .start_runtime_or_interrupt(

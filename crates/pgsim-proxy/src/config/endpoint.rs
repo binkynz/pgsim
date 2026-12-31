@@ -557,6 +557,17 @@ impl UpstreamEndpoint {
         url: &str,
         has_unix_host: bool,
     ) -> Result<EndpointTarget, error::ProxyError> {
+        if host_port.is_empty() {
+            if has_unix_host {
+                return Ok(EndpointTarget::UnixSocket);
+            }
+
+            return Err(error::ProxyError::InvalidUpstreamUrl {
+                url: redact::redact_url_credentials(url),
+                reason: "missing host",
+            });
+        }
+
         let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
             let (ipv6, after) =
                 bracketed
@@ -565,6 +576,14 @@ impl UpstreamEndpoint {
                         url: redact::redact_url_credentials(url),
                         reason: "unclosed IPv6 bracket",
                     })?;
+
+            if ipv6.is_empty() {
+                return Err(error::ProxyError::InvalidUpstreamUrl {
+                    url: redact::redact_url_credentials(url),
+                    reason: "missing host",
+                });
+            }
+
             let port = Self::parse_bracketed_port(after, url)?;
 
             (TcpHost::BracketedIpv6(ipv6.to_owned()), port)
@@ -576,23 +595,19 @@ impl UpstreamEndpoint {
                 });
             }
 
+            if h.is_empty() {
+                return Err(error::ProxyError::InvalidUpstreamUrl {
+                    url: redact::redact_url_credentials(url),
+                    reason: "missing host",
+                });
+            }
+
             let port = Self::parse_port(p, url)?;
 
             (TcpHost::Plain(h.to_owned()), port)
         } else {
             (TcpHost::Plain(host_port.to_owned()), DEFAULT_POSTGRES_PORT)
         };
-
-        if host.as_str().is_empty() {
-            if has_unix_host {
-                return Ok(EndpointTarget::UnixSocket);
-            }
-
-            return Err(error::ProxyError::InvalidUpstreamUrl {
-                url: redact::redact_url_credentials(url),
-                reason: "missing host",
-            });
-        }
 
         Ok(EndpointTarget::Tcp { host, port })
     }

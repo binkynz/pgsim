@@ -1,7 +1,5 @@
 //! Event observers, trace recording, baseline fault-site collection, and observer composition.
 
-use std::collections::BTreeMap;
-
 use crate::{error, fault, ids, policy, trace};
 
 mod coverage;
@@ -103,7 +101,7 @@ impl Observer for TraceRecorder {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BaselineSiteCollector {
     sites: Vec<fault::FaultSite>,
-    next_indices: BTreeMap<ids::WorkerId, ids::SiteIndex>,
+    counters: ids::SiteCounter,
 }
 
 impl BaselineSiteCollector {
@@ -178,14 +176,7 @@ impl BaselineSiteCollector {
         isolation: Option<fault::IsolationLevel>,
         tx_control: fault::TxControlSite,
     ) -> Result<fault::FaultSite, error::CoreError> {
-        let index = self
-            .next_indices
-            .get(&worker)
-            .copied()
-            .unwrap_or(ids::SiteIndex::ZERO);
-        let next_index = index.next()?;
-
-        self.next_indices.insert(worker, next_index);
+        let index = self.counters.allocate(worker)?;
 
         let site = fault::FaultSite::new(worker, index, kind)
             .with_fingerprint(sql_fingerprint)

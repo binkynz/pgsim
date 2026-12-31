@@ -14,11 +14,20 @@ import {
   parseCheckpointLabel,
   parseChoiceDomain,
   parseClockDelta,
+  parseEffectLabel,
+  parseExternalFault,
   parseSimTimestamp,
   parseStepIndex,
   parseWorkerId,
 } from "./types.ts";
-import type { CheckpointLabel, ChoiceDomain, StepIndex, WorkerId } from "./types.ts";
+import type {
+  CheckpointLabel,
+  ChoiceDomain,
+  EffectLabel,
+  ExternalFault,
+  StepIndex,
+  WorkerId,
+} from "./types.ts";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -48,6 +57,7 @@ export type RpcRequest =
     }
   | { readonly op: "register"; readonly worker: WorkerId }
   | { readonly op: "checkpoint"; readonly worker: WorkerId; readonly label: CheckpointLabel }
+  | { readonly op: "external_step"; readonly worker: WorkerId; readonly label: EffectLabel }
   | { readonly op: "parked"; readonly worker: WorkerId }
   | { readonly op: "unparked"; readonly worker: WorkerId }
   | { readonly op: "done"; readonly worker: WorkerId }
@@ -88,6 +98,11 @@ export interface ClockResponse {
   readonly nowUs: bigint;
 }
 
+export interface ExternalStepResponse {
+  readonly status: "external_step";
+  readonly fault?: ExternalFault;
+}
+
 export interface ErrorResponse {
   readonly status: "error";
   readonly message: string;
@@ -99,6 +114,7 @@ export type RpcResponse =
   | ChoiceResponse
   | StatusResponse
   | ClockResponse
+  | ExternalStepResponse
   | ErrorResponse;
 
 const OK_RESPONSE_KEYS = new Set(["status"]);
@@ -106,11 +122,13 @@ const HELLO_RESPONSE_KEYS = new Set(["status", "protocol_version", "pgsim_versio
 const CHOICE_RESPONSE_KEYS = new Set(["status", "value"]);
 const STATUS_RESPONSE_KEYS = new Set(["status", "workers", "step"]);
 const CLOCK_RESPONSE_KEYS = new Set(["status", "now_us"]);
+const EXTERNAL_STEP_RESPONSE_KEYS = new Set(["status", "fault"]);
 const ERROR_RESPONSE_KEYS = new Set(["status", "message"]);
 
 const HELLO_REQUEST_KEYS = new Set(["op", "protocol_version", "sdk", "sdk_version"]);
 const WORKER_REQUEST_KEYS = new Set(["op", "worker"]);
 const CHECKPOINT_REQUEST_KEYS = new Set(["op", "worker", "label"]);
+const EXTERNAL_STEP_REQUEST_KEYS = new Set(["op", "worker", "label"]);
 const CHOOSE_REQUEST_KEYS = new Set(["op", "worker", "domain_len"]);
 const ADVANCE_CLOCK_REQUEST_KEYS = new Set(["op", "worker", "delta_us"]);
 const SIMPLE_REQUEST_KEYS = new Set(["op"]);
@@ -212,6 +230,20 @@ export function parseRpcRequest(raw: unknown): RpcRequest {
         label: parseCheckpointLabel(raw.label),
       };
     }
+    case "external_step": {
+      assertNoUnknownRequestKey(raw, EXTERNAL_STEP_REQUEST_KEYS, op);
+      if (typeof raw.worker !== "number") {
+        throw new ParseError("'external_step' worker must be a u32 integer", "worker");
+      }
+      if (typeof raw.label !== "string") {
+        throw new ParseError("'external_step' label must be a string", "label");
+      }
+      return {
+        op: "external_step",
+        worker: parseWorkerId(raw.worker),
+        label: parseEffectLabel(raw.label),
+      };
+    }
     case "choose": {
       assertNoUnknownRequestKey(raw, CHOOSE_REQUEST_KEYS, op);
       if (typeof raw.worker !== "number") {
@@ -301,6 +333,14 @@ export function encodeRpcRequestLine(req: RpcRequest): string {
         op: "checkpoint",
         worker: parseWorkerId(req.worker),
         label: parseCheckpointLabel(req.label),
+      };
+      break;
+    }
+    case "external_step": {
+      payload = {
+        op: "external_step",
+        worker: parseWorkerId(req.worker),
+        label: parseEffectLabel(req.label),
       };
       break;
     }
@@ -488,6 +528,23 @@ export function parseRpcResponse(rawJsonLine: string): RpcResponse {
         );
       }
       return { status: "clock", nowUs };
+    }
+    case "external_step": {
+      assertNoUnknownResponseKey(decoded, EXTERNAL_STEP_RESPONSE_KEYS, "external_step");
+      if (decoded.fault === undefined || decoded.fault === null) {
+        return { status: "external_step" };
+      }
+      let fault: ExternalFault;
+      try {
+        fault = parseExternalFault(decoded.fault, "fault");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new ControlRpcError(
+          `invalid fault in external_step response: ${msg}`,
+          "INVALID_RESPONSE",
+        );
+      }
+      return { status: "external_step", fault };
     }
     case "error": {
       assertNoUnknownResponseKey(decoded, ERROR_RESPONSE_KEYS, "error");

@@ -4,6 +4,7 @@ import {
   MAX_WORKER_ID,
   parseAttributionMode,
   parseClockDelta,
+  parseExternalFaultSpecs,
   parseExtraArgs,
   parseFaultPolicy,
   parseFaultSpec,
@@ -47,6 +48,7 @@ export type SidecarMode =
       readonly upstreamCaCert?: string;
       readonly clientTlsCert?: string;
       readonly clientTlsKey?: string;
+      readonly externalFaults?: readonly string[];
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly traceOut?: string;
@@ -66,6 +68,7 @@ export type SidecarMode =
       readonly upstreamCaCert?: string;
       readonly clientTlsCert?: string;
       readonly clientTlsKey?: string;
+      readonly externalFaults?: readonly string[];
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly divergence?: ReplayDivergence;
@@ -89,6 +92,7 @@ export interface ProxySidecarOptions {
   readonly upstreamCaCert?: string;
   readonly clientTlsCert?: string;
   readonly clientTlsKey?: string;
+  readonly externalFaults?: readonly string[];
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -110,6 +114,7 @@ export interface ReplaySidecarOptions {
   readonly upstreamCaCert?: string;
   readonly clientTlsCert?: string;
   readonly clientTlsKey?: string;
+  readonly externalFaults?: readonly string[];
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly divergence?: ReplayDivergence;
@@ -130,6 +135,7 @@ function parseCommonFields(mode: SidecarMode): {
   readonly clockInitialUs?: bigint;
   readonly clockStepUs?: bigint;
   readonly tls: ParsedTlsConfig;
+  readonly externalFaults: readonly string[];
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -155,6 +161,10 @@ function parseCommonFields(mode: SidecarMode): {
   const clockStepUs =
     mode.clockStepUs !== undefined ? parseClockDelta(mode.clockStepUs, "clockStepUs") : undefined;
   const tls = parseTlsConfig(mode);
+  const externalFaults =
+    mode.externalFaults !== undefined
+      ? parseExternalFaultSpecs(mode.externalFaults, "externalFaults")
+      : [];
 
   if (mode.setupSql !== undefined && typeof mode.setupSql !== "string") {
     throw new ParseError("setupSql must be a string", "setupSql");
@@ -178,6 +188,7 @@ function parseCommonFields(mode: SidecarMode): {
     ...(clockInitialUs !== undefined ? { clockInitialUs } : {}),
     ...(clockStepUs !== undefined ? { clockStepUs } : {}),
     tls,
+    externalFaults,
     ...(mode.setupSql !== undefined ? { setupSql: mode.setupSql } : {}),
     ...(mode.resetSql !== undefined ? { resetSql: mode.resetSql } : {}),
     ...(mode.traceOut !== undefined ? { traceOut: mode.traceOut } : {}),
@@ -281,6 +292,9 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
   }
   if (common.tls.clientTlsKey !== undefined) {
     args.push("--client-tls-key", common.tls.clientTlsKey);
+  }
+  for (const externalFault of common.externalFaults) {
+    args.push("--external-fault", externalFault);
   }
   if (common.setupSql !== undefined) {
     args.push("--setup-sql", common.setupSql);

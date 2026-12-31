@@ -331,7 +331,7 @@ impl<'a> BackendView<'a> {
         match frame.tag() {
             BE_AUTHENTICATION => Authentication::decode(reader).map(Self::Authentication),
             BE_BACKEND_KEY_DATA => {
-                let pid = reader.read_i32("BackendKeyData")?;
+                let pid = reader.read_i32(error::WireMessageKind::BackendKeyData)?;
                 let secret = cancel::CancelKey::for_version(
                     version,
                     frame.payload_bytes().slice(size_of::<i32>()..),
@@ -343,19 +343,21 @@ impl<'a> BackendView<'a> {
                 }))
             }
             BE_NEGOTIATE_PROTOCOL_VERSION => {
-                let newest_minor_raw = reader.read_i32("NegotiateProtocolVersion")?;
+                let newest_minor_raw =
+                    reader.read_i32(error::WireMessageKind::NegotiateProtocolVersion)?;
                 let newest_minor_version = u32::try_from(newest_minor_raw).map_err(|_| {
                     error::WireError::InvalidPayload {
-                        message: "NegotiateProtocolVersion",
-                        reason: "negative newest_minor_version",
+                        message: error::WireMessageKind::NegotiateProtocolVersion,
+                        reason: error::PayloadViolation::NegativeNewestMinorVersion,
                     }
                 })?;
 
-                let count_raw = reader.read_i32("NegotiateProtocolVersion")?;
+                let count_raw =
+                    reader.read_i32(error::WireMessageKind::NegotiateProtocolVersion)?;
                 let count =
                     usize::try_from(count_raw).map_err(|_| error::WireError::InvalidPayload {
-                        message: "NegotiateProtocolVersion",
-                        reason: "negative unrecognized option count",
+                        message: error::WireMessageKind::NegotiateProtocolVersion,
+                        reason: error::PayloadViolation::NegativeUnrecognizedOptionCount,
                     })?;
                 let unrecognized_options = UnrecognizedOptions::parse(reader.remaining(), count)?;
 
@@ -367,7 +369,7 @@ impl<'a> BackendView<'a> {
             BE_PARAMETER_STATUS => {
                 let name = reader.read_cstr()?;
                 let value = reader.read_cstr()?;
-                reader.ensure_eof("ParameterStatus")?;
+                reader.ensure_eof(error::WireMessageKind::ParameterStatus)?;
 
                 Ok(Self::ParameterStatus { name, value })
             }
@@ -385,36 +387,36 @@ impl<'a> BackendView<'a> {
     ) -> Result<Self, error::WireError> {
         match tag {
             BE_READY_FOR_QUERY => {
-                let status_byte = reader.read_u8("ReadyForQuery")?;
-                reader.ensure_eof("ReadyForQuery")?;
+                let status_byte = reader.read_u8(error::WireMessageKind::ReadyForQuery)?;
+                reader.ensure_eof(error::WireMessageKind::ReadyForQuery)?;
                 let status = TransactionStatus::from_byte(status_byte)?;
 
                 Ok(Self::ReadyForQuery { status })
             }
             BE_COMMAND_COMPLETE => {
                 let cmd_tag = reader.read_cstr()?;
-                reader.ensure_eof("CommandComplete")?;
+                reader.ensure_eof(error::WireMessageKind::CommandComplete)?;
 
                 Ok(Self::CommandComplete(command_tag::CommandTag::parse(
                     cmd_tag.as_str(),
                 )))
             }
             BE_EMPTY_QUERY_RESPONSE => {
-                reader.ensure_eof("EmptyQueryResponse")?;
+                reader.ensure_eof(error::WireMessageKind::EmptyQueryResponse)?;
 
                 Ok(Self::EmptyQueryResponse)
             }
-            BE_ERROR_RESPONSE => {
-                ErrorFields::parse(payload, "ErrorResponse").map(Self::ErrorResponse)
-            }
+            BE_ERROR_RESPONSE => ErrorFields::parse(payload, error::WireMessageKind::ErrorResponse)
+                .map(Self::ErrorResponse),
             BE_NOTICE_RESPONSE => {
-                ErrorFields::parse(payload, "NoticeResponse").map(Self::NoticeResponse)
+                ErrorFields::parse(payload, error::WireMessageKind::NoticeResponse)
+                    .map(Self::NoticeResponse)
             }
             BE_NOTIFICATION_RESPONSE => {
-                let pid = reader.read_i32("NotificationResponse")?;
+                let pid = reader.read_i32(error::WireMessageKind::NotificationResponse)?;
                 let channel = reader.read_cstr()?;
                 let notif_payload = reader.read_cstr()?;
-                reader.ensure_eof("NotificationResponse")?;
+                reader.ensure_eof(error::WireMessageKind::NotificationResponse)?;
 
                 Ok(Self::NotificationResponse {
                     process_id: cancel::BackendPid(pid),
@@ -436,32 +438,33 @@ impl<'a> BackendView<'a> {
     ) -> Result<Self, error::WireError> {
         match tag {
             BE_PARSE_COMPLETE => {
-                reader.ensure_eof("ParseComplete")?;
+                reader.ensure_eof(error::WireMessageKind::ParseComplete)?;
 
                 Ok(Self::ParseComplete)
             }
             BE_BIND_COMPLETE => {
-                reader.ensure_eof("BindComplete")?;
+                reader.ensure_eof(error::WireMessageKind::BindComplete)?;
 
                 Ok(Self::BindComplete)
             }
             BE_CLOSE_COMPLETE => {
-                reader.ensure_eof("CloseComplete")?;
+                reader.ensure_eof(error::WireMessageKind::CloseComplete)?;
 
                 Ok(Self::CloseComplete)
             }
             BE_NO_DATA => {
-                reader.ensure_eof("NoData")?;
+                reader.ensure_eof(error::WireMessageKind::NoData)?;
 
                 Ok(Self::NoData)
             }
             BE_PORTAL_SUSPENDED => {
-                reader.ensure_eof("PortalSuspended")?;
+                reader.ensure_eof(error::WireMessageKind::PortalSuspended)?;
 
                 Ok(Self::PortalSuspended)
             }
             BE_ROW_DESCRIPTION => {
-                let column_count = reader.read_non_negative_i16("RowDescription")?;
+                let column_count =
+                    reader.read_non_negative_i16(error::WireMessageKind::RowDescription)?;
 
                 Ok(Self::RowDescription {
                     column_count,
@@ -469,14 +472,15 @@ impl<'a> BackendView<'a> {
                 })
             }
             BE_PARAMETER_DESCRIPTION => {
-                let param_count = reader.read_non_negative_i16("ParameterDescription")?;
+                let param_count =
+                    reader.read_non_negative_i16(error::WireMessageKind::ParameterDescription)?;
                 let expected_bytes = usize::from(param_count)
                     .checked_mul(size_of::<u32>())
                     .ok_or(error::WireError::LengthOverflow)?;
                 if reader.remaining().len() != expected_bytes {
                     return Err(error::WireError::InvalidPayload {
-                        message: "ParameterDescription",
-                        reason: "parameter OID array length mismatch",
+                        message: error::WireMessageKind::ParameterDescription,
+                        reason: error::PayloadViolation::ParameterOidLengthMismatch,
                     });
                 }
 
@@ -486,7 +490,7 @@ impl<'a> BackendView<'a> {
                 })
             }
             BE_DATA_ROW => {
-                let column_count = reader.read_non_negative_i16("DataRow")?;
+                let column_count = reader.read_non_negative_i16(error::WireMessageKind::DataRow)?;
 
                 Ok(Self::DataRow {
                     column_count,
@@ -507,17 +511,20 @@ impl<'a> BackendView<'a> {
     ) -> Result<Self, error::WireError> {
         match tag {
             BE_COPY_IN_RESPONSE => {
-                CopyResponse::decode(reader, "CopyInResponse").map(Self::CopyInResponse)
+                CopyResponse::decode(reader, error::WireMessageKind::CopyInResponse)
+                    .map(Self::CopyInResponse)
             }
             BE_COPY_OUT_RESPONSE => {
-                CopyResponse::decode(reader, "CopyOutResponse").map(Self::CopyOutResponse)
+                CopyResponse::decode(reader, error::WireMessageKind::CopyOutResponse)
+                    .map(Self::CopyOutResponse)
             }
             BE_COPY_BOTH_RESPONSE => {
-                CopyResponse::decode(reader, "CopyBothResponse").map(Self::CopyBothResponse)
+                CopyResponse::decode(reader, error::WireMessageKind::CopyBothResponse)
+                    .map(Self::CopyBothResponse)
             }
             BE_COPY_DATA => Ok(Self::CopyData { data: payload }),
             BE_COPY_DONE => {
-                reader.ensure_eof("CopyDone")?;
+                reader.ensure_eof(error::WireMessageKind::CopyDone)?;
 
                 Ok(Self::CopyDone)
             }

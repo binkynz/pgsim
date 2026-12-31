@@ -18,6 +18,7 @@ from ._protocol import (
     DEFAULT_MAX_LINE_BYTES,
     DEFAULT_RPC_TIMEOUT_SECONDS,
     DoneRequest,
+    ExternalStepRequest,
     HelloRequest,
     HelloResponse,
     PROTOCOL_VERSION,
@@ -37,6 +38,7 @@ from ._protocol import (
     encode_request_line,
     expect_choice,
     expect_clock,
+    expect_external_step,
     expect_hello,
     expect_ok,
     expect_status,
@@ -45,8 +47,11 @@ from .errors import ControlRpcError, ProtocolMismatchError
 from .types import (
     CheckpointLabel,
     ChoiceDomain,
+    EffectLabel,
+    ExternalFault,
     HostPort,
     MAX_CHECKPOINT_LABEL_BYTES,
+    MAX_EFFECT_LABEL_BYTES,
     MAX_WORKER_ID,
     WorkerId,
 )
@@ -60,18 +65,25 @@ __all__ = [
     "DEFAULT_RPC_TIMEOUT_SECONDS",
     "HelloResponse",
     "MAX_CHECKPOINT_LABEL_BYTES",
+    "MAX_EFFECT_LABEL_BYTES",
     "MAX_WORKER_ID",
     "PROTOCOL_VERSION",
     "ProtocolMismatchError",
     "SDK_VERSION",
     "StatusResponse",
     "validate_checkpoint_label",
+    "validate_effect_label",
 ]
 
 
 def validate_checkpoint_label(label: str) -> str:
     """Validate that ``label`` is non-empty, <= 128 UTF-8 bytes, and has no ASCII control chars."""
     return CheckpointLabel.parse(label).value
+
+
+def validate_effect_label(label: str) -> str:
+    """Validate that ``label`` is non-empty, <= 128 UTF-8 bytes, and has no ASCII control chars."""
+    return EffectLabel.parse(label).value
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +264,16 @@ class ControlRpcClient:
         wid = WorkerId.coerce(worker_id)
         validated = CheckpointLabel.coerce(label)
         expect_ok(self.send(CheckpointRequest(worker=wid, label=validated)), "checkpoint")
+
+    def external_step(
+        self, worker_id: WorkerId | int, label: EffectLabel | str
+    ) -> ExternalFault | None:
+        """Schedule a cross-service external side-effect step for ``(worker_id, label)``."""
+        wid = WorkerId.coerce(worker_id)
+        validated = EffectLabel.coerce(label)
+        return expect_external_step(
+            self.send(ExternalStepRequest(worker=wid, label=validated))
+        )
 
     def parked(self, worker_id: WorkerId | int) -> None:
         """Mark a worker temporarily parked outside the database."""
@@ -475,6 +497,16 @@ class AsyncControlRpcClient:
         expect_ok(
             await self.send(CheckpointRequest(worker=wid, label=validated)),
             "checkpoint",
+        )
+
+    async def external_step(
+        self, worker_id: WorkerId | int, label: EffectLabel | str
+    ) -> ExternalFault | None:
+        """Schedule a cross-service external side-effect step for ``(worker_id, label)``."""
+        wid = WorkerId.coerce(worker_id)
+        validated = EffectLabel.coerce(label)
+        return expect_external_step(
+            await self.send(ExternalStepRequest(worker=wid, label=validated))
         )
 
     async def parked(self, worker_id: WorkerId | int) -> None:

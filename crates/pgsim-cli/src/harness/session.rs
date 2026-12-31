@@ -3,7 +3,7 @@
 use std::{cell::RefCell, mem};
 
 use pgsim::{
-    core::{clock, error as core_error, fault, ids, policy},
+    core::{clock, effect, error as core_error, fault, ids, policy},
     explore, fuzz, sim, sweep,
 };
 use pgsim_proxy::config as proxy_config;
@@ -51,6 +51,11 @@ impl HarnessSession {
     /// Returns the default virtual SQL clock policy configured on the underlying harness.
     pub(crate) const fn clock(&self) -> clock::ClockPolicy {
         self.ext_harness.clock()
+    }
+
+    /// Returns a cloned copy of the default external side-effect fault plan.
+    pub(crate) fn external_faults(&self) -> effect::ExternalFaultPlan {
+        self.ext_harness.external_faults()
     }
 
     /// Runs `spec` and records child exit status and stdout/stderr tails on success.
@@ -131,6 +136,7 @@ impl HarnessSession {
             choice_oracle: Some(Box::new(choice_tape)),
             lock_observation: proxy_config::LockObservationMode::WaitAndRelationLocks,
             clock: self.ext_harness.clock(),
+            external_faults: self.ext_harness.external_faults(),
         };
         let (outcome, recovered_policy) = self.run_spec_with_policy(spec).await?;
 
@@ -175,6 +181,7 @@ impl HarnessSession {
             choice_oracle: Some(Box::new(choice_tape)),
             lock_observation: proxy_config::LockObservationMode::WaitOnly,
             clock: self.ext_harness.clock(),
+            external_faults: self.ext_harness.external_faults(),
         };
 
         match self.run_spec(spec).await {

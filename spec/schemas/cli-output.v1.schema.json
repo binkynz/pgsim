@@ -1016,6 +1016,13 @@
         }
       ]
     },
+    "EffectLabel": {
+      "description": "Non-empty external effect label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
     "ErrorDetailJson": {
       "description": "Structured error body emitted inside fatal CLI error envelopes and NDJSON `error` events.",
       "type": "object",
@@ -1344,7 +1351,7 @@
           "minimum": 0
         },
         "reason": {
-          "description": "Invariant failure message reported for the failing execution.",
+          "description": "Invariant failure message reported for the failing run.",
           "type": "string"
         },
         "run_index": {
@@ -1383,11 +1390,31 @@
       "required": [
         "runs_executed",
         "run_index",
-        "reason",
         "choices",
         "observed_site_count",
         "deadlocks",
-        "coverage_features"
+        "coverage_features",
+        "reason"
+      ]
+    },
+    "ExternalFault": {
+      "description": "Fault classes injectable at cross-service external side-effect boundaries.",
+      "oneOf": [
+        {
+          "description": "External call timed out before returning a response.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "External service was unreachable or returned a transient unavailability error.",
+          "type": "string",
+          "const": "unavailable"
+        },
+        {
+          "description": "External call may or may not have executed its side effect before the response was lost.",
+          "type": "string",
+          "const": "ambiguous_outcome"
+        }
       ]
     },
     "FaultKind": {
@@ -1622,7 +1649,7 @@
           "minimum": 0
         },
         "reason": {
-          "description": "Invariant failure message reported for the failing iteration.",
+          "description": "Invariant failure message reported for the failing run.",
           "type": "string"
         },
         "run_index": {
@@ -1668,13 +1695,13 @@
         "runs_executed",
         "runs_attempted",
         "run_index",
-        "reason",
         "input",
         "observed_site_count",
         "deadlocks",
         "coverage_features",
         "faults_fired",
-        "choices"
+        "choices",
+        "reason"
       ]
     },
     "IsolationLevel": {
@@ -1820,7 +1847,7 @@
           "minimum": 0
         },
         "reason": {
-          "description": "Invariant failure message reported for the replayed run.",
+          "description": "Invariant failure message reported for the failing run.",
           "type": "string"
         },
         "trace_out": {
@@ -1834,12 +1861,12 @@
         ]
       },
       "required": [
-        "reason",
         "observed_site_count",
         "deadlocks",
         "coverage_features",
         "faults_fired",
-        "choices"
+        "choices",
+        "reason"
       ]
     },
     "ReplayPassedData": {
@@ -2173,6 +2200,89 @@
         "choices"
       ]
     },
+    "ShrunkCandidateJson": {
+      "description": "Shared candidate fields for reproduced shrink summaries and `pgsim shrink` payloads.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Choice decisions retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "evaluations": {
+          "description": "Total number of harness evaluations executed during shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "faults": {
+          "description": "Scheduled faults retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "final_size": {
+          "description": "Size of the minimized candidate after shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "initial_size": {
+          "description": "Size of the initial candidate before shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "preemptions": {
+          "description": "Preemption points retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PreemptionPoint"
+          }
+        },
+        "workers": {
+          "description": "Active worker IDs retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
+          }
+        }
+      },
+      "required": [
+        "initial_size",
+        "final_size",
+        "evaluations",
+        "workers",
+        "faults",
+        "preemptions",
+        "choices"
+      ]
+    },
+    "ShrunkNotReproducedJson": {
+      "description": "Shared fields for non-reproduced shrink summaries and `pgsim shrink` payloads.",
+      "type": "object",
+      "properties": {
+        "evaluations": {
+          "description": "Total number of harness evaluations executed during shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "initial_size": {
+          "description": "Size of the initial candidate before shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "initial_size",
+        "evaluations"
+      ]
+    },
     "ShrunkSummaryJson": {
       "description": "Minimized failure summary attached when `--auto-shrink` runs on a failing command result.",
       "oneOf": [
@@ -2180,93 +2290,28 @@
           "description": "The failing trace reproduced and delta debugging completed.",
           "type": "object",
           "properties": {
-            "choices": {
-              "description": "Choice decisions retained in the minimal reproducing scenario.",
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/ChoiceDecision"
-              }
-            },
-            "evaluations": {
-              "description": "Total number of harness evaluations executed during shrinking.",
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
-            "faults": {
-              "description": "Scheduled faults retained in the minimal reproducing scenario.",
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/ScheduledFault"
-              }
-            },
-            "final_size": {
-              "description": "Size of the minimized candidate after shrinking.",
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
-            "initial_size": {
-              "description": "Size of the initial candidate before shrinking.",
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
             "outcome": {
               "type": "string",
               "const": "reproduced"
-            },
-            "preemptions": {
-              "description": "Preemption points retained in the minimal reproducing scenario.",
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/PreemptionPoint"
-              }
-            },
-            "workers": {
-              "description": "Active worker IDs retained in the minimal reproducing scenario.",
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/WorkerId"
-              }
             }
           },
+          "$ref": "#/$defs/ShrunkCandidateJson",
           "required": [
-            "outcome",
-            "initial_size",
-            "final_size",
-            "evaluations",
-            "workers",
-            "faults",
-            "preemptions",
-            "choices"
+            "outcome"
           ]
         },
         {
           "description": "The failing trace did not reproduce during auto-shrinking.",
           "type": "object",
           "properties": {
-            "evaluations": {
-              "description": "Total number of harness evaluations executed during shrinking.",
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
-            "initial_size": {
-              "description": "Size of the initial candidate before shrinking.",
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
             "outcome": {
               "type": "string",
               "const": "not_reproduced"
             }
           },
+          "$ref": "#/$defs/ShrunkNotReproducedJson",
           "required": [
-            "outcome",
-            "initial_size",
-            "evaluations"
+            "outcome"
           ]
         }
       ]
@@ -2320,25 +2365,42 @@
       "minimum": 0
     },
     "StepMetadata": {
-      "description": "Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].\n\nContains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL\nfingerprints, and blocking worker IDs — never raw SQL text or parameter values.",
+      "description": "Wire representation of [`StepMetadata`] keeping `external_effect` and `external_fault` flat in\n`.trace` v1 JSON while rejecting orphan `external_fault` entries on deserialization.",
       "type": "object",
       "properties": {
         "blocked_by": {
-          "description": "Workers currently blocking this worker when the step completed.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WorkerId"
           }
         },
         "commands": {
-          "description": "Coarse `CommandComplete` buckets observed during this step.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/CommandBucket"
           }
         },
+        "external_effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectLabel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "external_fault": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalFault"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sql_fingerprint": {
-          "description": "Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.",
           "anyOf": [
             {
               "$ref": "#/$defs/SqlFingerprint"
@@ -2349,7 +2411,6 @@
           ]
         },
         "sqlstate": {
-          "description": "Validated SQLSTATE error observed during this step, if any.",
           "anyOf": [
             {
               "$ref": "#/$defs/SqlState"
@@ -2360,7 +2421,6 @@
           ]
         },
         "tx_status": {
-          "description": "Backend transaction status reported on `ReadyForQuery` at step completion.",
           "anyOf": [
             {
               "$ref": "#/$defs/TransactionStatus"
@@ -2371,7 +2431,12 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "dependentRequired": {
+        "external_fault": [
+          "external_effect"
+        ]
+      }
     },
     "SweepAllPassedData": {
       "description": "Nested `\"data\"` payload for `pgsim sweep` when outcome is `\"all_passed\"`.",
@@ -2488,7 +2553,7 @@
           "minimum": 0
         },
         "reason": {
-          "description": "Invariant failure message reported for the baseline run.",
+          "description": "Invariant failure message reported for the failing run.",
           "type": "string"
         },
         "shrunk": {
@@ -2514,11 +2579,11 @@
       },
       "required": [
         "faults_tested",
-        "reason",
         "observed_site_count",
         "deadlocks",
         "coverage_features",
-        "faults_fired"
+        "faults_fired",
+        "reason"
       ]
     },
     "SweepFailureFoundData": {
@@ -2632,12 +2697,12 @@
       },
       "required": [
         "faults_tested",
-        "reason",
         "fault",
         "observed_site_count",
         "deadlocks",
         "coverage_features",
-        "faults_fired"
+        "faults_fired",
+        "reason"
       ]
     },
     "Trace": {

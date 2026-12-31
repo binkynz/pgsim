@@ -132,6 +132,11 @@ export interface CommonRunnerOptions {
    * PEM private key for client-facing TLS termination (requires `clientTlsCert`).
    */
   readonly clientTlsKey?: string;
+  /**
+   * Optional repeatable external side-effect fault schedules in
+   * `<worker>:<occurrence>:<fault>` or `<worker>:<label>:<occurrence>:<fault>` format.
+   */
+  readonly externalFaults?: readonly string[];
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;

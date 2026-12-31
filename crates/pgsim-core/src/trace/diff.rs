@@ -184,24 +184,16 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for DistinctPair<T> {
 
 /// Validated modified-event record guaranteeing `left != right`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawModifiedEvent", into = "ModifiedEventWire")]
+#[serde(try_from = "ModifiedEventWire", into = "ModifiedEventWire")]
 pub struct ModifiedEvent {
     index: EventIndex,
     events: DistinctPair<trace::TraceEvent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct ModifiedEventWire {
-    index: EventIndex,
-    left: trace::TraceEvent,
-    right: trace::TraceEvent,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawModifiedEvent {
     index: EventIndex,
     left: trace::TraceEvent,
     right: trace::TraceEvent,
@@ -262,10 +254,10 @@ impl From<ModifiedEvent> for ModifiedEventWire {
     }
 }
 
-impl TryFrom<RawModifiedEvent> for ModifiedEvent {
+impl TryFrom<ModifiedEventWire> for ModifiedEvent {
     type Error = error::CoreError;
 
-    fn try_from(raw: RawModifiedEvent) -> Result<Self, Self::Error> {
+    fn try_from(raw: ModifiedEventWire) -> Result<Self, Self::Error> {
         Self::new(raw.index, raw.left, raw.right)
     }
 }
@@ -620,7 +612,7 @@ impl EventStreamDiff {
 
 /// Detailed differences between two diverging `.trace` v1 records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawTraceDifferences", into = "TraceDifferencesWire")]
+#[serde(try_from = "TraceDifferencesWire", into = "TraceDifferencesWire")]
 #[non_exhaustive]
 pub struct TraceDifferences {
     seed_diff: Option<DistinctPair<ids::Seed>>,
@@ -631,7 +623,7 @@ pub struct TraceDifferences {
     events: EventStreamDiff,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct TraceDifferencesWire {
@@ -643,21 +635,7 @@ struct TraceDifferencesWire {
     clock_diff: Option<DistinctPair<Option<clock::VirtualClockConfig>>>,
     left_event_count: usize,
     right_event_count: usize,
-    first_event_divergence: Option<EventDivergence>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTraceDifferences {
-    seed_diff: Option<DistinctPair<ids::Seed>>,
-    mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
-    workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
-    faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
-    #[serde(default)]
-    clock_diff: Option<DistinctPair<Option<clock::VirtualClockConfig>>>,
-    left_event_count: usize,
-    right_event_count: usize,
-    first_event_divergence: Option<EventDivergence>,
+    first_event_divergence: Option<Box<EventDivergence>>,
 }
 
 impl TraceDifferences {
@@ -770,19 +748,19 @@ impl From<TraceDifferences> for TraceDifferencesWire {
             clock_diff: diff.clock_diff,
             left_event_count,
             right_event_count,
-            first_event_divergence,
+            first_event_divergence: first_event_divergence.map(Box::new),
         }
     }
 }
 
-impl TryFrom<RawTraceDifferences> for TraceDifferences {
+impl TryFrom<TraceDifferencesWire> for TraceDifferences {
     type Error = error::CoreError;
 
-    fn try_from(raw: RawTraceDifferences) -> Result<Self, Self::Error> {
+    fn try_from(raw: TraceDifferencesWire) -> Result<Self, Self::Error> {
         let events = EventStreamDiff::new(
             raw.left_event_count,
             raw.right_event_count,
-            raw.first_event_divergence,
+            raw.first_event_divergence.map(|div| *div),
         )?;
 
         Self::new_with_clock(
@@ -825,41 +803,15 @@ pub enum TraceDiff {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum TraceDiffWire {
-    Identical {
-        event_count: usize,
-    },
-    Different {
-        seed_diff: Option<DistinctPair<ids::Seed>>,
-        mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
-        workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
-        faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        clock_diff: Option<DistinctPair<Option<clock::VirtualClockConfig>>>,
-        left_event_count: usize,
-        right_event_count: usize,
-        first_event_divergence: Option<Box<EventDivergence>>,
-    },
+    Identical { event_count: usize },
+    Different(TraceDifferencesWire),
 }
 
 impl From<TraceDiff> for TraceDiffWire {
     fn from(diff: TraceDiff) -> Self {
         match diff {
             TraceDiff::Identical { event_count } => Self::Identical { event_count },
-            TraceDiff::Different(differences) => {
-                let (left_event_count, right_event_count, first_event_divergence) =
-                    differences.events.into_parts();
-
-                Self::Different {
-                    seed_diff: differences.seed_diff,
-                    mode_diff: differences.mode_diff,
-                    workers_diff: differences.workers_diff,
-                    faults_diff: differences.faults_diff,
-                    clock_diff: differences.clock_diff,
-                    left_event_count,
-                    right_event_count,
-                    first_event_divergence: first_event_divergence.map(Box::new),
-                }
-            }
+            TraceDiff::Different(differences) => Self::Different((*differences).into()),
         }
     }
 }
@@ -870,31 +822,8 @@ impl TryFrom<TraceDiffWire> for TraceDiff {
     fn try_from(wire: TraceDiffWire) -> Result<Self, Self::Error> {
         match wire {
             TraceDiffWire::Identical { event_count } => Ok(Self::Identical { event_count }),
-            TraceDiffWire::Different {
-                seed_diff,
-                mode_diff,
-                workers_diff,
-                faults_diff,
-                clock_diff,
-                left_event_count,
-                right_event_count,
-                first_event_divergence,
-            } => {
-                let events = EventStreamDiff::new(
-                    left_event_count,
-                    right_event_count,
-                    first_event_divergence.map(|div| *div),
-                )?;
-                let differences = TraceDifferences::new_with_clock(
-                    seed_diff,
-                    mode_diff,
-                    workers_diff,
-                    faults_diff,
-                    clock_diff,
-                    events,
-                )?;
-
-                Ok(Self::Different(Box::new(differences)))
+            TraceDiffWire::Different(differences) => {
+                Ok(Self::Different(Box::new(differences.try_into()?)))
             }
         }
     }

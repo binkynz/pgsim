@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use pgsim_core::{coordinator, error as core_error, fault, ids, observer, policy};
+use pgsim_core::{
+    coordinator, effect, error as core_error, fault, ids, observer, policy,
+    policy::dpor::dependence, trace,
+};
 
 use crate::{
     broker::{self, state},
@@ -241,7 +244,7 @@ where
                 }
                 false
             }
-            coordinator::Decision::Step { step, worker } => self.grant_step_to(step, worker),
+            coordinator::Decision::Step { step, worker } => self.grant_step_to(step, worker, out),
             other => {
                 tracing::warn!(decision = ?other, "unhandled scheduler decision");
                 self.record_fatal_error(error::ProxyError::UnhandledSchedulerState {
@@ -253,24 +256,30 @@ where
         }
     }
 
-    fn grant_step_to(&mut self, step: ids::StepIndex, worker: ids::WorkerId) -> bool {
-        if let Some((conn, reply)) = self.connections.pop_waiter(worker) {
-            if reply.send(Ok(())).is_ok() {
-                if let Err(err) = self.connections.mark_active(conn, step) {
-                    self.record_fatal_error(err);
-                    return false;
+    fn grant_step_to(
+        &mut self,
+        step: ids::StepIndex,
+        worker: ids::WorkerId,
+        out: &mut Vec<broker::effects::BrokerEffect>,
+    ) -> bool {
+        if let Some(waiter) = self.connections.pop_waiter(worker) {
+            return match waiter {
+                broker::connections::StepWaiter::Database { conn, reply } => {
+                    if reply.send(Ok(())).is_ok() {
+                        if let Err(err) = self.connections.mark_active(conn, step) {
+                            self.record_fatal_error(err);
+                            return false;
+                        }
+                        return false;
+                    }
+
+                    self.requeue_or_park_worker(worker);
+                    true
                 }
-                return false;
-            }
-
-            if !self.connections.has_waiters(worker) && !self.connections.worker_has_active(worker)
-            {
-                self.park_if_idle(worker);
-            } else {
-                let _ = self.engines.coordinator.mark_runnable(worker);
-            }
-
-            return true;
+                broker::connections::StepWaiter::External { label, reply } => {
+                    self.complete_external_step(step, worker, label, reply, out)
+                }
+            };
         }
 
         if !self.connections.worker_has_active(worker) {
@@ -281,6 +290,101 @@ where
         let _ = self.engines.coordinator.mark_runnable(worker);
 
         false
+    }
+
+    fn complete_external_step(
+        &mut self,
+        step: ids::StepIndex,
+        worker: ids::WorkerId,
+        label: trace::EffectLabel,
+        reply: broker::connections::ExternalStepReply,
+        out: &mut Vec<broker::effects::BrokerEffect>,
+    ) -> bool {
+        if reply.is_closed() {
+            self.requeue_or_park_worker(worker);
+            return true;
+        }
+
+        let outcome = match self.engines.external_faults.evaluate(worker, &label) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = reply.send(Err(err.into()));
+                self.requeue_or_park_worker(worker);
+                return true;
+            }
+        };
+        let mut footprint = dependence::AccessFootprint::empty();
+        footprint.add_external_effect(label.clone());
+        self.ledger
+            .record_external_step_access(step, worker, footprint.clone());
+        self.engines
+            .coordinator
+            .record_step_access(step, worker, &footprint);
+
+        let blocked_by = self.engines.coordinator.lock_graph().blockers_of(worker);
+        let mut meta = trace::StepMetadata::new();
+        meta.external = Some(trace::ExternalStepMeta::new(label, outcome.fault()));
+        meta.blocked_by = blocked_by;
+
+        if let Err(err) = self
+            .engines
+            .coordinator
+            .complete_step_with_meta(worker, Some(meta))
+        {
+            let _ = reply.send(Err(err.into()));
+            self.requeue_or_park_worker(worker);
+            return true;
+        }
+
+        match self.advance_clock_after_step() {
+            Ok(Some(now)) => {
+                self.park_if_idle(worker);
+                if let Some(effect) = self.clock_sync.enqueue(
+                    now,
+                    broker::effects::SyncClockReply::ExternalStepComplete { outcome, reply },
+                ) {
+                    out.push(effect);
+                }
+                false
+            }
+            Ok(None) => {
+                let _ = reply.send(Ok(outcome));
+                self.park_if_idle(worker);
+                true
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                self.park_if_idle(worker);
+                true
+            }
+        }
+    }
+
+    fn requeue_or_park_worker(&mut self, worker: ids::WorkerId) {
+        if !self.connections.has_waiters(worker) && !self.connections.worker_has_active(worker) {
+            let _ = self.engines.coordinator.mark_parked(worker);
+        } else {
+            let _ = self.engines.coordinator.mark_runnable(worker);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::broker) fn test_grant_step(
+        &mut self,
+        step: ids::StepIndex,
+        worker: ids::WorkerId,
+    ) -> bool {
+        let mut out = Vec::new();
+        self.grant_step_to(step, worker, &mut out)
+    }
+
+    #[cfg(test)]
+    pub(in crate::broker) fn test_next_decision(
+        &mut self,
+    ) -> Result<coordinator::Decision, core_error::CoreError> {
+        self.park_idle_runnable_workers();
+        self.unpark_waiting_workers();
+        self.engines.coordinator.next_decision()
     }
 
     fn grant_done_waiters(&mut self) {
@@ -301,13 +405,25 @@ where
             .collect();
 
         for worker in done_waiters {
-            if let Some((conn, reply)) = self.connections.pop_waiter(worker) {
-                tracing::debug!(
-                    worker = %worker,
-                    conn = %conn,
-                    "granting unscheduled pass-through step on terminal Done worker"
-                );
-                let _ = reply.send(Ok(()));
+            if let Some(waiter) = self.connections.pop_waiter(worker) {
+                match waiter {
+                    broker::connections::StepWaiter::Database { conn, reply } => {
+                        tracing::debug!(
+                            worker = %worker,
+                            conn = %conn,
+                            "granting unscheduled pass-through step on terminal Done worker"
+                        );
+                        let _ = reply.send(Ok(()));
+                    }
+                    broker::connections::StepWaiter::External { label, reply } => {
+                        tracing::debug!(
+                            worker = %worker,
+                            label = %label,
+                            "granting unscheduled pass-through external step on terminal Done worker"
+                        );
+                        let _ = reply.send(Ok(effect::ExternalStepOutcome::Proceed));
+                    }
+                }
             }
         }
     }

@@ -3,7 +3,7 @@
 use std::{borrow::Cow, net::SocketAddr, path::PathBuf, str::FromStr};
 
 use clap::{Args, ValueEnum};
-use pgsim::core::{clock, fault, ids, policy::pct};
+use pgsim::core::{clock, effect, fault, ids, policy::pct, trace};
 use pgsim_proxy::{config as proxy_config, tls};
 
 use crate::{error, harness};
@@ -58,6 +58,47 @@ impl FromStr for FaultSpecArg {
                 raw: raw.to_owned(),
                 reason: err.to_string(),
             })
+    }
+}
+
+/// CLI representation of a single `--external-fault` argument.
+///
+/// Accepts both `<worker>:<occurrence>:<fault>` (wildcard label) and
+/// `<worker>:<label>:<occurrence>:<fault>`, with bare numeric or `w`-prefixed worker IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalFaultSpecArg(pub(crate) effect::ScheduledExternalFault);
+
+impl FromStr for ExternalFaultSpecArg {
+    type Err = error::CliError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        effect::ScheduledExternalFault::from_str(raw)
+            .map(Self)
+            .map_err(|err| error::CliError::InvalidExternalFaultSpec {
+                raw: raw.to_owned(),
+                reason: err.to_string(),
+            })
+    }
+}
+
+/// Resolves CLI `--external-fault` overrides into an [`effect::ExternalFaultPlan`].
+///
+/// When `cli_faults` is empty and `recorded` is `Some`, inherits
+/// [`trace::Trace::to_external_fault_plan`]. When `cli_faults` is non-empty, replaces the inherited
+/// plan with the explicitly supplied faults.
+pub(crate) fn resolve_external_fault_plan(
+    cli_faults: &[ExternalFaultSpecArg],
+    recorded: Option<&trace::Trace>,
+) -> Result<effect::ExternalFaultPlan, error::CliError> {
+    if !cli_faults.is_empty() {
+        return Ok(effect::ExternalFaultPlan::new(
+            cli_faults.iter().map(|spec| spec.0.clone()).collect(),
+        ));
+    }
+
+    match recorded {
+        Some(tr) => Ok(tr.to_external_fault_plan()?),
+        None => Ok(effect::ExternalFaultPlan::empty()),
     }
 }
 
@@ -416,26 +457,102 @@ impl PctArgs {
     }
 }
 
+/// Shared upstream endpoint and TLS flags flattened into `doctor` and [`CommonProxyArgs`].
+#[derive(Debug, Clone, Args)]
+pub(crate) struct UpstreamArgs {
+    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Upstream and client TLS flags.
+    #[command(flatten)]
+    pub(crate) tls: TlsArgs,
+}
+
+/// Shared proxy, control SQL, attribution, virtual clock, and external-fault flags flattened into
+/// `ExternalHarnessArgs`, `ServerListenArgs`, and `VerifyCmd`.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct CommonProxyArgs {
+    /// Upstream PostgreSQL URL and TLS flags.
+    #[command(flatten)]
+    pub(crate) target: UpstreamArgs,
+    /// Optional SQL executed once on the control connection before the first run and before
+    /// `--reset-sql`.
+    #[arg(long)]
+    pub(crate) setup_sql: Option<String>,
+    /// Optional SQL executed on the control connection before each run.
+    #[arg(long)]
+    pub(crate) reset_sql: Option<String>,
+    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
+    pub(crate) attribution: AttributionModeArg,
+    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
+    #[command(flatten)]
+    pub(crate) clock: ClockArgs,
+    /// Optional repeatable external side-effect fault schedule in `<worker>:<occurrence>:<fault>`
+    /// or `<worker>:<label>:<occurrence>:<fault>` format.
+    #[arg(long = "external-fault")]
+    pub(crate) external_faults: Vec<ExternalFaultSpecArg>,
+}
+
+/// Resolved external harness session plus retained CLI metadata.
+pub(crate) struct PreparedHarness {
+    /// Ready-to-run harness session (with `setup_sql` already executed).
+    pub(crate) session: harness::HarnessSession,
+    /// Parsed upstream PostgreSQL endpoint (retained for follow-up command formatting).
+    pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
+    pub(crate) trace_out: Option<PathBuf>,
+}
+
 /// Parsed external harness flags ready for command execution.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedHarnessArgs {
     /// Non-empty external harness command executed after `--`.
     pub(crate) command: harness::HarnessCommand,
-    /// Parsed upstream PostgreSQL endpoint.
-    pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Optional SQL executed once on the control connection before the first run and before
-    /// `--reset-sql`.
-    pub(crate) setup_sql: Option<String>,
-    /// Optional SQL executed on the control connection before every run.
-    pub(crate) reset_sql: Option<String>,
-    /// Connection-to-worker attribution mode passed to the simulation proxy.
-    pub(crate) attribution: proxy_config::AttributionMode,
-    /// Optional virtual clock flags (`--clock-initial-us`, `--clock-step-us`).
-    pub(crate) clock: ClockArgs,
-    /// Upstream and client TLS flags.
-    pub(crate) tls: TlsArgs,
+    /// Shared proxy, SQL, attribution, clock, TLS, and external-fault flags.
+    pub(crate) proxy: CommonProxyArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     pub(crate) trace_out: Option<PathBuf>,
+}
+
+impl ParsedHarnessArgs {
+    /// Resolves clock, TLS, and external-fault settings (inheriting from `recorded` when
+    /// provided), executes optional one-time `--setup-sql`, and returns a [`PreparedHarness`].
+    pub(crate) async fn build_session(
+        self,
+        recorded: Option<&trace::Trace>,
+    ) -> Result<PreparedHarness, error::CliError> {
+        let clock = match recorded {
+            Some(tr) => self.proxy.clock.resolve_or_inherit(tr.clock())?,
+            None => self.proxy.clock.resolve()?,
+        };
+        let tls = self.proxy.tls_resolved()?;
+        let external_faults = resolve_external_fault_plan(&self.proxy.external_faults, recorded)?;
+        let upstream = self.proxy.target.upstream.clone();
+        let ext_harness = harness::ExternalHarness::new(self.command, self.proxy.target.upstream)
+            .with_reset_sql(self.proxy.reset_sql)
+            .with_attribution(self.proxy.attribution.to_attribution_mode())
+            .with_clock(clock)
+            .with_tls(tls)
+            .with_external_faults(external_faults);
+
+        ext_harness
+            .run_setup_sql(self.proxy.setup_sql.as_deref())
+            .await?;
+
+        Ok(PreparedHarness {
+            session: harness::HarnessSession::new(ext_harness),
+            upstream,
+            trace_out: self.trace_out,
+        })
+    }
+}
+
+impl CommonProxyArgs {
+    /// Resolves upstream/client TLS configuration against the configured upstream endpoint.
+    pub(crate) fn tls_resolved(&self) -> Result<pgsim_proxy::tls::TlsPolicy, error::CliError> {
+        self.target.tls.resolve(&self.target.upstream)
+    }
 }
 
 /// Shared flags for subcommands executing an external harness command per simulation run.
@@ -450,25 +567,9 @@ Environment variables passed to the harness command after `--`:
   PGSIM_PHASE          baseline | fault | shrink | explore | fuzz | replay
   PGSIM_WORKERS        Comma-separated active worker IDs during shrink/replay (unset otherwise)")]
 pub(crate) struct ExternalHarnessArgs {
-    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Optional SQL executed once on the control connection before the first run and before
-    /// `--reset-sql`.
-    #[arg(long)]
-    pub(crate) setup_sql: Option<String>,
-    /// Optional SQL executed on the control connection before each run.
-    #[arg(long)]
-    pub(crate) reset_sql: Option<String>,
-    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
-    #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
-    pub(crate) attribution: AttributionModeArg,
-    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
+    /// Shared proxy, control SQL, attribution, clock, TLS, and external-fault flags.
     #[command(flatten)]
-    pub(crate) clock: ClockArgs,
-    /// Upstream and client TLS flags.
-    #[command(flatten)]
-    pub(crate) tls: TlsArgs,
+    pub(crate) proxy: CommonProxyArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
@@ -484,12 +585,7 @@ impl ExternalHarnessArgs {
 
         Ok(ParsedHarnessArgs {
             command,
-            upstream: self.upstream,
-            setup_sql: self.setup_sql,
-            reset_sql: self.reset_sql,
-            attribution: self.attribution.to_attribution_mode(),
-            clock: self.clock,
-            tls: self.tls,
+            proxy: self.proxy,
             trace_out: self.trace_out,
         })
     }
@@ -504,29 +600,12 @@ pub(crate) struct ServerListenArgs {
     /// Local listen address for the NDJSON Control RPC server.
     #[arg(long, default_value = "127.0.0.1:6433")]
     pub(crate) rpc_listen: SocketAddr,
-    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Optional SQL executed once on the control connection before listeners start (or before the
-    /// first run) and before `--reset-sql`.
-    #[arg(long)]
-    pub(crate) setup_sql: Option<String>,
-    /// Optional SQL executed on the control connection before listeners start (sidecar mode) or
-    /// before the run (one-shot `replay -- <cmd>`).
-    #[arg(long)]
-    pub(crate) reset_sql: Option<String>,
+    /// Shared proxy, control SQL, attribution, clock, TLS, and external-fault flags.
+    #[command(flatten)]
+    pub(crate) proxy: CommonProxyArgs,
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = FaultPolicyArg::Strict)]
     pub(crate) fault_policy: FaultPolicyArg,
-    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
-    #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
-    pub(crate) attribution: AttributionModeArg,
-    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
-    #[command(flatten)]
-    pub(crate) clock: ClockArgs,
-    /// Upstream and client TLS flags.
-    #[command(flatten)]
-    pub(crate) tls: TlsArgs,
     /// Optional output path for the redacted `.trace` v1 JSON file.
     ///
     /// Sidecar `proxy` / `replay` (without `-- <cmd>`) write `--trace-out` on completion.
@@ -859,7 +938,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed parsing {label}: {e}"));
             match cli.command {
                 crate::Command::Proxy(cmd) => {
-                    assert_eq!(cmd.server.attribution, AttributionModeArg::Explicit);
+                    assert_eq!(cmd.server.proxy.attribution, AttributionModeArg::Explicit);
                 }
                 crate::Command::Replay(cmd) => {
                     let expected = if label == "replay_oneshot" {
@@ -867,22 +946,34 @@ mod tests {
                     } else {
                         AttributionModeArg::Explicit
                     };
-                    assert_eq!(cmd.server.attribution, expected);
+                    assert_eq!(cmd.server.proxy.attribution, expected);
                 }
                 crate::Command::Sweep(cmd) => {
-                    assert_eq!(cmd.harness.attribution, AttributionModeArg::AutoAssign);
+                    assert_eq!(
+                        cmd.harness.proxy.attribution,
+                        AttributionModeArg::AutoAssign
+                    );
                 }
                 crate::Command::Shrink(cmd) => {
-                    assert_eq!(cmd.harness.attribution, AttributionModeArg::DynamicSession);
+                    assert_eq!(
+                        cmd.harness.proxy.attribution,
+                        AttributionModeArg::DynamicSession
+                    );
                 }
                 crate::Command::Explore(cmd) => {
-                    assert_eq!(cmd.harness.attribution, AttributionModeArg::AutoAssign);
+                    assert_eq!(
+                        cmd.harness.proxy.attribution,
+                        AttributionModeArg::AutoAssign
+                    );
                 }
                 crate::Command::Fuzz(cmd) => {
-                    assert_eq!(cmd.harness.attribution, AttributionModeArg::DynamicSession);
+                    assert_eq!(
+                        cmd.harness.proxy.attribution,
+                        AttributionModeArg::DynamicSession
+                    );
                 }
                 crate::Command::Verify(cmd) => {
-                    assert_eq!(cmd.attribution, AttributionModeArg::AutoAssign);
+                    assert_eq!(cmd.proxy.attribution, AttributionModeArg::AutoAssign);
                 }
                 other => panic!("unexpected command variant for {label}: {other:?}"),
             }
@@ -1094,31 +1185,164 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
             match cli.command {
                 crate::Command::Doctor(c) => {
-                    assert_eq!(c.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(c.target.tls.upstream_tls, UpstreamTlsModeArg::Require);
                 }
                 crate::Command::Proxy(c) => {
-                    assert_eq!(c.server.tls.upstream_tls, UpstreamTlsModeArg::VerifyCa);
+                    assert_eq!(
+                        c.server.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::VerifyCa
+                    );
                 }
                 crate::Command::Replay(c) => {
-                    assert_eq!(c.server.tls.upstream_tls, UpstreamTlsModeArg::VerifyFull);
+                    assert_eq!(
+                        c.server.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::VerifyFull
+                    );
                 }
                 crate::Command::Sweep(c) => {
-                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(
+                        c.harness.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::Require
+                    );
                 }
                 crate::Command::Shrink(c) => {
-                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(
+                        c.harness.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::Require
+                    );
                 }
                 crate::Command::Explore(c) => {
-                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(
+                        c.harness.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::Require
+                    );
                 }
                 crate::Command::Fuzz(c) => {
-                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(
+                        c.harness.proxy.target.tls.upstream_tls,
+                        UpstreamTlsModeArg::Require
+                    );
                 }
                 crate::Command::Verify(c) => {
-                    assert_eq!(c.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                    assert_eq!(c.proxy.target.tls.upstream_tls, UpstreamTlsModeArg::Require);
                 }
                 other => panic!("unexpected command variant: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn external_fault_flag_parses_and_resolves_inheritance() {
+        let upstream = "postgres://postgres@127.0.0.1:1/postgres";
+        let commands: &[&[&str]] = &[
+            &[
+                "pgsim",
+                "proxy",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "1:0:timeout",
+            ],
+            &[
+                "pgsim",
+                "replay",
+                "in.trace",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w2:charge_stripe:1:ambiguous_outcome",
+            ],
+            &[
+                "pgsim",
+                "verify",
+                "./traces",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w1:0:unavailable",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "sweep",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w1:0:timeout",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "shrink",
+                "in.trace",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w1:0:timeout",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "explore",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w1:0:timeout",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "fuzz",
+                "--upstream",
+                upstream,
+                "--external-fault",
+                "w1:0:timeout",
+                "--",
+                "true",
+            ],
+        ];
+
+        for argv in commands {
+            let parsed = crate::Cli::try_parse_from(*argv);
+            assert!(parsed.is_ok(), "failed to parse {argv:?}: {parsed:?}");
+        }
+
+        let mut meta = trace::StepMetadata::new();
+        meta.external = Some(trace::ExternalStepMeta::new(
+            trace::EffectLabel::new("charge_stripe").unwrap(),
+            Some(effect::ExternalFault::AmbiguousOutcome),
+        ));
+        let recorded = trace::Trace::new(
+            ids::Seed(1),
+            pgsim::core::policy::ExplorationMode::Scripted,
+            vec![ids::WorkerId(1)],
+            Vec::new(),
+            vec![trace::TraceEvent::Step {
+                step: ids::StepIndex(0),
+                worker: ids::WorkerId(1),
+                meta: Some(meta),
+            }],
+        )
+        .unwrap();
+
+        let inherited = resolve_external_fault_plan(&[], Some(&recorded)).unwrap();
+        assert_eq!(inherited.scheduled().len(), 1);
+        assert_eq!(
+            inherited.scheduled()[0].fault,
+            effect::ExternalFault::AmbiguousOutcome
+        );
+
+        let override_arg = ExternalFaultSpecArg::from_str("w1:0:timeout").unwrap();
+        let overridden = resolve_external_fault_plan(&[override_arg], Some(&recorded)).unwrap();
+        assert_eq!(overridden.scheduled().len(), 1);
+        assert_eq!(
+            overridden.scheduled()[0].fault,
+            effect::ExternalFault::Timeout
+        );
+        assert!(overridden.scheduled()[0].label.is_none());
     }
 }

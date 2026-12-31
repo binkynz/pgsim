@@ -182,8 +182,20 @@ where
             .coordinator
             .complete_step_with_meta(worker, Some(meta))?;
 
+        let sync_target = self.advance_clock_after_step()?;
+        self.park_if_idle(worker);
+
+        Ok(sync_target)
+    }
+
+    /// Advances the virtual clock after a completed decision step and records
+    /// [`trace::TraceEvent::ClockAdvanced`] when automatic per-step time advancement is enabled.
+    pub(super) fn advance_clock_after_step(
+        &mut self,
+    ) -> Result<Option<clock::SimTimestamp>, error::ProxyError> {
         let advanced = self.engines.clock.on_step_completed()?;
-        let sync_target = advanced.map(|(delta, now)| {
+
+        Ok(advanced.map(|(delta, now)| {
             let step = self.engines.coordinator.current_step();
             self.engines
                 .coordinator
@@ -195,11 +207,7 @@ where
                 });
 
             now
-        });
-
-        self.park_if_idle(worker);
-
-        Ok(sync_target)
+        }))
     }
 
     pub(super) fn release_removed_step_state(

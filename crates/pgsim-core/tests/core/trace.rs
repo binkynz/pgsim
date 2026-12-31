@@ -38,7 +38,11 @@ fn trace_round_trips_json_and_validates_invariants() {
     assert_eq!(parsed.format_version(), trace::TRACE_FORMAT_VERSION);
     assert_eq!(parsed.to_scripted_steps(), vec![w1]);
     assert_eq!(
-        parsed.to_fault_plan(fault::FaultPolicy::strict()).faults(),
+        parsed
+            .to_fault_plan(fault::FaultPolicy::strict())
+            .faults()
+            .cloned()
+            .collect::<Vec<_>>(),
         tr.faults()
     );
 
@@ -798,4 +802,124 @@ fn clock_metadata_and_events_round_trip_validate_and_diff() {
     let rendered = tr_a.render_timeline();
     assert!(rendered.contains("clock=2023-11-14T22:13:20.000000Z (+100000us/step)"));
     assert!(rendered.contains("clock_advances=1"));
+}
+
+#[test]
+fn trace_roundtrips_external_effects_renders_timeline_and_reconstructs_fault_plan() {
+    use pgsim_core::effect;
+
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let charge = trace::EffectLabel::new("charge_stripe").unwrap();
+    let email = trace::EffectLabel::new("send_email").unwrap();
+
+    assert!(matches!(
+        trace::EffectLabel::new(""),
+        Err(error::CoreError::InvalidEffectLabel { .. })
+    ));
+    assert!(matches!(
+        trace::EffectLabel::new("bad\nlabel"),
+        Err(error::CoreError::InvalidEffectLabel { .. })
+    ));
+    assert!(matches!(
+        trace::EffectLabel::new("a".repeat(trace::MAX_EFFECT_LABEL_BYTES + 1)),
+        Err(error::CoreError::InvalidEffectLabel { .. })
+    ));
+
+    let mut m0 = trace::StepMetadata::new();
+    m0.external = Some(trace::ExternalStepMeta::new(email.clone(), None));
+    assert!(!m0.is_empty());
+
+    let mut m1 = trace::StepMetadata::new();
+    m1.external = Some(trace::ExternalStepMeta::new(
+        charge.clone(),
+        Some(effect::ExternalFault::AmbiguousOutcome),
+    ));
+
+    let mut m2 = trace::StepMetadata::new();
+    m2.external = Some(trace::ExternalStepMeta::new(
+        charge.clone(),
+        Some(effect::ExternalFault::Timeout),
+    ));
+
+    let tr = trace::Trace::new(
+        ids::Seed(11),
+        policy::ExplorationMode::BoundedExhaustive,
+        vec![w1, w2],
+        Vec::new(),
+        vec![
+            trace::TraceEvent::Step {
+                step: ids::StepIndex(0),
+                worker: w1,
+                meta: Some(m0),
+            },
+            trace::TraceEvent::Step {
+                step: ids::StepIndex(1),
+                worker: w1,
+                meta: Some(m1),
+            },
+            trace::TraceEvent::Step {
+                step: ids::StepIndex(2),
+                worker: w2,
+                meta: Some(m2),
+            },
+        ],
+    )
+    .unwrap();
+
+    let json = tr.to_json().unwrap();
+    let decoded = trace::Trace::from_json(&json).unwrap();
+    assert_eq!(decoded, tr);
+
+    let timeline = decoded.render_timeline();
+    assert!(timeline.contains("ext:send_email"));
+    assert!(timeline.contains("ext:charge_stripe ext_fault=ambiguous_outcome"));
+    assert!(timeline.contains("ext:charge_stripe ext_fault=timeout"));
+
+    let mut plan = decoded.to_external_fault_plan().unwrap();
+    assert_eq!(plan.scheduled().len(), 2);
+    assert_eq!(
+        plan.evaluate(w1, &email).unwrap(),
+        effect::ExternalStepOutcome::Proceed
+    );
+    assert_eq!(
+        plan.evaluate(w1, &charge).unwrap(),
+        effect::ExternalStepOutcome::InjectFault {
+            fault: effect::ExternalFault::AmbiguousOutcome
+        }
+    );
+    assert_eq!(
+        plan.evaluate(w2, &charge).unwrap(),
+        effect::ExternalStepOutcome::InjectFault {
+            fault: effect::ExternalFault::Timeout
+        }
+    );
+}
+
+#[test]
+fn trace_rejects_orphan_external_fault_without_effect_label() {
+    for meta_json in [
+        r#"{"external_fault":"unavailable"}"#,
+        r#"{"external_effect":null,"external_fault":"unavailable"}"#,
+    ] {
+        let raw = format!(
+            r#"{{"format_version":1,"seed":1,"mode":"pct","workers":[1],"faults":[],"events":[{{"type":"step","step":0,"worker":1,"meta":{meta_json}}}]}}"#
+        );
+        let parsed = trace::Trace::from_json(&raw).unwrap_err();
+        assert!(
+            matches!(
+                &parsed,
+                error::CoreError::TraceCodec(msg) if msg.contains("without external_effect")
+            ),
+            "unexpected error for {meta_json}: {parsed:?}"
+        );
+    }
+
+    // Standalone StepMetadata deserialization must also reject orphan external_fault.
+    let err =
+        serde_json::from_str::<trace::StepMetadata>(r#"{"external_fault":"timeout"}"#).unwrap_err();
+    assert!(
+        err.to_string().contains("without external_effect"),
+        "unexpected standalone StepMetadata error: {err}"
+    );
 }

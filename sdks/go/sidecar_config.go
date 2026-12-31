@@ -26,6 +26,7 @@ type commonSidecarConfig struct {
 	clockInitialUs  *int64
 	clockStepUs     *uint64
 	tls             TLSOptions
+	externalFaults  []string
 	setupSQL        string
 	resetSQL        string
 	traceOut        string
@@ -301,6 +302,40 @@ func WithClientTLS(certPath, keyPath string) CommonOption {
 	})
 }
 
+func validateExternalFaultSpec(spec string) error {
+	if strings.TrimSpace(spec) == "" {
+		return fmt.Errorf("external_fault must not be empty")
+	}
+	if strings.HasPrefix(spec, "-") {
+		return fmt.Errorf("external_fault must not start with \"-\": %q", spec)
+	}
+	return nil
+}
+
+// WithExternalFault validates and appends one --external-fault specification for proxy or replay mode.
+func WithExternalFault(spec string) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if err := validateExternalFaultSpec(spec); err != nil {
+			return err
+		}
+		c.externalFaults = append(c.externalFaults, spec)
+		return nil
+	})
+}
+
+// WithExternalFaults validates and appends --external-fault specifications for proxy or replay mode.
+func WithExternalFaults(faults ...string) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		for _, spec := range faults {
+			if err := validateExternalFaultSpec(spec); err != nil {
+				return err
+			}
+		}
+		c.externalFaults = append(c.externalFaults, faults...)
+		return nil
+	})
+}
+
 // WithSeed sets the deterministic PCT seed for proxy mode.
 func WithSeed(seed uint64) ProxyOption {
 	return proxyOptionFunc(func(m *proxyModeConfig) error {
@@ -412,6 +447,9 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 		args = append(args, "--clock-step-us", strconv.FormatUint(*common.clockStepUs, 10))
 	}
 	args = common.tls.appendArgs(args)
+	for _, spec := range common.externalFaults {
+		args = append(args, "--external-fault", spec)
+	}
 	if common.setupSQL != "" {
 		args = append(args, "--setup-sql", common.setupSQL)
 	}

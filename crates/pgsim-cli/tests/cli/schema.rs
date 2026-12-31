@@ -877,4 +877,29 @@ fn schema_and_serde_reject_unknown_fields_and_non_canonical_keys() {
         )
         .is_err()
     );
+
+    // external_fault without external_effect must fail schema on StepMetadata.
+    let step_meta_def = &trace_schema["$defs"]["StepMetadata"];
+    let orphan_ext_fault = serde_json::json!({
+        "external_fault": "timeout"
+    });
+    assert!(
+        validate_against_schema(
+            &trace_schema,
+            step_meta_def,
+            &orphan_ext_fault,
+            "orphan_ext_fault"
+        )
+        .is_err()
+    );
+    let cli_step_meta_def = &cli_schema["$defs"]["StepMetadata"];
+    assert!(
+        validate_against_schema(
+            &cli_schema,
+            cli_step_meta_def,
+            &orphan_ext_fault,
+            "cli_orphan_ext_fault"
+        )
+        .is_err()
+    );
 }

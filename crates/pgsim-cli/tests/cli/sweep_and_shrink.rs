@@ -105,10 +105,10 @@ async fn sweep_detects_ambiguous_commit_writes_trace_and_outputs_json() {
         assert_eq!(env.data.fault.kind, fault::FaultKind::AmbiguousCommit);
         assert!(env.data.triggered_fault.is_some());
         assert!(env.data.faults_tested >= 1);
-        let saved = env.data.saved_trace.as_ref().unwrap();
+        let saved = env.data.failure.saved_trace.as_ref().unwrap();
         assert!(saved.next_commands.is_some());
-        assert!(env.data.harness.harness_stderr_tail.is_some());
-        assert_eq!(env.data.harness.harness_exit_code, Some(1));
+        assert!(env.data.failure.harness.harness_stderr_tail.is_some());
+        assert_eq!(env.data.failure.harness.harness_exit_code, Some(1));
         assert!(env.data.shrunk.is_none());
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
@@ -188,15 +188,16 @@ async fn sweep_stops_on_baseline_failed_with_zero_faults_tested() {
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "baseline_failed");
         assert_eq!(env.data.faults_tested, 0);
-        assert!(env.data.reason.contains("boom line 1"));
+        assert!(env.data.failure.reason.contains("boom line 1"));
         assert!(
             env.data
+                .failure
                 .harness
                 .harness_stdout_tail
                 .as_deref()
                 .is_some_and(|s| s.contains("out marker"))
         );
-        assert_eq!(env.data.harness.harness_exit_code, Some(1));
+        assert_eq!(env.data.failure.harness.harness_exit_code, Some(1));
     })
     .await
     .unwrap();
@@ -250,13 +251,16 @@ async fn shrink_minimizes_multi_worker_multi_fault_trace_json() {
             serde_json::from_value(raw).unwrap();
         assert_eq!(env.command, "shrink");
         assert_eq!(env.outcome, "reproduced");
-        assert!(env.data.final_size < env.data.initial_size);
-        assert_eq!(env.data.workers, vec![ids::WorkerId(1)]);
-        assert_eq!(env.data.faults.len(), 1);
-        assert_eq!(env.data.faults[0].worker, ids::WorkerId(1));
-        assert_eq!(env.data.faults[0].site_index, ids::SiteIndex(3));
-        assert_eq!(env.data.faults[0].kind, fault::FaultKind::AmbiguousCommit);
-        assert!(env.data.preemptions.is_empty());
+        assert!(env.data.candidate.final_size < env.data.candidate.initial_size);
+        assert_eq!(env.data.candidate.workers, vec![ids::WorkerId(1)]);
+        assert_eq!(env.data.candidate.faults.len(), 1);
+        assert_eq!(env.data.candidate.faults[0].worker, ids::WorkerId(1));
+        assert_eq!(env.data.candidate.faults[0].site_index, ids::SiteIndex(3));
+        assert_eq!(
+            env.data.candidate.faults[0].kind,
+            fault::FaultKind::AmbiguousCommit
+        );
+        assert!(env.data.candidate.preemptions.is_empty());
         let saved = env.data.saved_trace.as_ref().unwrap();
         assert!(saved.next_commands.is_some());
 
@@ -319,7 +323,7 @@ async fn shrink_non_reproducing_trace_exits_nonzero_without_writing_trace_out() 
         let env: output::CommandEnvelope<output::ShrinkNotReproducedData> =
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "not_reproduced");
-        assert_eq!(env.data.evaluations, 1);
+        assert_eq!(env.data.attempt.evaluations, 1);
         assert!(!out_file.path().exists());
     })
     .await
@@ -398,15 +402,27 @@ async fn shrink_classifies_choice_diverged_as_irrelevant_and_preserves_best_trac
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "reproduced");
         assert_eq!(
-            env.data.choices.len(),
+            env.data.candidate.choices.len(),
             2,
             "ChoiceDiverged must not drop choice 0: {:?}",
-            env.data.choices
+            env.data.candidate.choices
         );
-        assert_eq!(env.data.choices[0].index(), choice::ChoiceIndex(0));
-        assert_eq!(env.data.choices[0].value(), choice::ChoiceValue(1));
-        assert_eq!(env.data.choices[1].index(), choice::ChoiceIndex(1));
-        assert_eq!(env.data.choices[1].value(), choice::ChoiceValue(3));
+        assert_eq!(
+            env.data.candidate.choices[0].index(),
+            choice::ChoiceIndex(0)
+        );
+        assert_eq!(
+            env.data.candidate.choices[0].value(),
+            choice::ChoiceValue(1)
+        );
+        assert_eq!(
+            env.data.candidate.choices[1].index(),
+            choice::ChoiceIndex(1)
+        );
+        assert_eq!(
+            env.data.candidate.choices[1].value(),
+            choice::ChoiceValue(3)
+        );
 
         let raw_min = fs::read_to_string(out_file.path()).unwrap();
         let min_trace = trace::Trace::from_json(&raw_min).unwrap();
@@ -592,19 +608,12 @@ async fn sweep_auto_shrink_attaches_shrunk_summary_and_writes_minimized_trace() 
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "failure_found");
         match env.data.shrunk {
-            Some(output::ShrunkSummaryJson::Reproduced {
-                initial_size,
-                final_size,
-                evaluations,
-                workers,
-                faults,
-                ..
-            }) => {
-                assert!(evaluations >= 1);
-                assert!(final_size <= initial_size);
-                assert_eq!(workers, vec![ids::WorkerId(1)]);
-                assert_eq!(faults.len(), 1);
-                assert_eq!(faults[0].kind, fault::FaultKind::AmbiguousCommit);
+            Some(output::ShrunkSummaryJson::Reproduced(c)) => {
+                assert!(c.evaluations >= 1);
+                assert!(c.final_size <= c.initial_size);
+                assert_eq!(c.workers, vec![ids::WorkerId(1)]);
+                assert_eq!(c.faults.len(), 1);
+                assert_eq!(c.faults[0].kind, fault::FaultKind::AmbiguousCommit);
             }
             other => panic!("expected Reproduced shrunk summary, got {other:?}"),
         }

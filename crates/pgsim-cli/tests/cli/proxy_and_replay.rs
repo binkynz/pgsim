@@ -1046,16 +1046,17 @@ sys.exit(1)
             serde_json::from_str(&fail_out.stdout).unwrap();
         assert_eq!(fail_env.command, "replay");
         assert_eq!(fail_env.outcome, "failed");
-        assert_eq!(fail_env.data.harness.harness_exit_code, Some(1));
+        assert_eq!(fail_env.data.failure.harness.harness_exit_code, Some(1));
         assert!(
             fail_env
                 .data
+                .failure
                 .harness
                 .harness_stderr_tail
                 .as_deref()
                 .is_some_and(|s| s.contains("reproduced bug"))
         );
-        let saved = fail_env.data.saved_trace.unwrap();
+        let saved = fail_env.data.failure.saved_trace.unwrap();
         let next = saved.next_commands.unwrap();
         assert!(next.replay.ends_with(" -- <cmd>"), "next: {next:?}");
         let saved_raw = fs::read_to_string(fail_out_trace.path()).unwrap();

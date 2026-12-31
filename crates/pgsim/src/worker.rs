@@ -2,7 +2,7 @@
 
 use std::{fmt, net::SocketAddr, ops::Range};
 
-use pgsim_core::{choice, clock, error as core_error, ids, trace};
+use pgsim_core::{choice, clock, effect, error as core_error, ids, trace};
 use pgsim_proxy::{broker, config as proxy_config};
 
 use crate::error;
@@ -166,6 +166,27 @@ impl WorkerHandle {
         self.broker.checkpoint(self.id, validated).await?;
 
         Ok(())
+    }
+
+    /// Schedules a cross-service external side-effect step under `label`.
+    ///
+    /// Participates in deterministic scheduling, DPOR dependence tracking (steps sharing a label
+    /// conflict; disjoint labels commute), virtual-clock advancement, `.trace` v1 persistence, and
+    /// external fault injection. Callers must never place credentials, raw SQL text, request
+    /// bodies, or parameter values in `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Core`] if `label` is empty, exceeds
+    /// [`trace::MAX_EFFECT_LABEL_BYTES`], or contains ASCII control characters, or
+    /// [`error::SimError::Proxy`] if the broker closed or rejected the step.
+    pub async fn external_step(
+        &self,
+        label: impl AsRef<str>,
+    ) -> Result<effect::ExternalStepOutcome, error::SimError> {
+        let validated = trace::EffectLabel::new(label.as_ref())?;
+
+        Ok(self.broker.external_step(self.id, validated).await?)
     }
 
     /// Marks this worker temporarily parked outside PostgreSQL.

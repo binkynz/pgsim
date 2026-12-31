@@ -11,6 +11,7 @@ export type {
   ChoiceResponse,
   ClockResponse,
   ErrorResponse,
+  ExternalStepResponse,
   HelloResponse,
   OkResponse,
   RpcRequest,

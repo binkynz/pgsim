@@ -27,6 +27,7 @@ from ._runner_decode import (
 from ._runner_exec import (
     _append_clock_args,
     _append_common_tail,
+    _append_external_fault_args,
     _append_tls_args,
     _format_worker_arg,
     _parse_enum_sequence,
@@ -36,6 +37,7 @@ from ._runner_exec import (
     _run_cli_json,
     _start_cli_command,
     _validate_clock_args,
+    _validate_external_fault_specs,
     _validate_extra_args,
     _validate_int_bound,
     _validate_optional_sql,
@@ -165,6 +167,7 @@ def explore(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     auto_shrink: bool = False,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -203,6 +206,7 @@ def explore(
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
+    validated_external_faults = _validate_external_fault_specs(external_faults)
     _validate_optional_sql("setup_sql", setup_sql)
     _validate_optional_sql("reset_sql", reset_sql)
 
@@ -235,6 +239,7 @@ def explore(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     if auto_shrink:
         cmd.append("--auto-shrink")
     if validated_trace_out is not None:
@@ -316,6 +321,7 @@ def sweep(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     sampling: SamplingStrategyInput | None = None,
     include_tx_control: bool = False,
     max_faults: int | None = None,
@@ -363,6 +369,7 @@ def sweep(
         SamplingStrategy.coerce(sampling).value if sampling is not None else None
     )
     worker_tokens = [_format_worker_arg(worker) for worker in workers]
+    validated_external_faults = _validate_external_fault_specs(external_faults)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("sweep", upstream=upstream, binary=binary)
@@ -394,6 +401,7 @@ def sweep(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     if parsed_sampling is not None:
         cmd.extend(["--sampling", parsed_sampling])
     if include_tx_control:
@@ -492,6 +500,7 @@ def fuzz(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     auto_shrink: bool = False,
@@ -533,6 +542,7 @@ def fuzz(
         "max_preemptions", max_preemptions, minimum=0, maximum=MAX_WORKER_ID
     )
     _validate_int_bound("yield_budget", yield_budget, minimum=1)
+    validated_external_faults = _validate_external_fault_specs(external_faults)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("fuzz", upstream=upstream, binary=binary)
@@ -560,6 +570,7 @@ def fuzz(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     if max_preemptions is not None:
         cmd.extend(["--max-preemptions", str(max_preemptions)])
     if yield_budget is not None:
@@ -653,6 +664,7 @@ def shrink(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -684,6 +696,7 @@ def shrink(
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
+    validated_external_faults = _validate_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("shrink", upstream=upstream, binary=binary)
     if yield_budget is not None:
@@ -702,6 +715,7 @@ def shrink(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -779,6 +793,7 @@ def replay(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -813,6 +828,7 @@ def replay(
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
+    validated_external_faults = _validate_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
     if parsed_divergence is not None:
@@ -831,6 +847,7 @@ def replay(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -928,6 +945,7 @@ def verify(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     divergence: DivergenceModeInput | None = None,
     fail_fast: bool = False,
     binary: str | None = None,
@@ -970,6 +988,7 @@ def verify(
     parsed_divergence = (
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
+    validated_external_faults = _validate_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("verify", upstream=upstream, binary=binary)
     if parsed_fault_policy is not None:
@@ -986,6 +1005,7 @@ def verify(
         client_tls_cert=client_cert,
         client_tls_key=client_key,
     )
+    _append_external_fault_args(cmd, validated_external_faults)
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])
     if fail_fast:

@@ -7,6 +7,7 @@ mod attribution;
 mod clock;
 mod coverage;
 mod explore;
+mod external_effects;
 mod protocol_stress;
 mod scenario;
 mod scenarios;

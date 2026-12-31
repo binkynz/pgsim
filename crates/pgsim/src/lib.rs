@@ -28,6 +28,8 @@ macro_rules! nz {
 pub use pgsim_core::{
     self as core,
     clock::{ClockDelta, ClockPolicy, SimTimestamp, VirtualClockConfig},
+    effect::{ExternalFault, ExternalFaultPlan, ExternalStepOutcome, ScheduledExternalFault},
+    trace::EffectLabel,
 };
 #[cfg(feature = "tls")]
 pub use pgsim_proxy::tls::{VerifiedClientTls, VerifiedServerTls};

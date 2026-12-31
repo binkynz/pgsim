@@ -22,7 +22,8 @@ pub async fn wait_for_pg_lock_wait(url: &str, application_name: &str) {
             .query_one(
                 "SELECT EXISTS( \
                      SELECT 1 FROM pg_stat_activity \
-                     WHERE application_name = $1 \
+                     WHERE datname = current_database() \
+                       AND application_name = $1 \
                        AND state = 'active' \
                        AND wait_event_type = 'Lock' \
                  )",

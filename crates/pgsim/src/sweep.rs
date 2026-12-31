@@ -2,10 +2,10 @@
 
 use std::{
     future::{self, Future},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-use pgsim_core::{fault, trace};
+use pgsim_core::fault;
 
 use crate::{diagnostics, shrink, sim};
 
@@ -125,50 +125,20 @@ impl diagnostics::HasFailureArtifacts for SweepOutcome {
     }
 }
 
+diagnostics::impl_outcome_artifact_accessors!(
+    SweepOutcome,
+    passed_doc =
+        "Returns `true` when the baseline and every single-fault run satisfied the invariant.",
+    failed_doc =
+        "Returns `true` when either the baseline or a single-fault run violated the invariant.",
+    reason_doc = "Returns the invariant violation message when the sweep stopped on a failure.",
+    assert_passed_doc =
+        "Asserts that the baseline and every single-fault run passed the invariant.",
+    assert_failed_doc = "Asserts that the sweep discovered a baseline or single-fault violation.",
+    assert_failed_msg = "expected sweep to fail, but all runs passed",
+);
+
 impl SweepOutcome {
-    /// Returns `true` when the baseline and every single-fault run satisfied the invariant.
-    #[must_use]
-    pub const fn is_passed(&self) -> bool {
-        matches!(self, Self::AllPassed { .. })
-    }
-
-    /// Returns `true` when either the baseline or a single-fault run violated the invariant.
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        !self.is_passed()
-    }
-
-    /// Returns the invariant violation message when the sweep stopped on a failure.
-    #[must_use]
-    pub fn failure_reason(&self) -> Option<&str> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.reason)
-    }
-
-    /// Returns the auto-shrink outcome when shrinking ran after a failure.
-    #[must_use]
-    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.shrunk)
-    }
-
-    /// Returns the saved failing trace path, if `save_trace()` persisted one.
-    #[must_use]
-    pub fn trace_path(&self) -> Option<&Path> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.trace_path)
-    }
-
-    /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
-    /// trace, or the initial failing trace otherwise.
-    #[must_use]
-    pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.failing_trace())
-    }
-
-    /// Asserts that the baseline and every single-fault run passed the invariant.
-    #[track_caller]
-    pub fn assert_passed(&self) {
-        assert!(self.is_passed(), "{}", self.format_failure_report());
-    }
-
     /// Formats a rich multi-line diagnostic report for failure variants.
     pub(crate) fn format_failure_report(&self) -> String {
         let Some(artifacts) = diagnostics::HasFailureArtifacts::failure_artifacts(self) else {
@@ -201,26 +171,6 @@ impl SweepOutcome {
                 secondary_field: None,
                 primary_initial_field: Some(("fault", fault.to_string())),
             }),
-        }
-    }
-
-    /// Asserts that the sweep discovered a baseline or single-fault violation.
-    #[track_caller]
-    pub fn assert_failed(&self) {
-        assert!(
-            self.is_failed(),
-            "expected sweep to fail, but all runs passed"
-        );
-    }
-
-    /// Attaches post-failure auto-shrink and saved-trace metadata.
-    pub(crate) fn attach_failure_artifacts(
-        &mut self,
-        shrunk_outcome: Option<shrink::ShrinkOutcome>,
-        saved_trace_path: Option<PathBuf>,
-    ) {
-        if let Some(slot) = diagnostics::HasFailureArtifacts::failure_artifacts_mut(self) {
-            slot.attach(shrunk_outcome, saved_trace_path);
         }
     }
 }
@@ -460,7 +410,9 @@ mod tests {
                 |plan| {
                     let sites = sites.clone();
                     async move {
-                        let fired = plan.map(|p| p.faults().to_vec()).unwrap_or_default();
+                        let fired = plan
+                            .map(|p| p.faults().cloned().collect())
+                            .unwrap_or_default();
 
                         Ok::<_, error::SimError>(stub_outcome(sites, fired))
                     }
@@ -510,7 +462,9 @@ mod tests {
                 |plan| {
                     let sites = sites.clone();
                     async move {
-                        let fired = plan.map(|p| p.faults().to_vec()).unwrap_or_default();
+                        let fired = plan
+                            .map(|p| p.faults().cloned().collect())
+                            .unwrap_or_default();
 
                         Ok::<_, error::SimError>(stub_outcome(sites, fired))
                     }

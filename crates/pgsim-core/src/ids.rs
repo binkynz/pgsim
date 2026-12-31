@@ -1,6 +1,7 @@
 //! Strongly typed identifiers, counters, seeds, and scheduling bounds.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     num::{NonZeroU64, NonZeroUsize},
     str::FromStr,
@@ -93,6 +94,91 @@ impl From<u32> for WorkerId {
 impl fmt::Display for WorkerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "w{}", self.0)
+    }
+}
+
+/// Whether a parsed [`WorkerId`] requires a leading `'w'` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerPrefix {
+    Required,
+    Optional,
+}
+
+/// Failure reason returned by [`parse_u32_digits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseU32Error {
+    InvalidDigits,
+    Overflow,
+}
+
+/// Failure reason returned by [`parse_worker_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseWorkerIdError {
+    MissingPrefix,
+    InvalidDigits,
+    Overflow,
+}
+
+/// Parses a non-empty ASCII-digit string into a `u32` (rejecting signs and whitespace).
+pub(crate) fn parse_u32_digits(raw: &str) -> Result<u32, ParseU32Error> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseU32Error::InvalidDigits);
+    }
+
+    raw.parse::<u32>().map_err(|_| ParseU32Error::Overflow)
+}
+
+/// Parses a [`WorkerId`] with either a required or optional leading `'w'` prefix.
+pub(crate) fn parse_worker_id(
+    raw: &str,
+    prefix: WorkerPrefix,
+) -> Result<WorkerId, ParseWorkerIdError> {
+    let digits = match prefix {
+        WorkerPrefix::Required => raw
+            .strip_prefix('w')
+            .ok_or(ParseWorkerIdError::MissingPrefix)?,
+        WorkerPrefix::Optional => raw.strip_prefix('w').unwrap_or(raw),
+    };
+
+    let id = parse_u32_digits(digits).map_err(|err| match err {
+        ParseU32Error::InvalidDigits => ParseWorkerIdError::InvalidDigits,
+        ParseU32Error::Overflow => ParseWorkerIdError::Overflow,
+    })?;
+
+    Ok(WorkerId(id))
+}
+
+/// Monotonic per-worker [`SiteIndex`] allocator using ordered `BTreeMap` storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SiteCounter {
+    next_indices: BTreeMap<WorkerId, SiteIndex>,
+}
+
+impl SiteCounter {
+    /// Creates an empty counter with every worker starting at [`SiteIndex::ZERO`].
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            next_indices: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the current [`SiteIndex`] for `worker` and advances it without wrapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::SiteOverflow`] if `worker`'s index is already `u32::MAX`.
+    pub(crate) fn allocate(&mut self, worker: WorkerId) -> Result<SiteIndex, error::CoreError> {
+        let current = self
+            .next_indices
+            .get(&worker)
+            .copied()
+            .unwrap_or(SiteIndex::ZERO);
+        let next = current.next()?;
+
+        self.next_indices.insert(worker, next);
+
+        Ok(current)
     }
 }
 

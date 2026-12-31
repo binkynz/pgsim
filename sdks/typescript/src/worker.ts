@@ -5,11 +5,12 @@ import {
   choiceRange,
   parseCheckpointLabel,
   parseChoiceDomain,
+  parseEffectLabel,
   parseHostPort,
   parseWorkerId,
   workerApplicationName,
 } from "./types.ts";
-import type { CheckpointLabel, WorkerId } from "./types.ts";
+import type { CheckpointLabel, EffectLabel, ExternalFault, WorkerId } from "./types.ts";
 import {
   formatPostgresEndpoint,
   normalizeHostPort,
@@ -178,6 +179,22 @@ export class Worker {
     }
 
     return this.rpc.checkpoint(this.id, parsed);
+  }
+
+  /**
+   * Schedule a cross-service external side-effect step for this worker and `label`.
+   *
+   * Returns the injected {@link ExternalFault}, or `undefined` when execution may proceed.
+   */
+  externalStep(label: EffectLabel | string): Promise<ExternalFault | undefined> {
+    let parsed: EffectLabel;
+    try {
+      parsed = parseEffectLabel(label);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    return this.rpc.externalStep(this.id, parsed);
   }
 
   parked(): Promise<void> {

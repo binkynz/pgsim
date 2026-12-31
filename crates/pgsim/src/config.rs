@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{clock, fault, ids, policy};
+use pgsim_core::{clock, effect, fault, ids, policy};
 use pgsim_proxy::{config as proxy_config, tls};
 use pgwire_core::limits;
 
@@ -25,6 +25,8 @@ pub struct SimConfig {
     pub isolation_override: Option<fault::IsolationLevel>,
     /// Optional SQL statements executed on the control connection before workers start.
     pub reset_sql: Option<String>,
+    /// Scheduled external side-effect faults evaluated at `WorkerHandle::external_step`.
+    pub external_faults: effect::ExternalFaultPlan,
 }
 
 impl SimConfig {
@@ -39,6 +41,7 @@ impl SimConfig {
             mode: policy::ExplorationMode::Pct,
             isolation_override: None,
             reset_sql: None,
+            external_faults: effect::ExternalFaultPlan::empty(),
         }
     }
 
@@ -118,6 +121,13 @@ impl SimConfig {
         self
     }
 
+    /// Enables a deterministic virtual SQL clock configured by `config`.
+    #[must_use]
+    pub const fn with_virtual_clock(mut self, config: clock::VirtualClockConfig) -> Self {
+        self.proxy.clock = clock::ClockPolicy::Virtual(config);
+        self
+    }
+
     /// Configures upstream and client TLS policies for proxied and control connections.
     #[must_use]
     pub fn with_tls(mut self, policy: tls::TlsPolicy) -> Self {
@@ -140,10 +150,12 @@ impl SimConfig {
     }
 
     /// Explicitly overrides the isolation level reported to fault-gating policies.
+    ///
+    /// This field is the single authority for isolation overrides and is applied exclusively when
+    /// building the proxy configuration via [`Self::to_proxy_config`].
     #[must_use]
     pub const fn with_isolation_override(mut self, level: fault::IsolationLevel) -> Self {
         self.isolation_override = Some(level);
-        self.proxy.isolation_level = level;
         self
     }
 
@@ -151,6 +163,20 @@ impl SimConfig {
     #[must_use]
     pub fn with_reset_sql(mut self, sql: impl Into<String>) -> Self {
         self.reset_sql = Some(sql.into());
+        self
+    }
+
+    /// Appends a single scheduled external side-effect fault to this configuration.
+    #[must_use]
+    pub fn with_external_fault(mut self, fault: effect::ScheduledExternalFault) -> Self {
+        self.external_faults.push(fault);
+        self
+    }
+
+    /// Replaces the scheduled external side-effect fault plan on this configuration.
+    #[must_use]
+    pub fn with_external_faults(mut self, plan: effect::ExternalFaultPlan) -> Self {
+        self.external_faults = plan;
         self
     }
 

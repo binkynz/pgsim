@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{clock, error as core_error, fault, ids, policy::pct, trace};
+use pgsim_core::{clock, effect, error as core_error, fault, ids, policy::pct, trace};
 use pgsim_proxy::{
     config as proxy_config,
     pg_control::{self, ControlBackend as _},
@@ -170,11 +170,21 @@ impl<S> Scenario<S> {
         self
     }
 
+    /// Configures a [`config::SimConfig`] mutation via closure while preserving proxy, seed,
+    /// clock, attribution, TLS, reset SQL, isolation, and external-fault settings.
+    ///
+    /// Note: execution builders (`run`, `explore`, `sweep`, `fuzz`, `replay`, `shrink`) select
+    /// `config.mode` automatically for each mode rather than using `config.mode` set here.
+    #[must_use]
+    pub fn with_config(mut self, f: impl FnOnce(config::SimConfig) -> config::SimConfig) -> Self {
+        self.config = f(self.config);
+        self
+    }
+
     /// Overrides the isolation level reported to fault-gating policies.
     #[must_use]
     pub const fn isolation(mut self, level: fault::IsolationLevel) -> Self {
         self.config.isolation_override = Some(level);
-        self.config.proxy.isolation_level = level;
         self
     }
 
@@ -183,6 +193,23 @@ impl<S> Scenario<S> {
     #[must_use]
     pub const fn fault_policy(mut self, policy: fault::FaultPolicy) -> Self {
         self.fault_policy = policy;
+        self
+    }
+
+    /// Appends a scheduled external side-effect fault inherited by `run`, `explore`, `sweep`, and
+    /// `fuzz`.
+    ///
+    /// `replay` and `shrink` replace this plan with the recorded trace's external-fault plan.
+    #[must_use]
+    pub fn external_fault(mut self, fault: effect::ScheduledExternalFault) -> Self {
+        self.config.external_faults.push(fault);
+        self
+    }
+
+    /// Replaces the scheduled external side-effect fault plan for this scenario.
+    #[must_use]
+    pub fn external_faults(mut self, plan: effect::ExternalFaultPlan) -> Self {
+        self.config.external_faults = plan;
         self
     }
 

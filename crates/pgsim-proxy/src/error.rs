@@ -153,6 +153,52 @@ pub enum RpcError {
     /// Serializing or deserializing a Control RPC JSON message failed.
     #[error("control RPC JSON codec error: {0}")]
     Codec(#[from] serde_json::Error),
+    /// Server returned an unexpected response variant for an RPC request.
+    #[error("unexpected control RPC response (expected {expected}, got {got})")]
+    UnexpectedResponse {
+        /// Expected response tag.
+        expected: &'static str,
+        /// Actual response representation.
+        got: String,
+    },
+    /// Server returned an error response payload for an RPC request.
+    #[error("control RPC error: {message}")]
+    Server {
+        /// Error message reported by the Control RPC server.
+        message: String,
+    },
+}
+
+impl RpcError {
+    /// Clones this error when its payload is cloneable, returning `None` for non-cloneable codec
+    /// errors so callers can retain the outer `Arc`.
+    #[must_use]
+    pub(crate) fn clone_fatal(&self) -> Option<Self> {
+        Some(match self {
+            Self::ClientClosed => Self::ClientClosed,
+            Self::LineTooLong { kind, limit } => Self::LineTooLong {
+                kind: *kind,
+                limit: *limit,
+            },
+            Self::InvalidUtf8 { kind, source } => Self::InvalidUtf8 {
+                kind: *kind,
+                source: source.clone(),
+            },
+            Self::Timeout { op } => Self::Timeout { op: *op },
+            Self::UnsupportedVersion { got, expected } => Self::UnsupportedVersion {
+                got: *got,
+                expected: *expected,
+            },
+            Self::Codec(_) => return None,
+            Self::UnexpectedResponse { expected, got } => Self::UnexpectedResponse {
+                expected,
+                got: got.clone(),
+            },
+            Self::Server { message } => Self::Server {
+                message: message.clone(),
+            },
+        })
+    }
 }
 
 /// Errors returned by `pgsim-proxy` operations.
@@ -222,15 +268,6 @@ pub enum ProxyError {
         /// Configured deadline.
         timeout: Duration,
     },
-    /// Backend teardown failed before the old backend exited `pg_stat_activity`.
-    #[error("backend teardown failed: {detail}")]
-    TeardownFailed {
-        /// Diagnostic failure description.
-        detail: String,
-        /// Underlying teardown error, when available.
-        #[source]
-        source: Option<Arc<ProxyError>>,
-    },
     /// Querying `pg_blocking_pids()` during cascade-drain polling failed.
     #[error("drain poll failed for worker {worker} (pid {pid}): {source}")]
     DrainPollFailed {
@@ -274,6 +311,9 @@ pub enum ProxyError {
         /// Configured starting worker ID for auto-assignment.
         first_worker: ids::WorkerId,
     },
+    /// Proxy connection identifier space exhausted `u64::MAX`.
+    #[error("connection ID space exhausted")]
+    ConnectionIdExhausted,
     /// A dynamic connection attempted to rebind while still holding an active step token.
     #[error("cannot rebind connection {conn} while it holds an active step token")]
     RebindWhileActive {
@@ -328,23 +368,9 @@ impl ProxyError {
                 url: url.clone(),
                 reason,
             },
-            Self::Rpc(RpcError::ClientClosed) => Self::Rpc(RpcError::ClientClosed),
-            Self::Rpc(RpcError::LineTooLong { kind, limit }) => Self::Rpc(RpcError::LineTooLong {
-                kind: *kind,
-                limit: *limit,
-            }),
-            Self::Rpc(RpcError::InvalidUtf8 { kind, source }) => Self::Rpc(RpcError::InvalidUtf8 {
-                kind: *kind,
-                source: source.clone(),
-            }),
-            Self::Rpc(RpcError::Timeout { op }) => Self::Rpc(RpcError::Timeout { op: *op }),
-            Self::Rpc(RpcError::UnsupportedVersion { got, expected }) => {
-                Self::Rpc(RpcError::UnsupportedVersion {
-                    got: *got,
-                    expected: *expected,
-                })
-            }
-            Self::Rpc(RpcError::Codec(_)) => Self::Shared(Arc::clone(fatal)),
+            Self::Rpc(rpc) => rpc
+                .clone_fatal()
+                .map_or_else(|| Self::Shared(Arc::clone(fatal)), Self::Rpc),
             Self::UnsupportedLockType { locktype } => Self::UnsupportedLockType {
                 locktype: locktype.clone(),
             },
@@ -357,6 +383,7 @@ impl ProxyError {
             Self::WorkerIdExhausted { first_worker } => Self::WorkerIdExhausted {
                 first_worker: *first_worker,
             },
+            Self::ConnectionIdExhausted => Self::ConnectionIdExhausted,
             Self::RebindWhileActive { conn } => Self::RebindWhileActive { conn: *conn },
             Self::UnexpectedFaultAction { site, action } => Self::UnexpectedFaultAction {
                 site,
@@ -369,10 +396,6 @@ impl ProxyError {
             Self::UnexpectedEof(what) => Self::UnexpectedEof(what),
             Self::DoctorFailed(msg) => Self::DoctorFailed(msg.clone()),
             Self::Shared(inner) => Self::Shared(Arc::clone(inner)),
-            Self::TeardownFailed { detail, source } => Self::TeardownFailed {
-                detail: detail.clone(),
-                source: source.as_ref().map(Arc::clone),
-            },
             Self::DrainPollFailed {
                 worker,
                 pid,
@@ -395,9 +418,7 @@ impl ProxyError {
     #[must_use]
     pub fn is_fatal_teardown(&self) -> bool {
         match self {
-            Self::TeardownTimeout { .. }
-            | Self::TeardownFailed { .. }
-            | Self::DrainPollFailed { .. } => true,
+            Self::TeardownTimeout { .. } | Self::DrainPollFailed { .. } => true,
             Self::Shared(inner) => inner.is_fatal_teardown(),
             _ => false,
         }

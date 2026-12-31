@@ -100,6 +100,7 @@ pub(super) async fn execute_without_setup(
     let steps = recorded.to_scripted_steps();
     let decisions = recorded.to_choice_decisions();
     let fault_plan = recorded.to_fault_plan(scenario.fault_policy);
+    let external_faults = recorded.to_external_fault_plan()?;
     let workers = recorded.workers().to_vec();
     let seed = recorded.seed();
     let lock_obs = if recorded.requires_relation_lock_observation() {
@@ -114,7 +115,8 @@ pub(super) async fn execute_without_setup(
 
     let base = scenario
         .builder_for_workers_with_clock(seed, lock_obs, Some(&workers), scenario.pct, clock_policy)
-        .fault_injector(fault_plan);
+        .fault_injector(fault_plan)
+        .external_faults(external_faults);
 
     let outcome = match divergence {
         ReplayDivergence::Strict => {

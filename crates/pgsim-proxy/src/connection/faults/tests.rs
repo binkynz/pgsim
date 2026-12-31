@@ -279,7 +279,7 @@ async fn eof_and_terminate_do_not_inject_sql() {
         )
         .await
         .unwrap();
-        assert_eq!(outcome, ExtendedFaultOutcome::Terminate);
+        assert_eq!(outcome, ExtendedFaultOutcome::Early(EarlyExit::Terminate));
 
         drop(sockets.backend.writer);
         assert!(backend_peer_reader.read_frame().await.unwrap().is_none());

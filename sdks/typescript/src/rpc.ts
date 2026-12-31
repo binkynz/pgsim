@@ -18,27 +18,40 @@ import {
   parseCheckpointLabel,
   parseChoiceDomain,
   parseClockDelta,
+  parseEffectLabel,
   parseHostPort,
   parseWorkerId,
   validatePositiveTimeout,
 } from "./types.ts";
-import type { CheckpointLabel, ChoiceDomain, HostPort, HostPortInput, WorkerId } from "./types.ts";
+import type {
+  CheckpointLabel,
+  ChoiceDomain,
+  EffectLabel,
+  ExternalFault,
+  HostPort,
+  HostPortInput,
+  WorkerId,
+} from "./types.ts";
 import { normalizeHostPort } from "./url.ts";
 
 export { PROTOCOL_VERSION, SDK_VERSION } from "./protocol.ts";
 export {
   MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_EFFECT_LABEL_BYTES,
   MAX_SIM_TIMESTAMP_MICROS,
   MIN_SIM_TIMESTAMP_MICROS,
   VIRTUAL_CLOCK_SEARCH_PATH_SQL,
   parseCheckpointLabel,
   parseClockDelta,
+  parseEffectLabel,
+  parseExternalFault,
   parseSimTimestamp,
 } from "./types.ts";
 export type {
   ChoiceResponse,
   ClockResponse,
   ErrorResponse,
+  ExternalStepResponse,
   HelloResponse,
   OkResponse,
   RpcRequest,
@@ -373,6 +386,30 @@ export class ControlRpcClient {
       worker: parseWorkerId(workerId),
       label: parseCheckpointLabel(label),
     });
+  }
+
+  /**
+   * Schedule a cross-service external side-effect step for `(workerId, label)`.
+   *
+   * Returns the injected {@link ExternalFault}, or `undefined` when execution may proceed.
+   */
+  async externalStep(
+    workerId: WorkerId | number,
+    label: EffectLabel | string,
+  ): Promise<ExternalFault | undefined> {
+    const resp = await this.send({
+      op: "external_step",
+      worker: parseWorkerId(workerId),
+      label: parseEffectLabel(label),
+    });
+    if (resp.status !== "external_step") {
+      throw new ControlRpcError(
+        `expected 'external_step' response, got '${resp.status}'`,
+        "UNEXPECTED_STATUS",
+      );
+    }
+
+    return resp.fault;
   }
 
   parked(workerId: WorkerId | number): Promise<void> {

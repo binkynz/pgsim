@@ -83,6 +83,36 @@ def _validate_fault_specs(faults: Sequence[str]) -> list[str]:
     return [_validate_fault_spec(spec) for spec in faults]
 
 
+def _validate_external_fault_spec(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"external_faults entries must be str, got {type(raw).__name__}"
+        )
+    if not raw.strip():
+        raise ValueError("external_faults entries must not be empty")
+    if raw.startswith("-"):
+        raise ValueError(
+            f"external_faults entries must not start with '-', got {raw!r}"
+        )
+    return raw
+
+
+def _validate_external_fault_specs(external_faults: Sequence[str]) -> list[str]:
+    if isinstance(external_faults, (str, bytes)):
+        raise TypeError(
+            "external_faults must be a sequence of strings, not a raw str/bytes"
+        )
+    return [_validate_external_fault_spec(spec) for spec in external_faults]
+
+
+def _append_external_fault_args(
+    cmd: list[str],
+    external_faults: Sequence[str],
+) -> None:
+    for spec in external_faults:
+        cmd.extend(["--external-fault", spec])
+
+
 def _validate_int_bound(
     name: str,
     value: int | None,

@@ -19,7 +19,10 @@ pub const ERROR_FIELD_MESSAGE: u8 = b'M';
 pub struct ErrorFields<'a>(&'a [u8]);
 
 impl<'a> ErrorFields<'a> {
-    pub(crate) fn parse(bytes: &'a [u8], message: &'static str) -> Result<Self, error::WireError> {
+    pub(crate) fn parse(
+        bytes: &'a [u8],
+        message: error::WireMessageKind,
+    ) -> Result<Self, error::WireError> {
         let mut reader = wire::WireReader::new(bytes);
         let mut saw_terminator = false;
 
@@ -28,7 +31,7 @@ impl<'a> ErrorFields<'a> {
                 if reader.remaining().len() != 1 {
                     return Err(error::WireError::InvalidPayload {
                         message,
-                        reason: "trailing bytes after error field terminator",
+                        reason: error::PayloadViolation::TrailingBytesAfterTerminator,
                     });
                 }
 
@@ -121,7 +124,10 @@ impl<'a> Iterator for ErrorFieldsIter<'a> {
             return None;
         }
 
-        let code = self.reader.read_u8("ErrorFields").ok()?;
+        let code = self
+            .reader
+            .read_u8(error::WireMessageKind::ErrorFields)
+            .ok()?;
         let value = self.reader.read_cstr().ok()?;
 
         Some((code, value.as_str()))
@@ -142,7 +148,7 @@ impl<'a> UnrecognizedOptions<'a> {
             let _opt = reader.read_cstr()?;
         }
 
-        reader.ensure_eof("NegotiateProtocolVersion")?;
+        reader.ensure_eof(error::WireMessageKind::NegotiateProtocolVersion)?;
 
         Ok(Self { bytes, count })
     }

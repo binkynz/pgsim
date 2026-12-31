@@ -34,6 +34,33 @@
       "format": "uint64",
       "minimum": 0
     },
+    "EffectLabel": {
+      "description": "Non-empty external effect label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "ExternalFault": {
+      "description": "Fault classes injectable at cross-service external side-effect boundaries.",
+      "oneOf": [
+        {
+          "description": "External call timed out before returning a response.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "External service was unreachable or returned a transient unavailability error.",
+          "type": "string",
+          "const": "unavailable"
+        },
+        {
+          "description": "External call may or may not have executed its side effect before the response was lost.",
+          "type": "string",
+          "const": "ambiguous_outcome"
+        }
+      ]
+    },
     "RpcRequest": {
       "description": "Request sent from a harness or worker over the local NDJSON Control RPC socket.",
       "oneOf": [
@@ -102,6 +129,29 @@
             "op": {
               "type": "string",
               "const": "checkpoint"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker",
+            "label"
+          ]
+        },
+        {
+          "description": "Schedules a cross-service external side-effect step for `(worker, label)`.",
+          "type": "object",
+          "properties": {
+            "label": {
+              "description": "Validated non-secret external effect label.",
+              "$ref": "#/$defs/EffectLabel"
+            },
+            "op": {
+              "type": "string",
+              "const": "external_step"
             },
             "worker": {
               "description": "Worker identifier.",
@@ -373,6 +423,30 @@
           "required": [
             "status",
             "now_us"
+          ]
+        },
+        {
+          "description": "Outcome returned in reply to [`RpcRequest::ExternalStep`].",
+          "type": "object",
+          "properties": {
+            "fault": {
+              "description": "External fault class injected at this step, or omitted when execution may proceed.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalFault"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "type": "string",
+              "const": "external_step"
+            }
+          },
+          "required": [
+            "status"
           ]
         },
         {

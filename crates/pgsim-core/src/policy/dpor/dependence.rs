@@ -13,7 +13,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error, ids};
+use crate::{error, ids, trace};
 
 /// PostgreSQL table-level lock conflict bitmasks indexed by `PgLockMode::rank`.
 ///
@@ -271,7 +271,7 @@ impl FromStr for AdvisoryLockMode {
 /// - `pg_advisory_lock(k1, k2)` and `pg_advisory_xact_lock(k1, k2)` encode `objsubid = 2`,
 ///   `classid = k1 as u32`, and `objid = k2 as u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawAdvisoryLockKey", into = "AdvisoryLockKeyWire")]
+#[serde(try_from = "AdvisoryLockKeyWire", into = "AdvisoryLockKeyWire")]
 #[non_exhaustive]
 pub enum AdvisoryLockKey {
     /// Single 64-bit advisory lock key (`pg_locks.objsubid = 1`).
@@ -280,17 +280,9 @@ pub enum AdvisoryLockKey {
     Pair(i32, i32),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdvisoryLockKeyWire {
-    classid: u32,
-    objid: u32,
-    objsubid: i16,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAdvisoryLockKey {
     classid: u32,
     objid: u32,
     objsubid: i16,
@@ -356,10 +348,10 @@ impl From<AdvisoryLockKey> for AdvisoryLockKeyWire {
     }
 }
 
-impl TryFrom<RawAdvisoryLockKey> for AdvisoryLockKey {
+impl TryFrom<AdvisoryLockKeyWire> for AdvisoryLockKey {
     type Error = error::CoreError;
 
-    fn try_from(raw: RawAdvisoryLockKey) -> Result<Self, Self::Error> {
+    fn try_from(raw: AdvisoryLockKeyWire) -> Result<Self, Self::Error> {
         Self::from_pg_locks(raw.classid, raw.objid, raw.objsubid)
     }
 }
@@ -393,6 +385,7 @@ enum AccessFootprintInner {
     Observed {
         relations: BTreeMap<RelationOid, BTreeSet<PgLockMode>>,
         advisory: BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>,
+        external_effects: BTreeSet<trace::EffectLabel>,
     },
     Opaque,
 }
@@ -409,12 +402,14 @@ enum RawAccessFootprint {
             with = "advisory_map_serde"
         )]
         advisory: BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        external_effects: BTreeSet<trace::EffectLabel>,
     },
     Opaque,
 }
 
-/// Conservative summary of relations, advisory locks, and lock modes accessed by a single
-/// execution step.
+/// Conservative summary of relations, advisory locks, external effect labels, and lock modes
+/// accessed by a single execution step.
 ///
 /// Guarantees that every recorded relation and advisory key carries a non-empty lock-mode set.
 /// [`Self::opaque`] is a sound fallback that conflicts with every footprint (including
@@ -429,9 +424,11 @@ impl From<AccessFootprint> for RawAccessFootprint {
             AccessFootprintInner::Observed {
                 relations,
                 advisory,
+                external_effects,
             } => Self::Observed {
                 relations,
                 advisory,
+                external_effects,
             },
             AccessFootprintInner::Opaque => Self::Opaque,
         }
@@ -439,33 +436,26 @@ impl From<AccessFootprint> for RawAccessFootprint {
 }
 
 impl TryFrom<RawAccessFootprint> for AccessFootprint {
-    type Error = String;
+    type Error = error::CoreError;
 
     fn try_from(raw: RawAccessFootprint) -> Result<Self, Self::Error> {
         match raw {
             RawAccessFootprint::Observed {
                 relations,
                 advisory,
+                external_effects,
             } => {
-                for (oid, modes) in &relations {
+                for (&oid, modes) in &relations {
                     if modes.is_empty() {
-                        return Err(format!(
-                            "relation lock entry {oid} must have a non-empty mode set"
-                        ));
+                        return Err(error::CoreError::EmptyRelationLockModes { relation: oid.0 });
                     }
                 }
 
-                for (key, modes) in &advisory {
-                    if modes.is_empty() {
-                        return Err(format!(
-                            "advisory lock entry {key} must have a non-empty mode set"
-                        ));
-                    }
-                }
-
+                // Advisory lock mode non-emptiness is enforced by `advisory_map_serde::deserialize`.
                 Ok(Self(AccessFootprintInner::Observed {
                     relations,
                     advisory,
+                    external_effects,
                 }))
             }
             RawAccessFootprint::Opaque => Ok(Self(AccessFootprintInner::Opaque)),
@@ -474,12 +464,14 @@ impl TryFrom<RawAccessFootprint> for AccessFootprint {
 }
 
 impl AccessFootprint {
-    /// Returns an empty observed footprint touching no relations or advisory locks.
+    /// Returns an empty observed footprint touching no relations, advisory locks, or external
+    /// effects.
     #[must_use]
     pub const fn empty() -> Self {
         Self(AccessFootprintInner::Observed {
             relations: BTreeMap::new(),
             advisory: BTreeMap::new(),
+            external_effects: BTreeSet::new(),
         })
     }
 
@@ -535,6 +527,17 @@ impl AccessFootprint {
         }
     }
 
+    /// Returns the observed external effect label set, or `None` when opaque.
+    #[must_use]
+    pub const fn external_effects(&self) -> Option<&BTreeSet<trace::EffectLabel>> {
+        match &self.0 {
+            AccessFootprintInner::Observed {
+                external_effects, ..
+            } => Some(external_effects),
+            AccessFootprintInner::Opaque => None,
+        }
+    }
+
     /// Records a lock acquisition on `relation` with `mode`.
     ///
     /// Has no effect if this footprint is already opaque.
@@ -553,6 +556,18 @@ impl AccessFootprint {
         }
     }
 
+    /// Records a cross-service external side-effect label accessed during this step.
+    ///
+    /// Has no effect if this footprint is already opaque.
+    pub fn add_external_effect(&mut self, label: trace::EffectLabel) {
+        if let AccessFootprintInner::Observed {
+            external_effects, ..
+        } = &mut self.0
+        {
+            external_effects.insert(label);
+        }
+    }
+
     /// Conservatively unions `other` into `self` (promoting to opaque if either is).
     pub fn merge(&mut self, other: &Self) {
         match (&mut self.0, &other.0) {
@@ -563,28 +578,32 @@ impl AccessFootprint {
                 AccessFootprintInner::Observed {
                     relations: lhs_rel,
                     advisory: lhs_adv,
+                    external_effects: lhs_ext,
                 },
                 AccessFootprintInner::Observed {
                     relations: rhs_rel,
                     advisory: rhs_adv,
+                    external_effects: rhs_ext,
                 },
             ) => {
                 Self::merge_lock_maps(lhs_rel, rhs_rel);
                 Self::merge_lock_maps(lhs_adv, rhs_adv);
+                lhs_ext.extend(rhs_ext.iter().cloned());
             }
             (AccessFootprintInner::Opaque, _) => {}
         }
     }
 
-    /// Returns `true` iff this is an observed footprint with zero recorded relations and advisory
-    /// locks.
+    /// Returns `true` iff this is an observed footprint with zero recorded relations, advisory
+    /// locks, and external effects.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match &self.0 {
             AccessFootprintInner::Observed {
                 relations,
                 advisory,
-            } => relations.is_empty() && advisory.is_empty(),
+                external_effects,
+            } => relations.is_empty() && advisory.is_empty() && external_effects.is_empty(),
             AccessFootprintInner::Opaque => false,
         }
     }
@@ -598,17 +617,20 @@ impl AccessFootprint {
     /// Returns whether two step footprints may conflict and therefore must not be commuted.
     ///
     /// The relation is symmetric and conservative: an opaque footprint always conflicts with every
-    /// footprint, including [`Self::empty`] and itself.
+    /// footprint, including [`Self::empty`] and itself. Two observed steps also conflict whenever
+    /// their [`Self::external_effects`] intersect.
     #[must_use]
     pub fn conflicts_with(&self, other: &Self) -> bool {
         let (
             AccessFootprintInner::Observed {
                 relations: lhs_rel,
                 advisory: lhs_adv,
+                external_effects: lhs_ext,
             },
             AccessFootprintInner::Observed {
                 relations: rhs_rel,
                 advisory: rhs_adv,
+                external_effects: rhs_ext,
             },
         ) = (&self.0, &other.0)
         else {
@@ -618,6 +640,7 @@ impl AccessFootprint {
         // `data_conflicts` already subsumes `table_lock_conflicts` for every pair.
         Self::lock_maps_conflict(lhs_rel, rhs_rel, PgLockMode::data_conflicts)
             || Self::lock_maps_conflict(lhs_adv, rhs_adv, AdvisoryLockMode::conflicts)
+            || !lhs_ext.is_disjoint(rhs_ext)
     }
 
     fn merge_lock_maps<K: Ord + Copy, M: Ord + Copy>(
@@ -704,4 +727,52 @@ pub struct StepAccessRecord {
     pub worker: ids::WorkerId,
     /// Observed or opaque access footprint for the step.
     pub access: AccessFootprint,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_effects_conflict_iff_labels_intersect() {
+        let charge = trace::EffectLabel::new("charge_stripe").unwrap();
+        let email = trace::EffectLabel::new("send_email").unwrap();
+
+        let mut fp_a = AccessFootprint::empty();
+        assert!(fp_a.is_empty());
+        fp_a.add_external_effect(charge.clone());
+        assert!(!fp_a.is_empty());
+        assert!(
+            fp_a.external_effects()
+                .is_some_and(|effects| effects.contains(&charge))
+        );
+
+        let mut fp_b = AccessFootprint::empty();
+        fp_b.add_external_effect(charge.clone());
+
+        let mut fp_c = AccessFootprint::empty();
+        fp_c.add_external_effect(email.clone());
+
+        assert!(fp_a.conflicts_with(&fp_b));
+        assert!(fp_b.conflicts_with(&fp_a));
+        assert!(!fp_a.conflicts_with(&fp_c));
+        assert!(!fp_c.conflicts_with(&fp_a));
+        assert!(!fp_a.conflicts_with(&AccessFootprint::empty()));
+
+        let mut merged = fp_a.clone();
+        merged.merge(&fp_c);
+        assert!(merged.conflicts_with(&fp_b));
+        assert!(merged.conflicts_with(&fp_c));
+
+        let mut opaque = AccessFootprint::opaque();
+        opaque.add_external_effect(charge);
+        assert!(opaque.is_opaque());
+        assert!(opaque.external_effects().is_none());
+        assert!(opaque.conflicts_with(&fp_c));
+        assert!(fp_c.conflicts_with(&opaque));
+
+        let json = serde_json::to_string(&merged).unwrap();
+        let decoded: AccessFootprint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, merged);
+    }
 }

@@ -3,13 +3,14 @@
 pub use pgsim_core::{
     choice::ChoiceBounds,
     clock::{ClockDelta, ClockPolicy, SimTimestamp, VirtualClockConfig},
+    effect::{ExternalFault, ExternalFaultPlan, ExternalStepOutcome, ScheduledExternalFault},
     fault::{
         FaultKind, FaultPolicy, FaultRule, FaultSet, IsolationLevel, SiteFilter, SiteKind,
         SweepLimit,
     },
     ids::{Seed, WorkerId},
     policy::{coverage::FuzzFaults, pct::PctOptions},
-    trace::Trace,
+    trace::{EffectLabel, Trace},
 };
 #[cfg(feature = "tls")]
 pub use pgsim_proxy::tls::{VerifiedClientTls, VerifiedServerTls};

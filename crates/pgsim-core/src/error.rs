@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::{choice, coordinator, ids, trace};
+use crate::{choice, coordinator, effect, ids, trace};
 
 /// Errors produced by `pgsim-core` scheduling, validation, or trace codec operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -183,6 +183,48 @@ pub enum CoreError {
     InvalidCheckpointLabel {
         /// Explanation of why validation failed.
         reason: &'static str,
+    },
+    /// An external effect label failed validation (empty, too long, or contains ASCII control chars).
+    #[error("invalid effect label: {reason}")]
+    InvalidEffectLabel {
+        /// Explanation of why validation failed.
+        reason: &'static str,
+    },
+    /// Step metadata recorded an external fault without an accompanying external effect label.
+    #[error("step metadata recorded external_fault `{fault}` without external_effect")]
+    OrphanExternalFault {
+        /// Injected external fault lacking an effect label.
+        fault: effect::ExternalFault,
+    },
+    /// A string could not be parsed as a known external side-effect fault class.
+    #[error("unknown external fault `{raw}` (expected timeout, unavailable, or ambiguous_outcome)")]
+    InvalidExternalFault {
+        /// Unrecognized external fault string.
+        raw: String,
+    },
+    /// A string could not be parsed as a scheduled external fault specification.
+    #[error("invalid external fault spec `{raw}`: {reason}")]
+    InvalidExternalFaultSpec {
+        /// Raw input string.
+        raw: String,
+        /// Explanation of why parsing failed.
+        reason: &'static str,
+    },
+    /// A serialized relation lock entry carried an empty lock-mode set.
+    #[error("relation lock entry {relation} must have a non-empty mode set")]
+    EmptyRelationLockModes {
+        /// PostgreSQL relation OID (`pg_class.oid`).
+        relation: u32,
+    },
+    /// A serialized advisory lock entry carried an empty lock-mode set.
+    #[error("advisory lock entry adv:{classid}:{objid}:{objsubid} must have a non-empty mode set")]
+    EmptyAdvisoryLockModes {
+        /// High 32-bit advisory lock key namespace (`pg_locks.classid`).
+        classid: u32,
+        /// Low 32-bit advisory lock key identifier (`pg_locks.objid`).
+        objid: u32,
+        /// Advisory lock key encoding tag (`pg_locks.objsubid`).
+        objsubid: i16,
     },
     /// A virtual clock timestamp fell outside supported UTC bounds (`1970..=9999`).
     #[error("invalid virtual clock timestamp {micros}us")]

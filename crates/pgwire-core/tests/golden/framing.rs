@@ -102,8 +102,8 @@ fn parameter_description_length_and_copy_format_validation() {
     assert_eq!(
         backend::BackendView::decode(&raw_pd, version::ProtocolVersion::V3_0),
         Err(error::WireError::InvalidPayload {
-            message: "ParameterDescription",
-            reason: "parameter OID array length mismatch",
+            message: error::WireMessageKind::ParameterDescription,
+            reason: error::PayloadViolation::ParameterOidLengthMismatch,
         })
     );
 

@@ -9,11 +9,9 @@ use pgwire_core::{frame, frontend, wire};
 use super::pipeline;
 use crate::{broker, connection, error, transport};
 
-/// Terminal or continuation result returned by [`inject_sqlstate_extended`].
+/// Early-exit reason shared across extended fault injection and deferred backend draining.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExtendedFaultOutcome {
-    /// Injection finished (or stopped at `Flush`) and the connection loop may continue.
-    Continue,
+pub(super) enum EarlyExit {
     /// Client reached EOF, sent `Terminate`, or shutdown was signaled before a boundary.
     Terminate,
     /// Backend closed cleanly while draining an internal barrier.
@@ -24,6 +22,15 @@ pub(super) enum ExtendedFaultOutcome {
     Disconnect,
     /// An earlier pipelined unit entered streaming replication `COPY BOTH`.
     BypassCopyBoth,
+}
+
+/// Terminal or continuation result returned by [`inject_sqlstate_extended`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtendedFaultOutcome {
+    /// Injection finished (or stopped at `Flush`) and the connection loop may continue.
+    Continue,
+    /// Draining terminated early with the specified reason.
+    Early(EarlyExit),
 }
 
 /// Action returned by [`apply_commit_site_action`] after evaluating a commit fault site.
@@ -83,11 +90,7 @@ pub(super) struct ExtendedFaultIo<'a> {
 enum DrainOutcome {
     Sync(Vec<frame::RawFrame>),
     Flush(Vec<frame::RawFrame>),
-    Stop,
-    BackendClosed,
-    AbortWithRst,
-    Disconnect,
-    BypassCopyBoth,
+    Early(EarlyExit),
 }
 
 /// Injects a server-authoritative `DO $$ ... RAISE EXCEPTION ... $$` query on a simple query
@@ -120,19 +123,15 @@ pub(super) async fn inject_sqlstate_extended(
     let (preserved, rfq_disposition) = match drain_to_pipeline_boundary(io).await? {
         DrainOutcome::Sync(frames) => (frames, pipeline::RfqDisposition::Forward),
         DrainOutcome::Flush(frames) => (frames, pipeline::RfqDisposition::Swallow),
-        DrainOutcome::Stop => return Ok(ExtendedFaultOutcome::Terminate),
-        DrainOutcome::BackendClosed => return Ok(ExtendedFaultOutcome::BackendClosed),
-        DrainOutcome::AbortWithRst => return Ok(ExtendedFaultOutcome::AbortWithRst),
-        DrainOutcome::Disconnect => return Ok(ExtendedFaultOutcome::Disconnect),
-        DrainOutcome::BypassCopyBoth => return Ok(ExtendedFaultOutcome::BypassCopyBoth),
+        DrainOutcome::Early(exit) => return Ok(ExtendedFaultOutcome::Early(exit)),
     };
 
     if let Some(early) = forward_preserved_frames(io, &preserved).await? {
-        return Ok(early);
+        return Ok(ExtendedFaultOutcome::Early(early));
     }
 
     if let Some(early) = send_and_drain_internal_sync(io).await? {
-        return Ok(early);
+        return Ok(ExtendedFaultOutcome::Early(early));
     }
 
     let wire_sql = wire::WireStr::new(sql)?;
@@ -148,7 +147,7 @@ pub(super) async fn inject_sqlstate_extended(
     if matches!(rfq_disposition, pipeline::RfqDisposition::Swallow)
         && let Some(early) = drain_until_barrier(io, DrainBarrier::InjectedSwallow).await?
     {
-        return Ok(early);
+        return Ok(ExtendedFaultOutcome::Early(early));
     }
 
     Ok(ExtendedFaultOutcome::Continue)
@@ -235,8 +234,15 @@ pub(super) async fn apply_commit_site_action(
 ) -> Result<CommitResolution, error::ProxyError> {
     let (_site, pass_through_frames, disposition) = event.into_parts();
 
-    match action {
-        fault::FaultAction::PassThrough => {
+    let Some(commit_action) = action.for_commit() else {
+        return Err(error::ProxyError::UnexpectedFaultAction {
+            site: "commit_boundary",
+            action: format!("{action:?}"),
+        });
+    };
+
+    match commit_action {
+        fault::CommitFaultAction::PassThrough => {
             match disposition {
                 pipeline::UnitDisposition::BrokerGranted(completion) => {
                     if let Some(peer) = peer
@@ -260,20 +266,16 @@ pub(super) async fn apply_commit_site_action(
 
             Ok(CommitResolution::Continue)
         }
-        fault::FaultAction::RstAfterCommandComplete => {
+        fault::CommitFaultAction::RstAfterCommandComplete => {
             record_aborted_disposition(broker, disposition).await;
             pipeline.clear_units();
             Ok(CommitResolution::AbortWithRst)
         }
-        fault::FaultAction::DisconnectAndTerminate => {
+        fault::CommitFaultAction::Disconnect => {
             record_aborted_disposition(broker, disposition).await;
             pipeline.clear_units();
             Ok(CommitResolution::Disconnect)
         }
-        fault::FaultAction::InjectSqlState(_) => Err(error::ProxyError::UnexpectedFaultAction {
-            site: "commit_boundary",
-            action: "InjectSqlState".to_owned(),
-        }),
         other => Err(error::ProxyError::UnexpectedFaultAction {
             site: "commit_boundary",
             action: format!("{other:?}"),
@@ -328,7 +330,7 @@ pub(super) enum PendingItemStep {
     /// A commit boundary awaiting broker fault evaluation.
     CommitSite(pipeline::CommitSiteEvent),
     /// A terminal or bypass frame completed draining early.
-    Early(ExtendedFaultOutcome),
+    Early(EarlyExit),
 }
 
 /// Pops the front item from `pending`, forwarding normal frames and handling terminal
@@ -364,15 +366,11 @@ pub(super) async fn drain_next_pending_item(
         PendingBackendItem::BypassCopyBoth(frame) => {
             client_writer.write_frame(&frame).await?;
             record_pending_wire_signals(&control.broker, pending).await;
-            Ok(Some(PendingItemStep::Early(
-                ExtendedFaultOutcome::BypassCopyBoth,
-            )))
+            Ok(Some(PendingItemStep::Early(EarlyExit::BypassCopyBoth)))
         }
         PendingBackendItem::Disconnect => {
             record_pending_wire_signals(&control.broker, pending).await;
-            Ok(Some(PendingItemStep::Early(
-                ExtendedFaultOutcome::Disconnect,
-            )))
+            Ok(Some(PendingItemStep::Early(EarlyExit::Disconnect)))
         }
     }
 }
@@ -477,11 +475,15 @@ impl DeferredBackend {
 /// Processes one or more [`pipeline::CommitSiteEvent`]s against the broker before forwarding
 /// buffered frames, continuously buffering subsequent backend frames in FIFO order and watching
 /// shutdown while awaiting broker fault evaluation.
+///
+/// Unlike the main session loop (`session.rs`), lock-wait probing is intentionally omitted here
+/// because the connection is actively draining toward an internal synthetic `Sync` barrier rather
+/// than waiting on a client query's lock acquisition.
 async fn handle_commit_site(
     io: &mut ExtendedFaultIo<'_>,
     initial_site: pipeline::CommitSiteEvent,
     barrier: DrainBarrier,
-) -> Result<(bool, Option<ExtendedFaultOutcome>), error::ProxyError> {
+) -> Result<(bool, Option<EarlyExit>), error::ProxyError> {
     let mut deferred = DeferredBackend::with_initial(PendingBackendItem::CommitSite(initial_site));
     let mut drained = false;
 
@@ -491,7 +493,7 @@ async fn handle_commit_site(
     {
         match step {
             PendingItemStep::Continued => {}
-            PendingItemStep::Early(outcome) => return Ok((drained, Some(outcome))),
+            PendingItemStep::Early(exit) => return Ok((drained, Some(exit))),
             PendingItemStep::CommitSite(event) => {
                 deferred.set_evaluating(true);
                 let wait_res = wait_for_commit_eval(
@@ -506,11 +508,11 @@ async fn handle_commit_site(
 
                 let action = match wait_res? {
                     CommitEvalWait::Action(action) => action,
-                    CommitEvalWait::Early(outcome) => {
+                    CommitEvalWait::Early(exit) => {
                         let (_site, _frames, disposition) = event.into_parts();
                         record_aborted_disposition(&io.control.broker, disposition).await;
                         deferred.record_wire_signals(&io.control.broker).await;
-                        return Ok((drained, Some(outcome)));
+                        return Ok((drained, Some(exit)));
                     }
                 };
 
@@ -528,11 +530,11 @@ async fn handle_commit_site(
                     CommitResolution::Continue => {}
                     CommitResolution::AbortWithRst => {
                         deferred.record_wire_signals(&io.control.broker).await;
-                        return Ok((drained, Some(ExtendedFaultOutcome::AbortWithRst)));
+                        return Ok((drained, Some(EarlyExit::AbortWithRst)));
                     }
                     CommitResolution::Disconnect => {
                         deferred.record_wire_signals(&io.control.broker).await;
-                        return Ok((drained, Some(ExtendedFaultOutcome::Disconnect)));
+                        return Ok((drained, Some(EarlyExit::Disconnect)));
                     }
                 }
             }
@@ -544,7 +546,7 @@ async fn handle_commit_site(
 
 enum CommitEvalWait {
     Action(fault::FaultAction),
-    Early(ExtendedFaultOutcome),
+    Early(EarlyExit),
 }
 
 async fn wait_for_commit_eval(
@@ -555,7 +557,7 @@ async fn wait_for_commit_eval(
     pending: &mut VecDeque<PendingBackendItem>,
 ) -> Result<CommitEvalWait, error::ProxyError> {
     if io.control.is_stopping() {
-        return Ok(CommitEvalWait::Early(ExtendedFaultOutcome::Terminate));
+        return Ok(CommitEvalWait::Early(EarlyExit::Terminate));
     }
 
     let broker = io.control.broker.clone();
@@ -573,11 +575,11 @@ async fn wait_for_commit_eval(
             biased;
 
             () = io.control.wait_shutdown() => {
-                return Ok(CommitEvalWait::Early(ExtendedFaultOutcome::Terminate));
+                return Ok(CommitEvalWait::Early(EarlyExit::Terminate));
             }
             be_res = io.sockets.backend.reader.read_frame() => {
                 let Some(be_frame) = be_res? else {
-                    return Ok(CommitEvalWait::Early(ExtendedFaultOutcome::BackendClosed));
+                    return Ok(CommitEvalWait::Early(EarlyExit::BackendClosed));
                 };
                 let signal = push_buffered_backend_frame(io.pipeline, be_frame, pending)?;
                 if barrier.is_satisfied(signal) {
@@ -594,7 +596,7 @@ async fn wait_for_commit_eval(
 enum DrainStep {
     Continue { drained: bool },
     CommitSite(Box<pipeline::CommitSiteEvent>),
-    Early(ExtendedFaultOutcome),
+    Early(EarlyExit),
 }
 
 async fn step_backend_frame_in_drain(
@@ -625,17 +627,15 @@ async fn step_backend_frame_in_drain(
         pipeline::BackendOutcome::CommitSite(site) => Ok(DrainStep::CommitSite(site)),
         pipeline::BackendOutcome::BypassCopyBoth => {
             io.sockets.client.writer.write_frame(be_frame).await?;
-            Ok(DrainStep::Early(ExtendedFaultOutcome::BypassCopyBoth))
+            Ok(DrainStep::Early(EarlyExit::BypassCopyBoth))
         }
-        pipeline::BackendOutcome::Disconnect => {
-            Ok(DrainStep::Early(ExtendedFaultOutcome::Disconnect))
-        }
+        pipeline::BackendOutcome::Disconnect => Ok(DrainStep::Early(EarlyExit::Disconnect)),
     }
 }
 
 async fn send_and_drain_internal_sync(
     io: &mut ExtendedFaultIo<'_>,
-) -> Result<Option<ExtendedFaultOutcome>, error::ProxyError> {
+) -> Result<Option<EarlyExit>, error::ProxyError> {
     io.pipeline.commit_internal_sync()?;
     io.sockets
         .backend
@@ -649,29 +649,29 @@ async fn send_and_drain_internal_sync(
 async fn drain_until_barrier(
     io: &mut ExtendedFaultIo<'_>,
     barrier: DrainBarrier,
-) -> Result<Option<ExtendedFaultOutcome>, error::ProxyError> {
+) -> Result<Option<EarlyExit>, error::ProxyError> {
     loop {
         if io.control.is_stopping() {
-            return Ok(Some(ExtendedFaultOutcome::Terminate));
+            return Ok(Some(EarlyExit::Terminate));
         }
 
         let be_frame = tokio::select! {
             biased;
 
             () = io.control.wait_shutdown() => {
-                return Ok(Some(ExtendedFaultOutcome::Terminate));
+                return Ok(Some(EarlyExit::Terminate));
             }
             res = io.sockets.backend.reader.read_frame() => {
                 match res? {
                     Some(f) => f,
-                    None => return Ok(Some(ExtendedFaultOutcome::BackendClosed)),
+                    None => return Ok(Some(EarlyExit::BackendClosed)),
                 }
             }
         };
 
         let (done, early) = apply_one_backend_frame_in_drain(io, &be_frame, barrier).await?;
-        if let Some(outcome) = early {
-            return Ok(Some(outcome));
+        if let Some(exit) = early {
+            return Ok(Some(exit));
         }
         if done {
             return Ok(None);
@@ -683,11 +683,11 @@ async fn apply_one_backend_frame_in_drain(
     io: &mut ExtendedFaultIo<'_>,
     be_frame: &frame::RawFrame,
     barrier: DrainBarrier,
-) -> Result<(bool, Option<ExtendedFaultOutcome>), error::ProxyError> {
+) -> Result<(bool, Option<EarlyExit>), error::ProxyError> {
     match step_backend_frame_in_drain(io, be_frame, barrier).await? {
         DrainStep::Continue { drained } => Ok((drained, None)),
         DrainStep::CommitSite(site) => handle_commit_site(io, *site, barrier).await,
-        DrainStep::Early(outcome) => Ok((false, Some(outcome))),
+        DrainStep::Early(exit) => Ok((false, Some(exit))),
     }
 }
 
@@ -698,32 +698,32 @@ async fn drain_to_pipeline_boundary(
 
     loop {
         if io.control.is_stopping() {
-            return Ok(DrainOutcome::Stop);
+            return Ok(DrainOutcome::Early(EarlyExit::Terminate));
         }
 
         let next_frame = tokio::select! {
             biased;
 
             () = io.control.wait_shutdown() => {
-                return Ok(DrainOutcome::Stop);
+                return Ok(DrainOutcome::Early(EarlyExit::Terminate));
             }
             be_res = io.sockets.backend.reader.read_frame() => {
                 let Some(be_frame) = be_res? else {
-                    return Ok(DrainOutcome::BackendClosed);
+                    return Ok(DrainOutcome::Early(EarlyExit::BackendClosed));
                 };
                 if let Some(early) =
                     apply_one_backend_frame_in_drain(io, &be_frame, DrainBarrier::InternalSync)
                         .await?
                         .1
                 {
-                    return Ok(map_early_to_drain(early));
+                    return Ok(DrainOutcome::Early(early));
                 }
                 continue;
             }
             fe_res = io.sockets.client.reader.read_frame() => {
                 match fe_res? {
                     Some(f) => f,
-                    None => return Ok(DrainOutcome::Stop),
+                    None => return Ok(DrainOutcome::Early(EarlyExit::Terminate)),
                 }
             }
         };
@@ -732,7 +732,9 @@ async fn drain_to_pipeline_boundary(
         match next_view {
             frontend::FrontendView::Sync => return Ok(DrainOutcome::Sync(preserved)),
             frontend::FrontendView::Flush => return Ok(DrainOutcome::Flush(preserved)),
-            frontend::FrontendView::Terminate => return Ok(DrainOutcome::Stop),
+            frontend::FrontendView::Terminate => {
+                return Ok(DrainOutcome::Early(EarlyExit::Terminate));
+            }
             frontend::FrontendView::Parse { .. }
             | frontend::FrontendView::Close { .. }
             | frontend::FrontendView::Describe {
@@ -764,20 +766,10 @@ async fn drain_to_pipeline_boundary(
     }
 }
 
-const fn map_early_to_drain(outcome: ExtendedFaultOutcome) -> DrainOutcome {
-    match outcome {
-        ExtendedFaultOutcome::BackendClosed => DrainOutcome::BackendClosed,
-        ExtendedFaultOutcome::AbortWithRst => DrainOutcome::AbortWithRst,
-        ExtendedFaultOutcome::Disconnect => DrainOutcome::Disconnect,
-        ExtendedFaultOutcome::BypassCopyBoth => DrainOutcome::BypassCopyBoth,
-        ExtendedFaultOutcome::Continue | ExtendedFaultOutcome::Terminate => DrainOutcome::Stop,
-    }
-}
-
 async fn forward_preserved_frames(
     io: &mut ExtendedFaultIo<'_>,
     frames: &[frame::RawFrame],
-) -> Result<Option<ExtendedFaultOutcome>, error::ProxyError> {
+) -> Result<Option<EarlyExit>, error::ProxyError> {
     for raw in frames {
         let view = frontend::FrontendView::decode(raw)?;
         loop {
@@ -792,10 +784,10 @@ async fn forward_preserved_frames(
                     }
                 }
                 pipeline::PreservedApplyOutcome::BypassCopyBoth => {
-                    return Ok(Some(ExtendedFaultOutcome::BypassCopyBoth));
+                    return Ok(Some(EarlyExit::BypassCopyBoth));
                 }
                 pipeline::PreservedApplyOutcome::Terminated => {
-                    return Ok(Some(ExtendedFaultOutcome::Terminate));
+                    return Ok(Some(EarlyExit::Terminate));
                 }
             }
         }

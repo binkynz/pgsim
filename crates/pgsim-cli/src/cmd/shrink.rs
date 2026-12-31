@@ -9,7 +9,7 @@ use std::{
 
 use clap::Args;
 use pgsim::{
-    core::{choice, fault, ids, policy, shrink, trace},
+    core::{choice, effect, fault, ids, policy, shrink, trace},
     shrink as shrink_runner,
 };
 use pgsim_proxy::config as proxy_config;
@@ -80,6 +80,7 @@ struct ShrinkEvalCtx<'a> {
     fault_policy: fault::FaultPolicy,
     lock_observation: proxy_config::LockObservationMode,
     schedule_mode: shrink::ShrinkScheduleMode,
+    external_faults: effect::ExternalFaultPlan,
 }
 
 /// Configuration for optional `--auto-shrink` minimization after a failing run.
@@ -89,6 +90,30 @@ pub(crate) struct AutoShrinkConfig {
     pub(crate) yield_budget: ids::YieldBudget,
     /// Fault-gating policy used while evaluating shrink candidates.
     pub(crate) fault_policy: fault::FaultPolicy,
+}
+
+/// Harness diagnostics, optional shrink summary, and optional saved trace metadata bundled for
+/// failing command outcome emission.
+pub(super) struct FailureContext {
+    pub(super) harness: output::HarnessDiagnosticsJson,
+    pub(super) shrunk: Option<output::ShrunkSummaryJson>,
+    pub(super) saved_trace: Option<output::SavedTraceJson>,
+}
+
+impl FailureContext {
+    pub(super) fn into_parts(
+        self,
+        reason: String,
+    ) -> (output::FailureTailJson, Option<output::ShrunkSummaryJson>) {
+        (
+            output::FailureTailJson {
+                reason,
+                harness: self.harness,
+                saved_trace: self.saved_trace,
+            },
+            self.shrunk,
+        )
+    }
 }
 
 /// Persists `recorded` to `trace_out` (when set), optionally runs delta-debugging auto-shrink
@@ -153,7 +178,7 @@ async fn run_auto_shrink(
             evaluations,
             minimal,
             ..
-        } => output::ShrunkSummaryJson::Reproduced {
+        } => output::ShrunkSummaryJson::Reproduced(output::ShrunkCandidateJson {
             initial_size,
             final_size,
             evaluations,
@@ -161,14 +186,14 @@ async fn run_auto_shrink(
             faults: minimal.faults().to_vec(),
             preemptions: minimal.preemptions().to_vec(),
             choices: minimal.choices().to_vec(),
-        },
+        }),
         ShrinkVerdict::NotReproduced {
             initial_size,
             evaluations,
-        } => output::ShrunkSummaryJson::NotReproduced {
+        } => output::ShrunkSummaryJson::NotReproduced(output::ShrunkNotReproducedJson {
             initial_size,
             evaluations,
-        },
+        }),
     };
 
     Ok(summary)
@@ -197,6 +222,12 @@ async fn run_core(
         _ => proxy_config::LockObservationMode::WaitOnly,
     };
     let schedule_mode = shrink::ShrinkScheduleMode::from_trace(recorded);
+    let session_external_faults = session.external_faults();
+    let external_faults = if session_external_faults.is_empty() {
+        recorded.to_external_fault_plan()?
+    } else {
+        session_external_faults
+    };
     let best_trace: RefCell<Option<(usize, trace::Trace)>> = RefCell::new(None);
     let eval_ctx = ShrinkEvalCtx {
         session,
@@ -206,6 +237,7 @@ async fn run_core(
         fault_policy,
         lock_observation,
         schedule_mode,
+        external_faults,
     };
 
     let initial_eval = evaluate_candidate(&eval_ctx, &initial).await;
@@ -305,6 +337,7 @@ async fn evaluate_candidate(
         choice_oracle,
         lock_observation: ctx.lock_observation,
         clock: ctx.session.clock(),
+        external_faults: ctx.external_faults.clone(),
     };
 
     let result = match ctx.session.run_spec_raw(spec).await {
@@ -341,32 +374,24 @@ impl ShrinkCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let parsed = self.harness.parse_command()?;
-        let upstream = parsed.upstream.clone();
         let recorded = trace_io::read_and_parse(&self.trace_path)?;
         let fault_policy = self.fault_policy.to_fault_policy();
-        let clock = parsed.clock.resolve_or_inherit(recorded.clock())?;
-        let tls = parsed.tls.resolve(&parsed.upstream)?;
-        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution)
-            .with_clock(clock)
-            .with_tls(tls);
-        ext_harness
-            .run_setup_sql(parsed.setup_sql.as_deref())
+        let prepared = self
+            .harness
+            .parse_command()?
+            .build_session(Some(&recorded))
             .await?;
-        let session = harness::HarnessSession::new(ext_harness);
         let verdict = run_core(
-            &session,
+            &prepared.session,
             &recorded,
             self.yield_budget,
             fault_policy,
-            parsed.trace_out.as_deref(),
+            prepared.trace_out.as_deref(),
             InitialTraceState::NotWritten,
         )
         .await?;
 
-        Self::finish_verdict(formatting, started.elapsed(), &upstream, verdict)
+        Self::finish_verdict(formatting, started.elapsed(), &prepared.upstream, verdict)
     }
 
     fn finish_verdict(
@@ -385,13 +410,15 @@ impl ShrinkCmd {
             } => {
                 let saved_trace = output::SavedTraceJson::from_optional(trace_out, upstream);
                 let data = output::ShrinkReproducedData {
-                    initial_size,
-                    final_size,
-                    evaluations,
-                    workers: minimal.workers().iter().copied().collect(),
-                    faults: minimal.faults().to_vec(),
-                    preemptions: minimal.preemptions().to_vec(),
-                    choices: minimal.choices().to_vec(),
+                    candidate: output::ShrunkCandidateJson {
+                        initial_size,
+                        final_size,
+                        evaluations,
+                        workers: minimal.workers().iter().copied().collect(),
+                        faults: minimal.faults().to_vec(),
+                        preemptions: minimal.preemptions().to_vec(),
+                        choices: minimal.choices().to_vec(),
+                    },
                     saved_trace,
                 };
                 let envelope = output::CommandEnvelope::new("shrink", "reproduced", elapsed, data);
@@ -405,8 +432,10 @@ impl ShrinkCmd {
                 evaluations,
             } => {
                 let data = output::ShrinkNotReproducedData {
-                    initial_size,
-                    evaluations,
+                    attempt: output::ShrunkNotReproducedJson {
+                        initial_size,
+                        evaluations,
+                    },
                 };
                 let envelope =
                     output::CommandEnvelope::new("shrink", "not_reproduced", elapsed, data);

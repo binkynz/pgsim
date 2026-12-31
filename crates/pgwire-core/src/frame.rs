@@ -305,8 +305,8 @@ impl<'a> StartupParams<'a> {
             if first == 0 {
                 if reader.remaining().len() != 1 {
                     return Err(error::WireError::InvalidPayload {
-                        message: "StartupMessage",
-                        reason: "trailing bytes after parameter terminator",
+                        message: error::WireMessageKind::StartupMessage,
+                        reason: error::PayloadViolation::TrailingBytesAfterTerminator,
                     });
                 }
 

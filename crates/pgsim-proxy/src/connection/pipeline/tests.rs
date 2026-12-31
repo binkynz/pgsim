@@ -1241,7 +1241,7 @@ fn function_call_preserves_unnamed_portal_handles_error_pipelines_and_rejects_un
     assert!(matches!(
         err,
         error::ProxyError::Wire(pgwire_core::error::WireError::InvalidProtocolState {
-            event: "FunctionCall",
+            event: pgwire_core::error::ProtocolEvent::FunctionCall,
             ..
         })
     ));

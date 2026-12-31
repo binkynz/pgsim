@@ -8,7 +8,8 @@ use std::{
 };
 
 use pgsim_core::{
-    choice, coordinator, fault, ids, lock_graph, observer, policy, policy::dpor::dependence, trace,
+    choice, coordinator, effect, fault, ids, lock_graph, observer, policy,
+    policy::dpor::dependence, trace,
 };
 use pgwire_core::{backend, cancel, sqlstate};
 use tokio::sync::{mpsc, watch};
@@ -265,17 +266,32 @@ pub struct BrokerConfig {
     pub seed: ids::Seed,
     /// Exploration mode recorded in the output trace.
     pub mode: policy::ExplorationMode,
+    /// Scheduled external side-effect faults evaluated at `external_step` boundaries.
+    pub external_faults: effect::ExternalFaultPlan,
 }
 
 impl BrokerConfig {
-    /// Constructs a [`BrokerConfig`] from proxy settings, trace seed, and exploration mode.
+    /// Constructs a [`BrokerConfig`] from proxy settings, trace seed, and exploration mode with
+    /// no scheduled external faults.
     #[must_use]
     pub const fn new(
         proxy: config::ProxyConfig,
         seed: ids::Seed,
         mode: policy::ExplorationMode,
     ) -> Self {
-        Self { proxy, seed, mode }
+        Self {
+            proxy,
+            seed,
+            mode,
+            external_faults: effect::ExternalFaultPlan::empty(),
+        }
+    }
+
+    /// Configures the scheduled external side-effect fault plan for this broker run.
+    #[must_use]
+    pub fn with_external_faults(mut self, external_faults: effect::ExternalFaultPlan) -> Self {
+        self.external_faults = external_faults;
+        self
     }
 }
 

@@ -42,6 +42,7 @@ class VerifyOptions(TypedDict, total=False):
     upstream_ca_cert: str | os.PathLike[str] | None
     client_tls_cert: str | os.PathLike[str] | None
     client_tls_key: str | os.PathLike[str] | None
+    external_faults: Sequence[str]
     divergence: DivergenceModeInput | None
     fail_fast: bool
     binary: str | None
@@ -93,6 +94,7 @@ def pgsim_sidecar(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -120,6 +122,7 @@ def pgsim_sidecar(
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
         client_tls_key=client_tls_key,
+        external_faults=external_faults,
         setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=trace_out,
@@ -151,6 +154,7 @@ def make_sidecar_fixture(
     upstream_ca_cert: str | os.PathLike[str] | None = None,
     client_tls_cert: str | os.PathLike[str] | None = None,
     client_tls_key: str | os.PathLike[str] | None = None,
+    external_faults: Sequence[str] = (),
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -189,6 +193,7 @@ def make_sidecar_fixture(
             upstream_ca_cert=upstream_ca_cert,
             client_tls_cert=client_tls_cert,
             client_tls_key=client_tls_key,
+            external_faults=external_faults,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,

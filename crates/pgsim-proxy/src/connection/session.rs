@@ -330,8 +330,15 @@ impl ManagedConnection {
             return Ok(LoopAction::Stop(disp));
         }
 
-        match action {
-            fault::FaultAction::PassThrough => {
+        let Some(exec_action) = action.for_executable() else {
+            return Err(error::ProxyError::UnexpectedFaultAction {
+                site: "executable_query",
+                action: format!("{action:?}"),
+            });
+        };
+
+        match exec_action {
+            fault::ExecutableFaultAction::PassThrough => {
                 let ownership = injectable.pass_through_ownership();
                 let wait_probe = self.wait_probe();
                 let outcome = self
@@ -339,20 +346,14 @@ impl ManagedConnection {
                     .commit_injectable(injectable, ownership, wait_probe)?;
                 self.write_frontend_outcome(outcome, frame).await
             }
-            fault::FaultAction::InjectSqlState(sqlstate_fault) => {
+            fault::ExecutableFaultAction::InjectSqlState(sqlstate_fault) => {
                 let unit_kind = injectable.unit_kind();
                 drop(injectable);
                 self.execute_sqlstate_fault(unit_kind, sqlstate_fault.sql())
                     .await
             }
-            fault::FaultAction::DisconnectAndTerminate => {
+            fault::ExecutableFaultAction::Disconnect => {
                 Ok(LoopAction::Stop(ShutdownDisposition::Clean))
-            }
-            fault::FaultAction::RstAfterCommandComplete => {
-                Err(error::ProxyError::UnexpectedFaultAction {
-                    site: "executable_query",
-                    action: "RstAfterCommandComplete".to_owned(),
-                })
             }
             other => Err(error::ProxyError::UnexpectedFaultAction {
                 site: "executable_query",
@@ -578,8 +579,8 @@ impl ManagedConnection {
                         return Ok(LoopAction::Stop(disp));
                     }
                 }
-                faults::PendingItemStep::Early(outcome) => {
-                    return Ok(map_fault_outcome(outcome));
+                faults::PendingItemStep::Early(exit) => {
+                    return Ok(map_early_exit(exit));
                 }
             }
         }
@@ -780,18 +781,20 @@ impl ManagedConnection {
     }
 }
 
+const fn map_early_exit(exit: faults::EarlyExit) -> LoopAction {
+    match exit {
+        faults::EarlyExit::Terminate
+        | faults::EarlyExit::BackendClosed
+        | faults::EarlyExit::Disconnect => LoopAction::Stop(ShutdownDisposition::Clean),
+        faults::EarlyExit::AbortWithRst => LoopAction::Stop(ShutdownDisposition::AbortWithRst),
+        faults::EarlyExit::BypassCopyBoth => LoopAction::Stop(ShutdownDisposition::BypassCopyBoth),
+    }
+}
+
 const fn map_fault_outcome(outcome: faults::ExtendedFaultOutcome) -> LoopAction {
     match outcome {
         faults::ExtendedFaultOutcome::Continue => LoopAction::Continue,
-        faults::ExtendedFaultOutcome::Terminate
-        | faults::ExtendedFaultOutcome::BackendClosed
-        | faults::ExtendedFaultOutcome::Disconnect => LoopAction::Stop(ShutdownDisposition::Clean),
-        faults::ExtendedFaultOutcome::AbortWithRst => {
-            LoopAction::Stop(ShutdownDisposition::AbortWithRst)
-        }
-        faults::ExtendedFaultOutcome::BypassCopyBoth => {
-            LoopAction::Stop(ShutdownDisposition::BypassCopyBoth)
-        }
+        faults::ExtendedFaultOutcome::Early(exit) => map_early_exit(exit),
     }
 }
 
