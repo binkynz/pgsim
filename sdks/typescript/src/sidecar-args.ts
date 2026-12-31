@@ -30,6 +30,7 @@ export type SidecarMode =
       readonly yieldBudget?: number;
       readonly faults?: readonly string[];
       readonly faultPolicy?: FaultPolicy;
+      readonly setupSql?: string;
       readonly resetSql?: string;
       readonly traceOut?: string;
       readonly extraArgs?: readonly string[];
@@ -41,6 +42,7 @@ export type SidecarMode =
       readonly listen?: ListenAddress | string;
       readonly rpcListen?: ListenAddress | string;
       readonly faultPolicy?: FaultPolicy;
+      readonly setupSql?: string;
       readonly resetSql?: string;
       readonly divergence?: ReplayDivergence;
       readonly traceOut?: string;
@@ -56,6 +58,7 @@ export interface ProxySidecarOptions {
   readonly yieldBudget?: number;
   readonly faults?: readonly string[];
   readonly faultPolicy?: FaultPolicy;
+  readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
@@ -69,6 +72,7 @@ export interface ReplaySidecarOptions {
   readonly listen?: ListenAddress | string;
   readonly rpcListen?: ListenAddress | string;
   readonly faultPolicy?: FaultPolicy;
+  readonly setupSql?: string;
   readonly resetSql?: string;
   readonly divergence?: ReplayDivergence;
   readonly traceOut?: string;
@@ -84,6 +88,7 @@ function parseCommonFields(mode: SidecarMode): {
   readonly listen: string;
   readonly rpcListen: string;
   readonly faultPolicy?: FaultPolicy;
+  readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
   readonly extraArgs: readonly string[];
@@ -100,6 +105,9 @@ function parseCommonFields(mode: SidecarMode): {
   const faultPolicy =
     mode.faultPolicy !== undefined ? parseFaultPolicy(mode.faultPolicy) : undefined;
 
+  if (mode.setupSql !== undefined && typeof mode.setupSql !== "string") {
+    throw new ParseError("setupSql must be a string", "setupSql");
+  }
   if (mode.resetSql !== undefined && typeof mode.resetSql !== "string") {
     throw new ParseError("resetSql must be a string", "resetSql");
   }
@@ -115,6 +123,7 @@ function parseCommonFields(mode: SidecarMode): {
     listen,
     rpcListen,
     ...(faultPolicy !== undefined ? { faultPolicy } : {}),
+    ...(mode.setupSql !== undefined ? { setupSql: mode.setupSql } : {}),
     ...(mode.resetSql !== undefined ? { resetSql: mode.resetSql } : {}),
     ...(mode.traceOut !== undefined ? { traceOut: mode.traceOut } : {}),
     extraArgs: mode.extraArgs ?? [],
@@ -196,6 +205,9 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
 
   if (common.faultPolicy !== undefined) {
     args.push("--fault-policy", common.faultPolicy);
+  }
+  if (common.setupSql !== undefined) {
+    args.push("--setup-sql", common.setupSql);
   }
   if (common.resetSql !== undefined) {
     args.push("--reset-sql", common.resetSql);

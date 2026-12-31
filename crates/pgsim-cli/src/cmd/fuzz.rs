@@ -1,13 +1,14 @@
 //! `pgsim fuzz` subcommand running wire-coverage-guided evolutionary search via an external
 //! harness command.
 
-use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
+use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
-    core::{ids, policy},
+    core::{fault, ids, policy},
     fuzz,
 };
+use pgsim_proxy::config as proxy_config;
 
 use crate::{args, error, harness, output, trace_io};
 
@@ -43,7 +44,8 @@ pub(crate) struct FuzzCmd {
     /// `--trace-out` to persist the minimized file (overwrites only when strictly smaller).
     #[arg(long)]
     pub(crate) auto_shrink: bool,
-    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).
+    /// Shared external harness flags (`--upstream`, `--setup-sql`, `--reset-sql`, `--trace-out`,
+    /// `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
 }
@@ -56,30 +58,18 @@ impl FuzzCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let (command, upstream_ep, reset_sql, trace_out) = self.harness.parse_command()?;
-        let upstream = upstream_ep.clone();
         let fault_policy = self.fault_policy.to_fault_policy();
-        let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
-        let fuzz_faults = match NonZeroUsize::new(self.max_faults) {
-            Some(max_per_run) => {
-                policy::coverage::FuzzFaults::up_to_per_run(max_per_run, fault_kinds)
-            }
-            None => policy::coverage::FuzzFaults::Disabled,
-        };
-        let fault_cfg = policy::coverage::FaultMutationConfig::new()
-            .with_faults(fuzz_faults)
-            .with_fault_policy(fault_policy);
-        let schedule_cfg = policy::coverage::ScheduleMutationConfig::new()
-            .with_max_preemption_bound(ids::PreemptionBound(self.max_preemptions))
-            .with_max_yield_budget(self.yield_budget);
-        let cfg = policy::coverage::CoverageGuidedConfig::new(ids::Seed(self.seed))
-            .with_max_iterations(self.max_iterations)
-            .with_initial_seeds(self.initial_seeds)
-            .with_fault(fault_cfg)
-            .with_schedule(schedule_cfg);
+        let cfg = self.build_config(fault_policy);
+        let auto_shrink = self.auto_shrink;
+        let parsed = self.harness.parse_command()?;
+        let upstream = parsed.upstream.clone();
+        let trace_out = parsed.trace_out;
 
-        let ext_harness =
-            harness::ExternalHarness::new(command, upstream_ep).with_reset_sql(reset_sql);
+        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
+            .with_reset_sql(parsed.reset_sql);
+        ext_harness
+            .run_setup_sql(parsed.setup_sql.as_deref())
+            .await?;
         let session = harness::HarnessSession::new(ext_harness);
         let fuzzer = fuzz::CoverageGuidedRunner::new(cfg);
 
@@ -97,32 +87,92 @@ impl FuzzCmd {
         let runs_attempted = session.runs_started();
         let fuzz_outcome = session.finish(result)?;
         let harness_diag = session.take_failure_diagnostics();
-        let shrunk = if self.auto_shrink {
-            match &fuzz_outcome {
-                fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
-                    let recorded = &outcome.broker.trace;
-                    let _initial_path =
-                        trace_io::write_optional_atomic(trace_out.as_deref(), recorded)?;
-                    let summary = super::shrink::run_auto_shrink(
-                        &session,
-                        recorded,
-                        input.yield_budget,
-                        fault_policy,
-                        trace_out.as_deref(),
-                    )
-                    .await?;
-                    Some(summary)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let shrunk = Self::maybe_auto_shrink(
+            auto_shrink,
+            &session,
+            &fuzz_outcome,
+            fault_policy,
+            trace_out.as_deref(),
+        )
+        .await?;
 
-        let elapsed = started.elapsed();
+        Self::finish_outcome(
+            formatting,
+            started.elapsed(),
+            (trace_out.as_deref(), &upstream),
+            (&fuzz_outcome, runs_attempted),
+            (harness_diag, shrunk),
+        )
+    }
+
+    fn build_config(
+        &self,
+        fault_policy: fault::FaultPolicy,
+    ) -> policy::coverage::CoverageGuidedConfig {
+        let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds.clone());
+        let fuzz_faults = match NonZeroUsize::new(self.max_faults) {
+            Some(max_per_run) => {
+                policy::coverage::FuzzFaults::up_to_per_run(max_per_run, fault_kinds)
+            }
+            None => policy::coverage::FuzzFaults::Disabled,
+        };
+        let fault_cfg = policy::coverage::FaultMutationConfig::new()
+            .with_faults(fuzz_faults)
+            .with_fault_policy(fault_policy);
+        let schedule_cfg = policy::coverage::ScheduleMutationConfig::new()
+            .with_max_preemption_bound(ids::PreemptionBound(self.max_preemptions))
+            .with_max_yield_budget(self.yield_budget);
+
+        policy::coverage::CoverageGuidedConfig::new(ids::Seed(self.seed))
+            .with_max_iterations(self.max_iterations)
+            .with_initial_seeds(self.initial_seeds)
+            .with_fault(fault_cfg)
+            .with_schedule(schedule_cfg)
+    }
+
+    async fn maybe_auto_shrink(
+        auto_shrink: bool,
+        session: &harness::HarnessSession,
+        fuzz_outcome: &fuzz::FuzzOutcome,
+        fault_policy: fault::FaultPolicy,
+        trace_out: Option<&Path>,
+    ) -> Result<Option<output::ShrunkSummaryJson>, error::CliError> {
+        if !auto_shrink {
+            return Ok(None);
+        }
+
+        match fuzz_outcome {
+            fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
+                let recorded = &outcome.broker.trace;
+                let _initial_path = trace_io::write_optional_atomic(trace_out, recorded)?;
+                let summary = super::shrink::run_auto_shrink(
+                    session,
+                    recorded,
+                    input.yield_budget,
+                    fault_policy,
+                    trace_out,
+                )
+                .await?;
+
+                Ok(Some(summary))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn finish_outcome(
+        formatting: output::JsonFormatting,
+        elapsed: std::time::Duration,
+        (trace_out, upstream): (Option<&Path>, &proxy_config::UpstreamEndpoint),
+        (fuzz_outcome, runs_attempted): (&fuzz::FuzzOutcome, usize),
+        (harness, shrunk): (
+            output::HarnessDiagnosticsJson,
+            Option<output::ShrunkSummaryJson>,
+        ),
+    ) -> Result<ExitCode, error::CliError> {
         let write_initial = shrunk.is_none();
 
-        match &fuzz_outcome {
+        match fuzz_outcome {
             fuzz::FuzzOutcome::AllPassed {
                 runs_executed,
                 corpus_size,
@@ -154,11 +204,11 @@ impl FuzzCmd {
                 ..
             } => {
                 let written = if write_initial {
-                    trace_io::write_optional_atomic(trace_out.as_deref(), &outcome.broker.trace)?
+                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
                 } else {
-                    trace_out.as_ref().map(|p| p.display().to_string())
+                    trace_out.map(|p| p.display().to_string())
                 };
-                let saved = output::SavedTraceJson::from_optional(written, &upstream);
+                let saved = output::SavedTraceJson::from_optional(written, upstream);
                 let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
                 let data = output::FuzzFailureFoundData {
                     runs_executed: run_index.saturating_add(1),
@@ -171,7 +221,7 @@ impl FuzzCmd {
                     faults_fired: outcome.broker.faults_fired.clone(),
                     deadlocks: outcome.broker.deadlocks.clone(),
                     choices: outcome.broker.choices.clone(),
-                    harness: harness_diag,
+                    harness,
                     trace_out,
                     next_commands,
                     shrunk,

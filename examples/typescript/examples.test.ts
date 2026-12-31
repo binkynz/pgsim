@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { ProxySidecar, explore, shrink, sweep } from "../../sdks/typescript/src/index.ts";
+import { ProxySidecar, explore, replay, shrink, sweep } from "../../sdks/typescript/src/index.ts";
 import type { ExploreResult, SweepResult } from "../../sdks/typescript/src/index.ts";
 
 import { MODES, SCENARIOS, parseCliArgs, resetSqlForScenario } from "./scenarios.ts";
@@ -233,19 +233,26 @@ test("live catch -> shrink -> replay loop on lost update", async (t) => {
   const execFileAsync = promisify(execFile);
   const schema = `pgsim_ts_csr_${randomBytes(5).toString("hex")}`;
   const scopedUpstream = withSearchPath(dbUrl, schema);
-  const resetSql = resetSqlForScenario("01-lost-update");
+  const setupSql =
+    "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance INT NOT NULL);";
+  const resetSql =
+    "TRUNCATE TABLE accounts; " +
+    "INSERT INTO accounts (id, balance) VALUES (1, 100);";
   const cmd = harnessCommand("01-lost-update", "buggy");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-csr-"));
   const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
+  let connected = false;
   try {
+    await admin.connect();
+    connected = true;
+    await admin.query(`CREATE SCHEMA ${schema}`);
     const rawTrace = path.join(tmpDir, "failing.trace");
     const minTrace = path.join(tmpDir, "minimal.trace");
 
     const caught = await explore(cmd, {
       binary: pgsimBin,
       upstream: scopedUpstream,
+      setupSql,
       resetSql,
       maxChoiceRuns: 1,
       maxDporRuns: 16,
@@ -259,6 +266,7 @@ test("live catch -> shrink -> replay loop on lost update", async (t) => {
     const shrunk = await shrink(rawTrace, cmd, {
       binary: pgsimBin,
       upstream: scopedUpstream,
+      setupSql,
       resetSql,
       traceOut: minTrace,
       timeoutMs: 120_000,
@@ -267,9 +275,10 @@ test("live catch -> shrink -> replay loop on lost update", async (t) => {
     assert.equal(shrunk.outcome, "reproduced");
     assert.equal(fs.existsSync(minTrace), true);
 
-    const replay = await ProxySidecar.replay(minTrace, {
+    const sidecarReplay = await ProxySidecar.replay(minTrace, {
       binary: pgsimBin,
       upstream: scopedUpstream,
+      setupSql,
       resetSql,
     });
     try {
@@ -278,9 +287,9 @@ test("live catch -> shrink -> replay loop on lost update", async (t) => {
         await execFileAsync(cmd[0], cmd.slice(1), {
           env: {
             ...process.env,
-            PGSIM_PROXY_ADDR: replay.proxyListen,
-            PGSIM_PROXY_URL: replay.connectionUrl(scopedUpstream, "pgsim:replay"),
-            PGSIM_RPC_ADDR: replay.rpcListen,
+            PGSIM_PROXY_ADDR: sidecarReplay.proxyListen,
+            PGSIM_PROXY_URL: sidecarReplay.connectionUrl(scopedUpstream, "pgsim:replay"),
+            PGSIM_RPC_ADDR: sidecarReplay.rpcListen,
             PGSIM_UPSTREAM_URL: scopedUpstream,
             PGSIM_RUN_INDEX: "0",
             PGSIM_PHASE: "shrink",
@@ -292,11 +301,40 @@ test("live catch -> shrink -> replay loop on lost update", async (t) => {
       }
       assert.notEqual(exitCode, 0, "expected replayed minimal trace to reproduce lost update");
     } finally {
-      await replay.close();
+      await sidecarReplay.close();
     }
+
+    const buggyReplay = await replay(minTrace, cmd, {
+      binary: pgsimBin,
+      upstream: scopedUpstream,
+      divergence: "strict",
+      setupSql,
+      resetSql,
+      timeoutMs: 120_000,
+    });
+    assert.equal(buggyReplay.ok, false);
+    assert.equal(buggyReplay.outcome, "failed");
+
+    // Replay the unshrunk trace for `fixed`: shrink can drop worker 2
+    // because a single +10 delta also fails the balance==130 assertion.
+    const fixedReplay = await replay(rawTrace, harnessCommand("01-lost-update", "fixed"), {
+      binary: pgsimBin,
+      upstream: scopedUpstream,
+      divergence: "fallback",
+      setupSql,
+      resetSql,
+      timeoutMs: 120_000,
+    });
+    assert.equal(fixedReplay.ok, true);
+    assert.equal(fixedReplay.outcome, "passed");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    if (connected) {
+      try {
+        await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await admin.end();
+      }
+    }
   }
 });

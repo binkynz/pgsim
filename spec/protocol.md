@@ -10,8 +10,8 @@ This document summarizes the language-neutral contracts enforced across `pgsim`,
 - `PGSIM_RPC_ADDR` — bound TCP address of the NDJSON Control RPC listener.
 - `PGSIM_UPSTREAM_URL` — original upstream PostgreSQL connection URL (contains credentials verbatim for connecting to PostgreSQL).
 - `PGSIM_RUN_INDEX` — monotonic zero-based run index within the current CLI command.
-- `PGSIM_PHASE` — one of `baseline`, `fault`, `shrink`, `explore`, or `fuzz`.
-- `PGSIM_WORKERS` — optional comma-separated `u32` worker IDs during `shrink` (removed for non-subset runs).
+- `PGSIM_PHASE` — one of `baseline`, `fault`, `shrink`, `explore`, `fuzz`, or `replay`.
+- `PGSIM_WORKERS` — optional comma-separated `u32` worker IDs during `shrink` or one-shot `replay` (removed for non-subset runs).
 - `PGSIM_BIN` — SDK override for the `pgsim` binary path.
 - `PGSIM_TEST_DATABASE_URL` — enables live SDK integration tests.
 
@@ -65,4 +65,6 @@ Non-streaming commands emit JSON only (pretty on TTY, compact when piped; overri
 - `fuzz` reports `coverage_features` (matching `proxy`, `replay`, `sweep`, and `explore`).
 - When `--auto-shrink` runs on a failing `explore`, `sweep`, or `fuzz`, `data.shrunk` carries the minimized summary (`outcome: "reproduced"|"not_reproduced"`), and `--trace-out` is overwritten only when a strictly smaller reproducing trace is found.
 - Errors emit `{ "schema_version": 1, "command": "...", "outcome": "error", "error": { "code": "...", "message": "..." } }`.
-- Streaming commands (`proxy`, `replay`) emit NDJSON lines with `schema_version: 1` and `"event": "ready"|"completed"|"error"`.
+- Streaming commands (`proxy`, and `replay` without `-- <cmd>`) emit NDJSON lines with `schema_version: 1` and `"event": "ready"|"completed"|"error"`.
+- One-shot `pgsim replay <trace> -- <cmd>` runs the harness once against an ephemeral proxy (`127.0.0.1:0`) with `PGSIM_PHASE=replay` and `PGSIM_WORKERS` set from the recorded trace (when non-empty), emitting a standard non-streaming JSON envelope (`outcome: "passed"` exit `0`, `outcome: "failed"` exit `1`, divergence/runtime error envelope exit `3`).
+- `--setup-sql` executes once directly on the upstream control connection before `--reset-sql` and before listeners start (on `proxy`, sidecar/one-shot `replay`, `sweep`, `shrink`, `explore`, and `fuzz`). `--reset-sql` runs before every iteration (or before listeners start in sidecar mode).

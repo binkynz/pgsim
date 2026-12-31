@@ -6,6 +6,7 @@ import type {
   FaultPolicy,
   IsolationLevel,
   PostgresEndpoint,
+  ReplayDivergence,
   SamplingStrategy,
   SiteKind,
   SqlFingerprint,
@@ -19,6 +20,7 @@ export type {
   FaultPolicy,
   IsolationLevel,
   NonEmptyCommand,
+  ReplayDivergence,
   SamplingStrategy,
   SiteKind,
   SqlFingerprint,
@@ -70,6 +72,7 @@ export type ExploreOutcome = "all_passed" | "failure_found";
 export type SweepOutcome = "all_passed" | "baseline_failed" | "failure_found";
 export type FuzzOutcome = "all_passed" | "failure_found";
 export type ShrinkOutcome = "reproduced" | "not_reproduced";
+export type ReplayOutcome = "passed" | "failed";
 
 export type ShrunkSummary =
   | {
@@ -88,11 +91,12 @@ export type ShrunkSummary =
       readonly evaluations: number;
     };
 
-export type RunnerCommand = "explore" | "sweep" | "fuzz" | "shrink";
+export type RunnerCommand = "explore" | "sweep" | "fuzz" | "shrink" | "replay";
 
 export interface CommonRunnerOptions {
   readonly upstream: PostgresEndpoint | string;
   readonly binary?: string;
+  readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
@@ -260,3 +264,50 @@ export interface ShrinkResult {
   readonly stderr: string;
   readonly raw: JsonObject;
 }
+
+/**
+ * Options for invoking one-shot `pgsim replay <trace> -- <cmd>`.
+ */
+export interface ReplayOptions extends CommonRunnerOptions {
+  readonly divergence?: ReplayDivergence;
+  readonly faultPolicy?: FaultPolicy;
+}
+
+interface ReplayResultBase {
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly observedSiteCount: number;
+  readonly faultsFired: readonly ScheduledFault[];
+  readonly deadlocks: readonly (readonly WorkerId[])[];
+  readonly choices: readonly ChoiceDecision[];
+  readonly coverageFeatures: number;
+  readonly stderr: string;
+  readonly raw: JsonObject;
+}
+
+/**
+ * Passing result parsed from one-shot `pgsim replay <trace> -- <cmd>`.
+ */
+export interface ReplayPassedResult extends ReplayResultBase {
+  readonly ok: true;
+  readonly outcome: "passed";
+}
+
+/**
+ * Failing result parsed from one-shot `pgsim replay <trace> -- <cmd>`.
+ */
+export interface ReplayFailedResult extends ReplayResultBase {
+  readonly ok: false;
+  readonly outcome: "failed";
+  readonly reason: string;
+  readonly traceOut?: string;
+  readonly harnessStdoutTail?: string;
+  readonly harnessStderrTail?: string;
+  readonly harnessExitCode?: number;
+  readonly nextCommands?: NextCommands;
+}
+
+/**
+ * Discriminated union result parsed from one-shot `pgsim replay <trace> -- <cmd>`.
+ */
+export type ReplayResult = ReplayPassedResult | ReplayFailedResult;

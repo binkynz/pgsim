@@ -70,13 +70,13 @@
     },
     "PGSIM_PHASE": {
       "direction": "set_by_cli",
-      "values": ["baseline", "fault", "shrink", "explore", "fuzz"],
+      "values": ["baseline", "fault", "shrink", "explore", "fuzz", "replay"],
       "description": "Execution phase label for the current harness run."
     },
     "PGSIM_WORKERS": {
       "direction": "set_by_cli_optional",
       "format": "comma-separated u32 decimal IDs",
-      "description": "Optional active worker subset during shrink; removed for non-subset runs."
+      "description": "Optional active worker subset during shrink or one-shot replay; removed for non-subset runs."
     },
     "PGSIM_BIN": {
       "direction": "read_by_sdk",

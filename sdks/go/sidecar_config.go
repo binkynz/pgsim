@@ -22,6 +22,7 @@ type commonSidecarConfig struct {
 	listen          listenAddr
 	rpcListen       listenAddr
 	faultPolicy     FaultPolicy
+	setupSQL        string
 	resetSQL        string
 	traceOut        string
 	extraArgs       []string
@@ -127,6 +128,15 @@ func WithRPCListenAddr(addr string) CommonOption {
 			return err
 		}
 		c.rpcListen = parsed
+		return nil
+	})
+}
+
+// WithSetupSQL sets --setup-sql executed once on the control connection before --reset-sql and
+// before listeners start.
+func WithSetupSQL(sql string) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		c.setupSQL = sql
 		return nil
 	})
 }
@@ -315,6 +325,9 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 
 	if common.faultPolicy != "" {
 		args = append(args, "--fault-policy", common.faultPolicy.String())
+	}
+	if common.setupSQL != "" {
+		args = append(args, "--setup-sql", common.setupSQL)
 	}
 	if common.resetSQL != "" {
 		args = append(args, "--reset-sql", common.resetSQL)

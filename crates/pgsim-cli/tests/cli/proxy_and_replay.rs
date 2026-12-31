@@ -814,3 +814,402 @@ async fn proxy_sigterm_emits_completed_and_exits_143() {
     .await
     .unwrap();
 }
+
+fn write_oneshot_replay_trace(label: &str) -> pgsim_testdb::TempTraceFile {
+    let w1 = ids::WorkerId(1);
+    let w3 = ids::WorkerId(3);
+    let d4 = choice::ChoiceDomain::new(4).unwrap();
+    let recorded = trace::Trace::new(
+        ids::Seed(17),
+        policy::ExplorationMode::Scripted,
+        vec![w1, w3],
+        Vec::new(),
+        vec![trace::TraceEvent::ChoiceMade {
+            step: ids::StepIndex(0),
+            decision: choice::ChoiceDecision::new(
+                choice::ChoiceIndex(0),
+                w1,
+                d4,
+                choice::ChoiceValue(2),
+            )
+            .unwrap(),
+        }],
+    )
+    .unwrap();
+
+    pgsim_testdb::TempTraceFile::write(label, &recorded.to_json().unwrap()).unwrap()
+}
+
+#[test]
+fn replay_oneshot_rejects_empty_separator_and_explicit_listen_flags() {
+    let upstream = "postgres://postgres@127.0.0.1:1/postgres";
+
+    let trailing_sep = Command::new(env!("CARGO_BIN_EXE_pgsim"))
+        .args([
+            "replay",
+            "/nonexistent/pgsim_missing_oneshot.trace",
+            "--upstream",
+            upstream,
+            "--",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        trailing_sep.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&trailing_sep.stdout),
+        String::from_utf8_lossy(&trailing_sep.stderr)
+    );
+    let sep_env: output::ErrorEnvelopeJson = serde_json::from_slice(&trailing_sep.stdout).unwrap();
+    assert_eq!(sep_env.command, "replay");
+    assert_eq!(sep_env.outcome, "error");
+    assert_eq!(sep_env.error.code, "empty_command");
+
+    for bad_args in [
+        vec![
+            "replay",
+            "/nonexistent/pgsim_missing_oneshot.trace",
+            "--upstream",
+            upstream,
+            "--listen",
+            "127.0.0.1:7000",
+            "--",
+            "true",
+        ],
+        vec![
+            "replay",
+            "/nonexistent/pgsim_missing_oneshot.trace",
+            "--upstream",
+            upstream,
+            "--rpc-listen",
+            "127.0.0.1:7001",
+            "--",
+            "true",
+        ],
+        vec![
+            "replay",
+            "/nonexistent/pgsim_missing_oneshot.trace",
+            "--upstream",
+            upstream,
+            "--listen",
+            "127.0.0.1:7000",
+            "--",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pgsim"))
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={bad_args:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn replay_oneshot_missing_trace_emits_error_envelope() {
+    let mut missing_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+    missing_cmd.args([
+        "replay",
+        "/nonexistent/pgsim_missing_oneshot.trace",
+        "--upstream",
+        "postgres://postgres@127.0.0.1:1/postgres",
+        "--",
+        "true",
+    ]);
+    let missing_out =
+        process_support::run_cli_with_timeout(missing_cmd, process_support::COMMAND_TIMEOUT).await;
+    assert_eq!(missing_out.status.code(), Some(3));
+    let missing_env: output::ErrorEnvelopeJson = serde_json::from_str(&missing_out.stdout).unwrap();
+    assert_eq!(missing_env.command, "replay");
+    assert_eq!(missing_env.outcome, "error");
+}
+
+#[tokio::test]
+async fn replay_oneshot_strict_pass_checks_env_and_setup_sql() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let trace_file = write_oneshot_replay_trace("cli_replay_oneshot_pass");
+
+        let check_script = "\
+import os, sys
+from pgsim import ControlRpcClient, Worker
+assert os.environ['PGSIM_PHASE'] == 'replay', os.environ.get('PGSIM_PHASE')
+assert os.environ['PGSIM_WORKERS'] == '1,3', os.environ.get('PGSIM_WORKERS')
+with ControlRpcClient.from_addr(os.environ['PGSIM_RPC_ADDR'], timeout=10) as rpc:
+    w = Worker(1, rpc)
+    w.register()
+    v = w.any_range(0, 4)
+    assert v == 2, f'expected 2, got {v}'
+    w.done()
+";
+        let mut pass_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut pass_cmd);
+        pass_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--upstream",
+            &url,
+            "--setup-sql",
+            "CREATE TABLE cli_replay_setup (id int);",
+            "--reset-sql",
+            "INSERT INTO cli_replay_setup (id) VALUES (42);",
+            "--divergence",
+            "strict",
+            "--",
+            "python3",
+            "-c",
+            check_script,
+        ]);
+        let pass_out =
+            process_support::run_cli_with_timeout(pass_cmd, process_support::COMMAND_TIMEOUT).await;
+        assert_eq!(
+            pass_out.status.code(),
+            Some(0),
+            "expected exit 0 on strict one-shot replay pass\nstdout:\n{}\nstderr:\n{}",
+            pass_out.stdout,
+            pass_out.stderr
+        );
+        let pass_env: output::CommandEnvelope<output::ReplayPassedData> =
+            serde_json::from_str(&pass_out.stdout).unwrap();
+        assert_eq!(pass_env.schema_version, output::CLI_SCHEMA_VERSION);
+        assert_eq!(pass_env.command, "replay");
+        assert_eq!(pass_env.outcome, "passed");
+        assert_eq!(pass_env.data.choices.len(), 1);
+        assert_eq!(pass_env.data.choices[0].value(), choice::ChoiceValue(2));
+
+        let setup_rows: i64 = db
+            .connect()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM cli_replay_setup", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(setup_rows, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_oneshot_strict_fail_writes_trace_and_next_commands() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let trace_file = write_oneshot_replay_trace("cli_replay_oneshot_fail_in");
+        let fail_out_trace = pgsim_testdb::TempTraceFile::new("cli_replay_oneshot_fail");
+        let fail_script = "\
+import os, sys
+from pgsim import ControlRpcClient, Worker
+with ControlRpcClient.from_addr(os.environ['PGSIM_RPC_ADDR'], timeout=10) as rpc:
+    w = Worker(1, rpc)
+    w.register()
+    assert w.any_range(0, 4) == 2
+    w.done()
+sys.stderr.write('reproduced bug\\n')
+sys.exit(1)
+";
+        let mut fail_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut fail_cmd);
+        fail_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--upstream",
+            &url,
+            "--divergence",
+            "strict",
+            "--trace-out",
+            fail_out_trace.path().to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            fail_script,
+        ]);
+        let fail_out =
+            process_support::run_cli_with_timeout(fail_cmd, process_support::COMMAND_TIMEOUT).await;
+        assert_eq!(
+            fail_out.status.code(),
+            Some(1),
+            "expected exit 1 on strict one-shot replay failure\nstdout:\n{}\nstderr:\n{}",
+            fail_out.stdout,
+            fail_out.stderr
+        );
+        let fail_env: output::CommandEnvelope<output::ReplayFailedData> =
+            serde_json::from_str(&fail_out.stdout).unwrap();
+        assert_eq!(fail_env.command, "replay");
+        assert_eq!(fail_env.outcome, "failed");
+        assert_eq!(fail_env.data.harness.harness_exit_code, Some(1));
+        assert!(
+            fail_env
+                .data
+                .harness
+                .harness_stderr_tail
+                .as_deref()
+                .is_some_and(|s| s.contains("reproduced bug"))
+        );
+        assert!(fail_env.data.trace_out.is_some());
+        let next = fail_env.data.next_commands.unwrap();
+        assert!(next.replay.ends_with(" -- <cmd>"), "next: {next:?}");
+        let saved_raw = fs::read_to_string(fail_out_trace.path()).unwrap();
+        assert!(trace::Trace::from_json(&saved_raw).is_ok());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_oneshot_divergence_strict_errors_and_fallback_passes() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let trace_file = write_oneshot_replay_trace("cli_replay_oneshot_div");
+        let diverge_script = "\
+import os
+from pgsim import ControlRpcClient, Worker
+with ControlRpcClient.from_addr(os.environ['PGSIM_RPC_ADDR'], timeout=10) as rpc:
+    w = Worker(1, rpc)
+    w.register()
+    w.any_range(0, 4)
+    w.any_range(0, 2)
+    w.done()
+";
+
+        // Strict divergence: extra choice emits ErrorEnvelopeJson and exits 3.
+        let mut diverge_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut diverge_cmd);
+        diverge_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--upstream",
+            &url,
+            "--divergence",
+            "strict",
+            "--",
+            "python3",
+            "-c",
+            diverge_script,
+        ]);
+        let diverge_out =
+            process_support::run_cli_with_timeout(diverge_cmd, process_support::COMMAND_TIMEOUT)
+                .await;
+        assert_eq!(
+            diverge_out.status.code(),
+            Some(3),
+            "expected exit 3 on strict divergence\nstdout:\n{}\nstderr:\n{}",
+            diverge_out.stdout,
+            diverge_out.stderr
+        );
+        let diverge_env: output::ErrorEnvelopeJson =
+            serde_json::from_str(&diverge_out.stdout).unwrap();
+        assert_eq!(diverge_env.command, "replay");
+        assert_eq!(diverge_env.outcome, "error");
+        assert_eq!(diverge_env.error.code, "choice_diverged");
+
+        // Fallback divergence: same extra choice succeeds with exit 0 and outcome "passed".
+        let mut fallback_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut fallback_cmd);
+        fallback_cmd.args([
+            "replay",
+            trace_file.path().to_str().unwrap(),
+            "--upstream",
+            &url,
+            "--divergence",
+            "fallback",
+            "--",
+            "python3",
+            "-c",
+            diverge_script,
+        ]);
+        let fallback_out =
+            process_support::run_cli_with_timeout(fallback_cmd, process_support::COMMAND_TIMEOUT)
+                .await;
+        assert_eq!(
+            fallback_out.status.code(),
+            Some(0),
+            "expected exit 0 on fallback replay\nstdout:\n{}\nstderr:\n{}",
+            fallback_out.stdout,
+            fallback_out.stderr
+        );
+        let fallback_env: output::CommandEnvelope<output::ReplayPassedData> =
+            serde_json::from_str(&fallback_out.stdout).unwrap();
+        assert_eq!(fallback_env.command, "replay");
+        assert_eq!(fallback_env.outcome, "passed");
+        assert_eq!(fallback_env.data.choices.len(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn setup_sql_executes_once_across_multi_run_explore() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let fixture = process_support::harness_fixture_path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut cmd);
+        cmd.args([
+            "explore",
+            "--upstream",
+            &url,
+            "--max-choice-depth",
+            "1",
+            "--max-choice-runs",
+            "8",
+            "--max-dpor-runs",
+            "4",
+            "--setup-sql",
+            "CREATE TABLE cli_setup_once (id int); \
+             CREATE TABLE cli_reset_each (id int); \
+             INSERT INTO cli_setup_once (id) VALUES (1);",
+            "--reset-sql",
+            "INSERT INTO cli_reset_each (id) VALUES (1);",
+            "--",
+            "python3",
+            fixture.to_str().unwrap(),
+            "--mode",
+            "explore_pass",
+        ]);
+        let out =
+            process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "explore failed\nstdout:\n{}\nstderr:\n{}",
+            out.stdout,
+            out.stderr
+        );
+
+        let env: output::CommandEnvelope<output::ExploreAllPassedData> =
+            serde_json::from_str(&out.stdout).unwrap();
+        assert!(
+            env.data.runs_executed >= 2,
+            "expected multi-run explore, got {}",
+            env.data.runs_executed
+        );
+
+        let admin = db.connect().await.unwrap();
+        let setup_count: i64 = admin
+            .query_one("SELECT count(*) FROM cli_setup_once", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let reset_count: i64 = admin
+            .query_one("SELECT count(*) FROM cli_reset_each", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        assert_eq!(setup_count, 1, "expected --setup-sql to execute once");
+        assert_eq!(
+            usize::try_from(reset_count).unwrap(),
+            env.data.runs_executed,
+            "expected --reset-sql to execute once per run"
+        );
+    })
+    .await
+    .unwrap();
+}

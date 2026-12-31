@@ -1760,6 +1760,7 @@ func TestSidecarReplayArgs(t *testing.T) {
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
 		WithFaultPolicy(FaultPolicyPermissive),
+		WithSetupSQL("CREATE TABLE t(id int);"),
 		WithResetSQL("TRUNCATE t;"),
 		WithDivergence(DivergenceFallback),
 	)
@@ -1776,10 +1777,15 @@ func TestSidecarReplayArgs(t *testing.T) {
 		t.Fatalf("unmarshal args: %v", err)
 	}
 	joined := strings.Join(got, "\n")
-	for _, want := range []string{"replay\n/tmp/fail.trace", "--fault-policy\npermissive", "--reset-sql\nTRUNCATE t;", "--divergence\nfallback"} {
+	for _, want := range []string{"replay\n/tmp/fail.trace", "--fault-policy\npermissive", "--setup-sql\nCREATE TABLE t(id int);", "--reset-sql\nTRUNCATE t;", "--divergence\nfallback"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("replay args missing %q:\n%s", want, joined)
 		}
+	}
+	setupIdx := slices.Index(got, "--setup-sql")
+	resetIdx := slices.Index(got, "--reset-sql")
+	if setupIdx == -1 || resetIdx == -1 || setupIdx >= resetIdx {
+		t.Errorf("expected --setup-sql before --reset-sql, got %v", got)
 	}
 }
 
@@ -2984,8 +2990,102 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if res, err := parseFuzzResult(byName["fuzz_failure_found"], nil, 1); err != nil || res.OK || res.CoverageFeatures != 19 {
 			t.Errorf("fuzz_failure_found: res=%+v err=%v", res, err)
 		}
+		if res, err := parseReplayResult(byName["replay_passed"], nil, 0); err != nil || !res.OK || res.Outcome != "passed" || res.ObservedSiteCount != 3 || len(res.Choices) != 1 || res.Choices[0].DomainLen != 2 || res.CoverageFeatures != 5 {
+			t.Errorf("replay_passed: res=%+v err=%v", res, err)
+		}
+		if res, err := parseReplayResult(byName["replay_failed"], nil, 1); err != nil || res.OK || res.Outcome != "failed" || res.Reason != "exit status exit status: 1: invariant violated" || res.ObservedSiteCount != 4 || len(res.FaultsFired) != 1 || res.FaultsFired[0].SiteIndex != 3 || res.CoverageFeatures != 7 || res.HarnessStdoutTail != "out\n" || res.HarnessStderrTail != "invariant violated\n" || res.HarnessExitCode == nil || *res.HarnessExitCode != 1 || res.TraceOut != "replayed.trace" || res.NextCommands == nil || res.NextCommands.Inspect != "pgsim inspect replayed.trace" {
+			t.Errorf("replay_failed: res=%+v err=%v", res, err)
+		}
+		// Parity checks: passed with non-zero exit, failed with exit 0, failed missing reason,
+		// and passed ignores failure-only fields.
+		if _, err := parseReplayResult(byName["replay_passed"], nil, 1); err == nil {
+			t.Errorf("expected error for replay_passed with non-zero exit code")
+		}
+		if _, err := parseReplayResult(byName["replay_failed"], nil, 0); err == nil {
+			t.Errorf("expected error for replay_failed with exit code 0")
+		}
+		missingReason := []byte(`{"schema_version":1,"command":"replay","outcome":"failed","duration_ms":5,"data":{"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}}`)
+		if _, err := parseReplayResult(missingReason, nil, 1); err == nil {
+			t.Errorf("expected error for replay_failed without reason")
+		}
+		passedWithExtra := []byte(`{"schema_version":1,"command":"replay","outcome":"passed","duration_ms":5,"data":{"reason":"ignored","trace_out":"ignored.trace","observed_site_count":1,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":2}}`)
+		if res, err := parseReplayResult(passedWithExtra, nil, 0); err != nil || !res.OK || res.Reason != "" || res.TraceOut != "" || res.NextCommands != nil || res.HarnessExitCode != nil {
+			t.Errorf("expected replay_passed to omit failure-only fields, got res=%+v err=%v", res, err)
+		}
 		if _, _, _, _, err := checkCLIEnvelope("inspect", byName["error_invalid_trace"], nil, 2); err == nil || !strings.Contains(err.Error(), "invalid_trace") || !strings.Contains(err.Error(), "expected value at line 1 column 1") {
 			t.Errorf("error_invalid_trace: expected invalid_trace error, got %v", err)
+		}
+	})
+
+	t.Run("replay_and_setup_sql_args", func(t *testing.T) {
+		upstream := "postgres://postgres@127.0.0.1:5432/db"
+		setup := "CREATE TABLE t(id int);"
+		reset := "TRUNCATE t;"
+
+		args, err := buildReplayArgs("/tmp/min.trace", []string{"./harness"}, ReplayOptions{
+			Upstream:    upstream,
+			Divergence:  DivergenceFallback,
+			FaultPolicy: FaultPolicyPermissive,
+			SetupSQL:    setup,
+			ResetSQL:    reset,
+			TraceOut:    "/tmp/out.trace",
+			ExtraArgs:   []string{"--compact"},
+		})
+		if err != nil {
+			t.Fatalf("buildReplayArgs failed: %v", err)
+		}
+		want := []string{
+			"replay", "/tmp/min.trace",
+			"--upstream", upstream,
+			"--divergence", "fallback",
+			"--fault-policy", "permissive",
+			"--setup-sql", setup,
+			"--reset-sql", reset,
+			"--trace-out", "/tmp/out.trace",
+			"--compact",
+			"--", "./harness",
+		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("buildReplayArgs = %v, want %v", args, want)
+		}
+
+		cases := []struct {
+			name string
+			fn   func() ([]string, error)
+		}{
+			{"explore", func() ([]string, error) {
+				return buildExploreArgs([]string{"./h"}, ExploreOptions{Upstream: upstream, SetupSQL: setup, ResetSQL: reset})
+			}},
+			{"sweep", func() ([]string, error) {
+				return buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: upstream, SetupSQL: setup, ResetSQL: reset})
+			}},
+			{"fuzz", func() ([]string, error) {
+				return buildFuzzArgs([]string{"./h"}, FuzzOptions{Upstream: upstream, SetupSQL: setup, ResetSQL: reset})
+			}},
+			{"shrink", func() ([]string, error) {
+				return buildShrinkArgs("/tmp/in.trace", []string{"./h"}, ShrinkOptions{Upstream: upstream, SetupSQL: setup, ResetSQL: reset})
+			}},
+		}
+		for _, tc := range cases {
+			got, err := tc.fn()
+			if err != nil {
+				t.Fatalf("%s args error: %v", tc.name, err)
+			}
+			setupIdx := slices.Index(got, "--setup-sql")
+			resetIdx := slices.Index(got, "--reset-sql")
+			if setupIdx == -1 || resetIdx == -1 || setupIdx >= resetIdx {
+				t.Errorf("%s: expected --setup-sql before --reset-sql, got %v", tc.name, got)
+			}
+		}
+
+		if _, err := buildReplayArgs("", []string{"./h"}, ReplayOptions{Upstream: upstream}); err == nil {
+			t.Error("expected error for empty trace path")
+		}
+		if _, err := buildReplayArgs("/tmp/in.trace", []string{"./h"}, ReplayOptions{Upstream: upstream, Divergence: DivergenceMode("bogus")}); err == nil {
+			t.Error("expected error for invalid divergence")
+		}
+		if _, err := buildReplayArgs("/tmp/in.trace", []string{"./h"}, ReplayOptions{Upstream: upstream, ExtraArgs: []string{"--"}}); err == nil {
+			t.Error("expected error for '--' in extra_args")
 		}
 	})
 }

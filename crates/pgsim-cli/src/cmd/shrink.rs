@@ -32,7 +32,8 @@ pub(crate) struct ShrinkCmd {
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = args::FaultPolicyArg::Strict)]
     pub(crate) fault_policy: args::FaultPolicyArg,
-    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).
+    /// Shared external harness flags (`--upstream`, `--setup-sql`, `--reset-sql`, `--trace-out`,
+    /// `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
 }
@@ -295,20 +296,23 @@ impl ShrinkCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let (command, upstream_ep, reset_sql, trace_out_path) = self.harness.parse_command()?;
-        let upstream = upstream_ep.clone();
+        let parsed = self.harness.parse_command()?;
+        let upstream = parsed.upstream.clone();
         let raw = trace_io::read(&self.trace_path)?;
         let recorded = trace::Trace::from_json(&raw)?;
         let fault_policy = self.fault_policy.to_fault_policy();
-        let ext_harness =
-            harness::ExternalHarness::new(command, upstream_ep).with_reset_sql(reset_sql);
+        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
+            .with_reset_sql(parsed.reset_sql);
+        ext_harness
+            .run_setup_sql(parsed.setup_sql.as_deref())
+            .await?;
         let session = harness::HarnessSession::new(ext_harness);
         let verdict = run_core(
             &session,
             &recorded,
             self.yield_budget,
             fault_policy,
-            trace_out_path.as_deref(),
+            parsed.trace_out.as_deref(),
             InitialTraceState::NotWritten,
         )
         .await?;

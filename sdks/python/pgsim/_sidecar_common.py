@@ -134,6 +134,7 @@ class SidecarConfig:
     listen: ListenAddress = _DEFAULT_LISTEN
     rpc_listen: ListenAddress = _DEFAULT_LISTEN
     fault_policy: FaultPolicy | None = None
+    setup_sql: str | None = None
     reset_sql: str | None = None
     trace_out: str | None = None
     extra_args: tuple[str, ...] = ()
@@ -179,6 +180,7 @@ class SidecarConfig:
         yield_budget: int | None = None,
         faults: Sequence[str] = (),
         fault_policy: FaultPolicyInput | None = None,
+        setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
         replay_trace: str | os.PathLike[str] | None = None,
@@ -192,6 +194,10 @@ class SidecarConfig:
         faults_tuple = tuple(_validate_fault_specs(faults))
         extra_args_tuple = tuple(_validate_extra_args(extra_args))
         validated_trace_out = _validate_optional_trace_out(trace_out)
+        if setup_sql is not None and not isinstance(setup_sql, str):
+            raise TypeError(f"setup_sql must be a str or None, got {type(setup_sql).__name__}")
+        if reset_sql is not None and not isinstance(reset_sql, str):
+            raise TypeError(f"reset_sql must be a str or None, got {type(reset_sql).__name__}")
         mode: SidecarMode
         if replay_trace is not None:
             if (
@@ -226,6 +232,7 @@ class SidecarConfig:
             listen=ListenAddress.coerce(listen),
             rpc_listen=ListenAddress.coerce(rpc_listen),
             fault_policy=FaultPolicy.coerce(fault_policy) if fault_policy is not None else None,
+            setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
             extra_args=extra_args_tuple,
@@ -281,6 +288,8 @@ class SidecarConfig:
 
         if self.fault_policy is not None:
             cmd.extend(["--fault-policy", self.fault_policy.value])
+        if self.setup_sql is not None:
+            cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:
             cmd.extend(["--reset-sql", self.reset_sql])
         if self.trace_out is not None:

@@ -8,7 +8,11 @@ use std::{
 };
 
 use pgsim::core::{choice, coordinator, fault, ids, observer, policy};
-use pgsim_proxy::{config as proxy_config, error as proxy_error, rpc, runtime};
+use pgsim_proxy::{
+    config as proxy_config, error as proxy_error,
+    pg_control::{self, ControlBackend as _},
+    rpc, runtime,
+};
 
 use crate::{error, harness, output, trace_io};
 
@@ -71,19 +75,38 @@ where
     Ok((running, rpc_addr))
 }
 
+/// Executes optional one-time setup SQL directly on the upstream control connection before
+/// `reset_sql` or any proxy listener starts.
+pub(crate) async fn run_setup_sql(
+    upstream: &proxy_config::UpstreamEndpoint,
+    setup_sql: Option<&str>,
+) -> Result<(), error::CliError> {
+    let Some(sql) = setup_sql else {
+        return Ok(());
+    };
+
+    let control = pg_control::ControlPg::connect(upstream).await?;
+    control.reset_sql(sql).await?;
+
+    Ok(())
+}
+
 /// Shared server startup, signal-wait, and trace-output settings composing [`RuntimeStartSpec`].
 #[derive(Debug, Clone)]
 pub(crate) struct ServerRunConfig {
     /// Proxy and Control RPC startup configuration.
     pub(crate) start: RuntimeStartSpec,
+    /// Optional SQL executed once on the control connection before listeners start and before
+    /// `reset_sql`.
+    pub(crate) setup_sql: Option<String>,
     /// Optional destination path for writing the redacted `.trace` v1 JSON file.
     pub(crate) trace_out: Option<PathBuf>,
 }
 
 impl ServerRunConfig {
-    /// Runs preflight checks, binds proxy and Control RPC servers, emits NDJSON `ready`, waits
-    /// for `SIGINT`/`SIGTERM`, RPC `Shutdown`, fatal broker error, or listener exit, optionally
-    /// saves the `.trace` v1 file, and emits NDJSON `completed`.
+    /// Runs optional setup SQL and preflight checks, binds proxy and Control RPC servers, emits
+    /// NDJSON `ready`, waits for `SIGINT`/`SIGTERM`, RPC `Shutdown`, fatal broker error, or
+    /// listener exit, optionally saves the `.trace` v1 file, and emits NDJSON `completed`.
     pub(crate) async fn run_with_policy<P, F>(
         self,
         sched_policy: P,
@@ -96,6 +119,15 @@ impl ServerRunConfig {
     {
         let started = Instant::now();
         let termination = harness::TerminationMonitor::spawn();
+        tokio::select! {
+            biased;
+            (signal, _count) = termination.wait() => {
+                return Err(error::CliError::Interrupted { signal });
+            }
+            res = run_setup_sql(&self.start.upstream, self.setup_sql.as_deref()) => {
+                res?;
+            }
+        };
         let (mut running, rpc_addr) = tokio::select! {
             biased;
             (signal, _count) = termination.wait() => {

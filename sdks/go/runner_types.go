@@ -449,6 +449,7 @@ type EvolutionInput struct {
 type ExploreOptions struct {
 	Upstream       string
 	Binary         string
+	SetupSQL       string
 	ResetSQL       string
 	TraceOut       string
 	MaxChoiceDepth *int
@@ -492,6 +493,7 @@ type ExploreResult struct {
 type SweepOptions struct {
 	Upstream         string
 	Binary           string
+	SetupSQL         string
 	ResetSQL         string
 	TraceOut         string
 	Seed             *uint64
@@ -539,6 +541,7 @@ type SweepResult struct {
 type FuzzOptions struct {
 	Upstream       string
 	Binary         string
+	SetupSQL       string
 	ResetSQL       string
 	TraceOut       string
 	Seed           *uint64
@@ -586,6 +589,7 @@ type FuzzResult struct {
 type ShrinkOptions struct {
 	Upstream    string
 	Binary      string
+	SetupSQL    string
 	ResetSQL    string
 	TraceOut    string
 	YieldBudget int
@@ -616,3 +620,38 @@ type ShrinkResult struct {
 
 // Reproduced reports whether the trace reproduced (derived from Outcome).
 func (r ShrinkResult) Reproduced() bool { return r.Outcome == "reproduced" }
+
+// ReplayOptions configures one-shot Replay (`pgsim replay <trace> -- <cmd>`).
+type ReplayOptions struct {
+	Upstream    string
+	Binary      string
+	SetupSQL    string
+	ResetSQL    string
+	TraceOut    string
+	Divergence  DivergenceMode
+	FaultPolicy FaultPolicy
+	Env         []string
+	ExtraArgs   []string
+}
+
+// ReplayResult is the parsed JSON envelope returned by one-shot `pgsim replay <trace> -- <cmd>`.
+type ReplayResult struct {
+	OK                bool             `json:"-"`
+	ExitCode          int              `json:"-"`
+	SchemaVersion     uint32           `json:"schema_version"`
+	Command           string           `json:"command"`
+	Outcome           string           `json:"outcome"`
+	DurationMS        uint64           `json:"duration_ms"`
+	Reason            string           `json:"reason,omitempty"`
+	ObservedSiteCount int              `json:"observed_site_count"`
+	FaultsFired       []ScheduledFault `json:"faults_fired"`
+	Deadlocks         [][]WorkerID     `json:"deadlocks"`
+	Choices           []ChoiceDecision `json:"choices"`
+	CoverageFeatures  int              `json:"coverage_features"`
+	HarnessStdoutTail string           `json:"harness_stdout_tail,omitempty"`
+	HarnessStderrTail string           `json:"harness_stderr_tail,omitempty"`
+	HarnessExitCode   *int             `json:"harness_exit_code,omitempty"`
+	TraceOut          string           `json:"trace_out,omitempty"`
+	NextCommands      *NextCommands    `json:"next_commands,omitempty"`
+	Raw               json.RawMessage  `json:"-"`
+}

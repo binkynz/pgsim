@@ -1000,3 +1000,88 @@ func parseShrinkResult(stdout, stderr []byte, exitCode int) (ShrinkResult, error
 		Raw:           bytes.Clone(trimmed),
 	}, nil
 }
+
+func parseReplayResult(stdout, stderr []byte, exitCode int) (ReplayResult, error) {
+	const ctx = "pgsim replay"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("replay", stdout, stderr, exitCode)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	if outcome != "passed" && outcome != "failed" {
+		return ReplayResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	observedSiteCount, err := reqMinInt(fields, "observed_site_count", ctx, 0)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	faultsFired, err := parseScheduledFaultArray(fields, "faults_fired", ctx)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	deadlocks, err := parseDeadlocks(fields, ctx)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", ctx)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	coverageFeatures, err := reqMinInt(fields, "coverage_features", ctx, 0)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	if outcome == "passed" {
+		if exitCode != 0 {
+			return ReplayResult{}, fmt.Errorf("%s: outcome 'passed' expects exit code 0, got %d", ctx, exitCode)
+		}
+		return ReplayResult{
+			OK:                true,
+			ExitCode:          exitCode,
+			SchemaVersion:     CLISchemaVersion,
+			Command:           "replay",
+			Outcome:           outcome,
+			DurationMS:        durationMS,
+			ObservedSiteCount: observedSiteCount,
+			FaultsFired:       faultsFired,
+			Deadlocks:         deadlocks,
+			Choices:           choices,
+			CoverageFeatures:  coverageFeatures,
+			Raw:               bytes.Clone(trimmed),
+		}, nil
+	}
+	if exitCode == 0 {
+		return ReplayResult{}, fmt.Errorf("%s: outcome 'failed' expects non-zero exit code, got 0", ctx)
+	}
+	reason, err := reqString(fields, "reason", ctx, false)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	traceOut, _, err := optString(fields, "trace_out", ctx)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, nextCmds, _, err := parseEnvelopeDiagnostics(fields, ctx)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	return ReplayResult{
+		OK:                false,
+		ExitCode:          exitCode,
+		SchemaVersion:     CLISchemaVersion,
+		Command:           "replay",
+		Outcome:           outcome,
+		DurationMS:        durationMS,
+		Reason:            reason,
+		ObservedSiteCount: observedSiteCount,
+		FaultsFired:       faultsFired,
+		Deadlocks:         deadlocks,
+		Choices:           choices,
+		CoverageFeatures:  coverageFeatures,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+		TraceOut:          traceOut,
+		NextCommands:      nextCmds,
+		Raw:               bytes.Clone(trimmed),
+	}, nil
+}

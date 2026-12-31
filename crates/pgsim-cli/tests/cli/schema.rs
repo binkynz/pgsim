@@ -126,6 +126,16 @@ fn cli_envelope_vectors_round_trip_through_rust_types() {
             ("diff", "identical" | "different") => {
                 assert_round_trip::<output::CommandEnvelope<output::DiffOutputJson>>(name, payload);
             }
+            ("replay", "passed") => {
+                assert_round_trip::<output::CommandEnvelope<output::ReplayPassedData>>(
+                    name, payload,
+                );
+            }
+            ("replay", "failed") => {
+                assert_round_trip::<output::CommandEnvelope<output::ReplayFailedData>>(
+                    name, payload,
+                );
+            }
             ("sweep", "all_passed") => {
                 assert_round_trip::<output::CommandEnvelope<output::SweepAllPassedData>>(
                     name, payload,
@@ -808,11 +818,62 @@ fn schema_and_serde_reject_unknown_fields_and_non_canonical_keys() {
         "coverage_features": 1,
         "next_commands": {
             "inspect": "pgsim inspect a.trace",
-            "replay": "pgsim replay a.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "replay": "pgsim replay a.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd",
             "shrink": "pgsim shrink a.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd"
         }
     });
     assert!(
         validate_against_schema(&cli_schema, sweep_fail_def, &orphan_next, "orphan_next").is_err()
+    );
+
+    // next_commands without trace_out must also fail schema on ReplayFailedData.
+    let replay_fail_def = &cli_schema["$defs"]["ReplayFailedData"];
+    let orphan_replay_next = serde_json::json!({
+        "reason": "boom",
+        "observed_site_count": 1,
+        "faults_fired": [],
+        "deadlocks": [],
+        "choices": [],
+        "coverage_features": 1,
+        "next_commands": {
+            "inspect": "pgsim inspect a.trace",
+            "replay": "pgsim replay a.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd",
+            "shrink": "pgsim shrink a.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd"
+        }
+    });
+    assert!(
+        validate_against_schema(
+            &cli_schema,
+            replay_fail_def,
+            &orphan_replay_next,
+            "orphan_replay_next"
+        )
+        .is_err()
+    );
+
+    // next_commands with null trace_out must also fail schema on ReplayFailedData.
+    let mut null_trace_out = orphan_replay_next.clone();
+    null_trace_out["trace_out"] = serde_json::Value::Null;
+    assert!(
+        validate_against_schema(
+            &cli_schema,
+            replay_fail_def,
+            &null_trace_out,
+            "null_trace_out"
+        )
+        .is_err()
+    );
+
+    // next_commands with null trace_out must also fail schema on SweepFailureFoundData.
+    let mut null_sweep_trace_out = orphan_next;
+    null_sweep_trace_out["trace_out"] = serde_json::Value::Null;
+    assert!(
+        validate_against_schema(
+            &cli_schema,
+            sweep_fail_def,
+            &null_sweep_trace_out,
+            "null_sweep_trace_out"
+        )
+        .is_err()
     );
 }

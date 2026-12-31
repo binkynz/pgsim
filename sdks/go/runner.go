@@ -95,15 +95,36 @@ func Shrink(ctx context.Context, tracePath string, command []string, opts Shrink
 	return parseShrinkResult(stdout, stderr, exitCode)
 }
 
+// Replay runs one-shot `pgsim replay <trace> -- <cmd>` against the recorded .trace v1 file.
+//
+// On domain failure (non-zero exit code with a valid schema_version=1 replay JSON payload
+// reporting outcome "failed"), Replay returns (result, nil) with result.OK == false. A non-nil
+// error is returned only for invalid options, binary resolution or spawn failures, context
+// cancellation/timeout, divergence/CLI error envelopes, or invalid JSON output.
+func Replay(ctx context.Context, tracePath string, command []string, opts ReplayOptions) (ReplayResult, error) {
+	args, err := buildReplayArgs(tracePath, command, opts)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "replay", opts.Binary, args, opts.Env)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+
+	return parseReplayResult(stdout, stderr, exitCode)
+}
+
 type parsedRunnerCommon struct {
 	command   NonEmptyCommand
 	upstream  Endpoint
+	setupSQL  string
 	resetSQL  string
 	traceOut  string
 	extraArgs []string
 }
 
-func parseRunnerCommon(subcommand string, command []string, upstream, resetSQL, traceOut string, extraArgs []string) (parsedRunnerCommon, error) {
+func parseRunnerCommon(subcommand string, command []string, upstream, setupSQL, resetSQL, traceOut string, extraArgs []string) (parsedRunnerCommon, error) {
 	parsedCmd, err := ParseNonEmptyCommand(command)
 	if err != nil {
 		return parsedRunnerCommon{}, fmt.Errorf("pgsim %s: %w", subcommand, err)
@@ -126,6 +147,7 @@ func parseRunnerCommon(subcommand string, command []string, upstream, resetSQL, 
 	return parsedRunnerCommon{
 		command:   parsedCmd,
 		upstream:  parsedUpstream,
+		setupSQL:  setupSQL,
 		resetSQL:  resetSQL,
 		traceOut:  traceOut,
 		extraArgs: extraArgs,
@@ -133,6 +155,9 @@ func parseRunnerCommon(subcommand string, command []string, upstream, resetSQL, 
 }
 
 func appendCommonRunnerArgs(args []string, common parsedRunnerCommon) []string {
+	if common.setupSQL != "" {
+		args = append(args, "--setup-sql", common.setupSQL)
+	}
 	if common.resetSQL != "" {
 		args = append(args, "--reset-sql", common.resetSQL)
 	}
@@ -155,7 +180,7 @@ func validateFaultKinds(subcommand string, kinds []FaultKind) error {
 }
 
 func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
-	common, err := parseRunnerCommon("explore", command, opts.Upstream, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
+	common, err := parseRunnerCommon("explore", command, opts.Upstream, opts.SetupSQL, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +226,7 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 }
 
 func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
-	common, err := parseRunnerCommon("sweep", command, opts.Upstream, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
+	common, err := parseRunnerCommon("sweep", command, opts.Upstream, opts.SetupSQL, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +297,7 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 }
 
 func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
-	common, err := parseRunnerCommon("fuzz", command, opts.Upstream, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
+	common, err := parseRunnerCommon("fuzz", command, opts.Upstream, opts.SetupSQL, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +355,7 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	if strings.TrimSpace(tracePath) == "" {
 		return nil, errors.New("pgsim shrink: trace_path must not be empty")
 	}
-	common, err := parseRunnerCommon("shrink", command, opts.Upstream, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
+	common, err := parseRunnerCommon("shrink", command, opts.Upstream, opts.SetupSQL, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +369,31 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	args := []string{"shrink", tracePath, "--upstream", common.upstream.String()}
 	if opts.YieldBudget > 0 {
 		args = append(args, "--yield-budget", strconv.Itoa(opts.YieldBudget))
+	}
+	if opts.FaultPolicy != "" {
+		args = append(args, "--fault-policy", opts.FaultPolicy.String())
+	}
+	return appendCommonRunnerArgs(args, common), nil
+}
+
+func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]string, error) {
+	if strings.TrimSpace(tracePath) == "" {
+		return nil, errors.New("pgsim replay: trace_path must not be empty")
+	}
+	common, err := parseRunnerCommon("replay", command, opts.Upstream, opts.SetupSQL, opts.ResetSQL, opts.TraceOut, opts.ExtraArgs)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Divergence != "" && !opts.Divergence.Valid() {
+		return nil, fmt.Errorf("pgsim replay: invalid divergence %q: expected %q or %q", opts.Divergence, DivergenceStrict, DivergenceFallback)
+	}
+	if opts.FaultPolicy != "" && !opts.FaultPolicy.Valid() {
+		return nil, fmt.Errorf("pgsim replay: invalid fault policy %q: expected %q or %q", opts.FaultPolicy, FaultPolicyStrict, FaultPolicyPermissive)
+	}
+
+	args := []string{"replay", tracePath, "--upstream", common.upstream.String()}
+	if opts.Divergence != "" {
+		args = append(args, "--divergence", opts.Divergence.String())
 	}
 	if opts.FaultPolicy != "" {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())

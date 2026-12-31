@@ -21,6 +21,7 @@ from ._runner_decode import (
     _parse_triggered_fault,
     _parse_workers,
     _require_int,
+    _require_str,
 )
 from ._runner_exec import (
     _append_common_tail,
@@ -32,10 +33,12 @@ from ._runner_exec import (
     _start_cli_command,
     _validate_extra_args,
     _validate_int_bound,
+    _validate_optional_sql,
     _validate_optional_trace_out,
     _validate_timeout_arg,
     _validate_trace_path,
 )
+from .errors import SidecarProtocolError
 from ._runner_types import (
     ChoiceDecision,
     EvolutionInput,
@@ -44,6 +47,7 @@ from ._runner_types import (
     FuzzResult,
     NextCommands,
     PreemptionPoint,
+    ReplayResult,
     ScheduledFault,
     ShrinkResult,
     ShrunkSummary,
@@ -51,10 +55,13 @@ from ._runner_types import (
     TriggeredFault,
     _VALID_EXPLORE_OUTCOMES,
     _VALID_FUZZ_OUTCOMES,
+    _VALID_REPLAY_OUTCOMES,
     _VALID_SHRINK_OUTCOMES,
     _VALID_SWEEP_OUTCOMES,
 )
 from .types import (
+    DivergenceMode,
+    DivergenceModeInput,
     ExploreDivergenceInput,
     FaultKind,
     FaultPolicyInput,
@@ -77,6 +84,7 @@ __all__ = [
     "FuzzResult",
     "NextCommands",
     "PreemptionPoint",
+    "ReplayResult",
     "ScheduledFault",
     "ShrinkResult",
     "ShrunkSummary",
@@ -84,6 +92,7 @@ __all__ = [
     "TriggeredFault",
     "explore",
     "fuzz",
+    "replay",
     "shrink",
     "sweep",
 ]
@@ -98,6 +107,7 @@ def explore(
     command: NonEmptyCommand | Sequence[str],
     *,
     upstream: PostgresEndpoint | str,
+    setup_sql: str | None = None,
     reset_sql: str | None = None,
     max_choice_runs: int | None = None,
     max_choice_depth: int | None = None,
@@ -135,8 +145,12 @@ def explore(
         ExploreDivergence.coerce(divergence).value if divergence is not None else None
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
+    _validate_optional_sql("setup_sql", setup_sql)
+    _validate_optional_sql("reset_sql", reset_sql)
 
     cmd = _start_cli_command("explore", upstream=upstream, binary=binary)
+    if setup_sql is not None:
+        cmd.extend(["--setup-sql", setup_sql])
     if reset_sql is not None:
         cmd.extend(["--reset-sql", reset_sql])
     if max_choice_runs is not None:
@@ -226,6 +240,7 @@ def sweep(
     include_tx_control: bool = False,
     max_faults: int | None = None,
     auto_shrink: bool = False,
+    setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -289,6 +304,7 @@ def sweep(
         cmd.append("--auto-shrink")
     _append_common_tail(
         cmd,
+        setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=validated_trace_out,
         extra_args=validated_extra,
@@ -369,6 +385,7 @@ def fuzz(
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     auto_shrink: bool = False,
+    setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -421,6 +438,7 @@ def fuzz(
         cmd.append("--auto-shrink")
     _append_common_tail(
         cmd,
+        setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=validated_trace_out,
         extra_args=validated_extra,
@@ -495,6 +513,7 @@ def shrink(
     upstream: PostgresEndpoint | str,
     yield_budget: int | None = None,
     fault_policy: FaultPolicyInput | None = None,
+    setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -525,6 +544,7 @@ def shrink(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     _append_common_tail(
         cmd,
+        setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=validated_trace_out,
         extra_args=validated_extra,
@@ -576,6 +596,134 @@ def shrink(
         choices=_parse_choice_decisions(data, "choices", context, stderr=stderr_text),
         trace_out=_optional_str_field(data, "trace_out", context, stderr=stderr_text),
         next_commands=next_commands,
+        returncode=returncode,
+        stderr=stderr_text,
+        raw=payload,
+    )
+
+
+def replay(
+    trace_path: str | os.PathLike[str],
+    command: NonEmptyCommand | Sequence[str],
+    *,
+    upstream: PostgresEndpoint | str,
+    divergence: DivergenceModeInput | None = None,
+    fault_policy: FaultPolicyInput | None = None,
+    setup_sql: str | None = None,
+    reset_sql: str | None = None,
+    trace_out: str | os.PathLike[str] | None = None,
+    extra_args: Sequence[str] = (),
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    binary: str | None = None,
+    timeout: float = 120.0,
+) -> ReplayResult:
+    """Run one-shot ``pgsim replay <trace> -- <cmd>`` and return a typed :class:`ReplayResult`.
+
+    Caller-provided ``env`` entries are overlaid onto ``os.environ``. Domain failures (non-zero
+    exit with a valid ``schema_version=1`` JSON envelope reporting ``outcome == "failed"``) are
+    returned with ``ok=False``. Raises :class:`SidecarError`, :class:`SidecarProtocolError`, or
+    :class:`ProtocolMismatchError` on spawn failure, timeout, divergence/CLI error envelopes,
+    schema mismatches, or malformed JSON output.
+    """
+    validated_trace = _validate_trace_path(trace_path)
+    harness_cmd = NonEmptyCommand.coerce(command)
+    validated_extra = _validate_extra_args(extra_args)
+    _validate_timeout_arg(timeout)
+    parsed_divergence = (
+        DivergenceMode.coerce(divergence).value if divergence is not None else None
+    )
+    parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    validated_trace_out = _validate_optional_trace_out(trace_out)
+
+    cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
+    if parsed_divergence is not None:
+        cmd.extend(["--divergence", parsed_divergence])
+    if parsed_fault_policy is not None:
+        cmd.extend(["--fault-policy", parsed_fault_policy])
+    _append_common_tail(
+        cmd,
+        setup_sql=setup_sql,
+        reset_sql=reset_sql,
+        trace_out=validated_trace_out,
+        extra_args=validated_extra,
+    )
+    cmd.extend([validated_trace, "--", *harness_cmd])
+
+    returncode, payload, stderr_text = _run_cli_json(cmd, env=env, cwd=cwd, timeout=timeout)
+    context = "pgsim replay"
+    outcome, duration_ms, data = _extract_envelope_data(
+        payload,
+        expected_command="replay",
+        valid_outcomes=_VALID_REPLAY_OUTCOMES,
+        returncode=returncode,
+        stderr=stderr_text,
+    )
+    observed_site_count = _require_int(
+        data, "observed_site_count", context, stderr=stderr_text, minimum=0
+    )
+    faults_fired = _parse_scheduled_faults(
+        data, "faults_fired", context, stderr=stderr_text
+    )
+    deadlocks = _parse_deadlocks(data, context, stderr=stderr_text)
+    choices = _parse_choice_decisions(data, "choices", context, stderr=stderr_text)
+    coverage_features = _require_int(
+        data, "coverage_features", context, stderr=stderr_text, minimum=0
+    )
+
+    if outcome == "passed":
+        if returncode != 0:
+            raise SidecarProtocolError(
+                f"{context}: outcome 'passed' expects exit code 0, got {returncode}",
+                stderr=stderr_text,
+            )
+        return ReplayResult(
+            ok=True,
+            outcome=outcome,
+            reason=None,
+            observed_site_count=observed_site_count,
+            faults_fired=faults_fired,
+            deadlocks=deadlocks,
+            choices=choices,
+            coverage_features=coverage_features,
+            trace_out=None,
+            next_commands=None,
+            harness_stdout_tail=None,
+            harness_stderr_tail=None,
+            harness_exit_code=None,
+            duration_ms=duration_ms,
+            returncode=returncode,
+            stderr=stderr_text,
+            raw=payload,
+        )
+
+    if returncode == 0:
+        raise SidecarProtocolError(
+            f"{context}: outcome 'failed' expects non-zero exit code, got 0",
+            stderr=stderr_text,
+        )
+    reason = _require_str(data, "reason", context, stderr=stderr_text, non_empty=False)
+    stdout_tail, harness_stderr_tail, exit_code = _parse_harness_diagnostics(
+        data, context, stderr=stderr_text
+    )
+    result_trace_out = _optional_str_field(data, "trace_out", context, stderr=stderr_text)
+    next_commands = _parse_optional_next_commands(data, context, stderr=stderr_text)
+
+    return ReplayResult(
+        ok=False,
+        outcome=outcome,
+        reason=reason,
+        observed_site_count=observed_site_count,
+        faults_fired=faults_fired,
+        deadlocks=deadlocks,
+        choices=choices,
+        coverage_features=coverage_features,
+        trace_out=result_trace_out,
+        next_commands=next_commands,
+        harness_stdout_tail=stdout_tail,
+        harness_stderr_tail=harness_stderr_tail,
+        harness_exit_code=exit_code,
+        duration_ms=duration_ms,
         returncode=returncode,
         stderr=stderr_text,
         raw=payload,

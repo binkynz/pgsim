@@ -73,6 +73,7 @@ pub(crate) enum HarnessPhase {
     Shrink,
     Explore,
     Fuzz,
+    Replay,
 }
 
 impl HarnessPhase {
@@ -83,6 +84,7 @@ impl HarnessPhase {
             Self::Shrink => "shrink",
             Self::Explore => "explore",
             Self::Fuzz => "fuzz",
+            Self::Replay => "replay",
         }
     }
 }
@@ -112,7 +114,8 @@ impl LastChildSnapshot {
 /// Per-run metadata injected into the external harness child environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HarnessRunMeta {
-    /// Zero-based execution index within a `sweep`, `shrink`, `explore`, or `fuzz` session.
+    /// Zero-based execution index within a `sweep`, `shrink`, `explore`, `fuzz`, or `replay`
+    /// session.
     pub(crate) run_index: usize,
     /// Execution phase exposed as `PGSIM_PHASE`.
     pub(crate) phase: HarnessPhase,
@@ -242,6 +245,27 @@ impl ExternalHarness {
         }
 
         Ok(())
+    }
+
+    /// Executes optional one-time setup SQL on the upstream control connection, aborting on
+    /// termination signals.
+    pub(crate) async fn run_setup_sql(
+        &self,
+        setup_sql: Option<&str>,
+    ) -> Result<(), error::CliError> {
+        let Some(sql) = setup_sql else {
+            return Ok(());
+        };
+
+        self.check_interrupted()?;
+
+        tokio::select! {
+            biased;
+            (sig, _count) = self.termination.wait() => {
+                Err(error::CliError::Interrupted { signal: sig })
+            }
+            res = server::run_setup_sql(&self.upstream, Some(sql)) => res,
+        }
     }
 
     /// Starts a fresh `ProxyRuntime`, executes the child, shuts down the runtime, and returns the

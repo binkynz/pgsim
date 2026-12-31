@@ -11,12 +11,14 @@ import {
 import {
   buildExploreArgs,
   buildFuzzArgs,
+  buildReplayArgs,
   buildShrinkArgs,
   buildSweepArgs,
 } from "./runner-args.ts";
 import {
   parseExploreResult,
   parseFuzzResult,
+  parseReplayResult,
   parseShrinkResult,
   parseSweepResult,
 } from "./runner-decode.ts";
@@ -27,6 +29,8 @@ import type {
   ExploreResult,
   FuzzOptions,
   FuzzResult,
+  ReplayOptions,
+  ReplayResult,
   ShrinkOptions,
   ShrinkResult,
   SweepOptions,
@@ -50,6 +54,12 @@ export type {
   NextCommands,
   NonEmptyCommand,
   PreemptionPoint,
+  ReplayDivergence,
+  ReplayFailedResult,
+  ReplayOptions,
+  ReplayOutcome,
+  ReplayPassedResult,
+  ReplayResult,
   SamplingStrategy,
   ScheduledFault,
   ShrinkOptions,
@@ -65,8 +75,8 @@ export type {
 } from "./runner-types.ts";
 
 /**
- * Default timeout applied to CLI runner invocations (`explore`, `sweep`, `fuzz`, `shrink`)
- * when `options.timeoutMs` is omitted, matching the Python SDK default (120s).
+ * Default timeout applied to CLI runner invocations (`explore`, `sweep`, `fuzz`, `shrink`,
+ * `replay`) when `options.timeoutMs` is omitted, matching the Python SDK default (120s).
  */
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 const MAX_CLI_STDERR_TAIL_BYTES = 8 * 1024;
@@ -296,4 +306,23 @@ export async function shrink(
   const exec = await runCli(binary, args, options);
 
   return parseShrinkResult(exec);
+}
+
+/**
+ * Run one-shot `pgsim replay <trace> -- <cmd>` against a recorded `.trace` v1 file.
+ *
+ * Resolves with `ok: false` (`outcome: "failed"`) when the CLI exits non-zero with a valid
+ * JSON replay failure envelope. Rejects on invalid options, spawn errors, timeouts,
+ * divergence/CLI error envelopes, or invalid JSON output.
+ */
+export async function replay(
+  tracePath: string,
+  command: NonEmptyCommand | readonly string[],
+  options: ReplayOptions,
+): Promise<ReplayResult> {
+  const args = buildReplayArgs(tracePath, command, options);
+  const binary = resolveBinary(options.binary);
+  const exec = await runCli(binary, args, options);
+
+  return parseReplayResult(exec);
 }

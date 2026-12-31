@@ -30,6 +30,42 @@ fn const_str_schema(value: &str) -> schemars::Schema {
 }
 
 #[cfg(feature = "schema")]
+fn strip_null_type(prop_schema: &mut serde_json::Value) {
+    let Some(obj) = prop_schema.as_object_mut() else {
+        return;
+    };
+
+    if let Some(types) = obj
+        .get_mut("type")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        types.retain(|t| t.as_str() != Some("null"));
+        if types.len() == 1
+            && let Some(single) = types.pop()
+        {
+            obj.insert("type".to_owned(), single);
+        }
+        return;
+    }
+
+    if let Some(any_of) = obj
+        .get_mut("anyOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        any_of
+            .retain(|entry| entry.get("type").and_then(serde_json::Value::as_str) != Some("null"));
+        if any_of.len() == 1
+            && let Some(serde_json::Value::Object(single)) = any_of.pop()
+        {
+            obj.remove("anyOf");
+            for (k, v) in single {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "schema")]
 fn require_trace_out_for_next_commands(schema: &mut schemars::Schema) {
     let dependent = serde_json::json!({
         "next_commands": ["trace_out"]
@@ -37,6 +73,16 @@ fn require_trace_out_for_next_commands(schema: &mut schemars::Schema) {
 
     if let Some(obj) = schema.as_object_mut() {
         obj.insert("dependentRequired".to_owned(), dependent);
+        if let Some(props) = obj
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for field in ["trace_out", "next_commands"] {
+                if let Some(prop_schema) = props.get_mut(field) {
+                    strip_null_type(prop_schema);
+                }
+            }
+        }
     }
 }
 
@@ -123,7 +169,8 @@ pub(crate) fn duration_ms(elapsed: Duration) -> u64 {
 pub(crate) struct CommandEnvelope<T> {
     /// Envelope schema version (always [`CLI_SCHEMA_VERSION`]).
     pub(crate) schema_version: u32,
-    /// Subcommand name (`doctor`, `inspect`, `diff`, `sweep`, `shrink`, `explore`, `fuzz`).
+    /// Subcommand name (`doctor`, `inspect`, `diff`, `replay`, `sweep`, `shrink`, `explore`,
+    /// `fuzz`).
     pub(crate) command: String,
     /// Canonical outcome label for this subcommand.
     pub(crate) outcome: String,
@@ -221,7 +268,7 @@ impl NextCommandsJson {
 
         Self {
             inspect: format!("pgsim inspect {quoted_path}"),
-            replay: format!("pgsim replay {quoted_path} --upstream {redacted}"),
+            replay: format!("pgsim replay {quoted_path} --upstream {redacted} -- <cmd>"),
             shrink: format!("pgsim shrink {quoted_path} --upstream {redacted} -- <cmd>"),
         }
     }
@@ -431,7 +478,7 @@ pub(crate) struct DiffOutputJson {
     pub(crate) diff: trace::TraceDiff,
 }
 
-/// NDJSON lifecycle event wrapper emitted by `pgsim proxy` and `pgsim replay`.
+/// NDJSON lifecycle event wrapper emitted by `pgsim proxy` and sidecar `pgsim replay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ServerEventEnvelopeJson {
@@ -453,7 +500,7 @@ impl ServerEventEnvelopeJson {
     }
 }
 
-/// NDJSON lifecycle events emitted by `pgsim proxy` and `pgsim replay`.
+/// NDJSON lifecycle events emitted by `pgsim proxy` and sidecar `pgsim replay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -491,6 +538,53 @@ pub(crate) enum ServerEventJson {
         /// Structured error detail.
         error: ErrorDetailJson,
     },
+}
+
+/// Nested `"data"` payload for one-shot `pgsim replay -- <cmd>` when outcome is `"passed"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct ReplayPassedData {
+    /// Count of candidate fault sites observed during replay.
+    pub(crate) observed_site_count: usize,
+    /// Scheduled faults that fired during replay.
+    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
+    /// Wait-for deadlock cycles detected during replay.
+    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
+    /// Deterministic `any()` choice decisions recorded during replay.
+    pub(crate) choices: Vec<choice::ChoiceDecision>,
+    /// Number of distinct coverage features collected during replay.
+    pub(crate) coverage_features: usize,
+}
+
+/// Nested `"data"` payload for one-shot `pgsim replay -- <cmd>` when outcome is `"failed"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(transform = require_trace_out_for_next_commands)
+)]
+pub(crate) struct ReplayFailedData {
+    /// Invariant failure message reported for the replayed run.
+    pub(crate) reason: String,
+    /// Count of candidate fault sites observed during replay.
+    pub(crate) observed_site_count: usize,
+    /// Scheduled faults that fired during replay.
+    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
+    /// Wait-for deadlock cycles detected during replay.
+    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
+    /// Deterministic `any()` choice decisions recorded during replay.
+    pub(crate) choices: Vec<choice::ChoiceDecision>,
+    /// Number of distinct coverage features collected during replay.
+    pub(crate) coverage_features: usize,
+    /// Child harness stdout/stderr tails and exit code on failure.
+    #[serde(flatten)]
+    pub(crate) harness: HarnessDiagnosticsJson,
+    /// Optional path to the persisted failing `.trace` v1 file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_out: Option<String>,
+    /// Optional suggested follow-up commands for `trace_out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) next_commands: Option<NextCommandsJson>,
 }
 
 /// Nested `"data"` payload for `pgsim sweep` when outcome is `"all_passed"`.
@@ -827,6 +921,28 @@ cli_envelope_schema_type!(
 );
 #[cfg(feature = "schema")]
 cli_envelope_schema_type!(
+    ReplayPassedEnvelopeSchema,
+    "replay",
+    replay_cmd_schema_a,
+    "replay_cmd_schema_a",
+    "passed",
+    replay_passed_outcome_schema,
+    "replay_passed_outcome_schema",
+    ReplayPassedData
+);
+#[cfg(feature = "schema")]
+cli_envelope_schema_type!(
+    ReplayFailedEnvelopeSchema,
+    "replay",
+    replay_cmd_schema_b,
+    "replay_cmd_schema_b",
+    "failed",
+    replay_failed_outcome_schema,
+    "replay_failed_outcome_schema",
+    ReplayFailedData
+);
+#[cfg(feature = "schema")]
+cli_envelope_schema_type!(
     SweepAllPassedEnvelopeSchema,
     "sweep",
     sweep_cmd_schema_a,
@@ -941,6 +1057,10 @@ pub(crate) enum CliOutputSchema {
     DiffIdentical(DiffIdenticalEnvelopeSchema),
     /// `pgsim diff` different envelope.
     DiffDifferent(DiffDifferentEnvelopeSchema),
+    /// One-shot `pgsim replay -- <cmd>` passed envelope.
+    ReplayPassed(ReplayPassedEnvelopeSchema),
+    /// One-shot `pgsim replay -- <cmd>` failed envelope.
+    ReplayFailed(ReplayFailedEnvelopeSchema),
     /// `pgsim sweep` all-passed envelope.
     SweepAllPassed(SweepAllPassedEnvelopeSchema),
     /// `pgsim sweep` baseline-failed envelope.
@@ -961,7 +1081,7 @@ pub(crate) enum CliOutputSchema {
     FuzzFailureFound(FuzzFailureFoundEnvelopeSchema),
     /// Non-streaming fatal error envelope.
     Error(ErrorEnvelopeJson),
-    /// Streaming NDJSON event emitted by `pgsim proxy` or `pgsim replay`.
+    /// Streaming NDJSON event emitted by `pgsim proxy` or sidecar `pgsim replay`.
     ServerEvent(ServerEventEnvelopeJson),
 }
 
@@ -984,7 +1104,7 @@ mod tests {
         assert_eq!(next.inspect, "pgsim inspect fail.trace");
         assert!(
             next.replay
-                .contains("'postgres://alice:***@127.0.0.1:5432/app?sslmode=disable'")
+                .contains("'postgres://alice:***@127.0.0.1:5432/app?sslmode=disable' -- <cmd>")
         );
     }
 

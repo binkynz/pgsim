@@ -55,6 +55,7 @@ impl ProxyCmd {
                 reset_sql: self.server.reset_sql,
                 lock_observation: proxy_config::LockObservationMode::WaitOnly,
             },
+            setup_sql: self.server.setup_sql,
             trace_out: self.server.trace_out,
         };
 

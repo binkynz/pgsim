@@ -40,11 +40,12 @@ Use `worker.connection_url(custom_url)` when overriding the connection URL, and 
 ## Catch -> Shrink -> Replay Loop
 
 ```python
-from pgsim import ProxySidecar, explore, fuzz, shrink, sweep
+from pgsim import explore, fuzz, replay, shrink, sweep
 
 res = explore(
     ["python3", "-B", "app.py"],
     upstream=upstream,
+    setup_sql="CREATE TABLE IF NOT EXISTS items (id int);",
     reset_sql="TRUNCATE items;",
     max_choice_runs=1,
     max_dpor_runs=16,
@@ -60,18 +61,19 @@ if not res.ok:
         trace_out="/tmp/minimal.trace",
     )
     assert sh.ok and sh.reproduced
-    with ProxySidecar.replay(
+    rp = replay(
         "/tmp/minimal.trace",
+        ["python3", "-B", "app.py"],
         upstream=upstream,
         reset_sql="TRUNCATE items;",
-    ) as replay:
-        w = replay.worker(1)
-        w.done()
+        divergence="strict",
+    )
+    assert not rp.ok and rp.outcome == "failed"
 ```
 
-`sweep(...)` and `fuzz(...)` follow the same pattern and also accept `auto_shrink=True`.
+Use `ProxySidecar.replay(...)` when you want a managed streaming sidecar instead of the one-shot `replay(...)` runner. `sweep(...)` and `fuzz(...)` follow the same pattern and also accept `auto_shrink=True` and `setup_sql`.
 
-## Harness (`pgsim sweep/shrink/explore/fuzz`)
+## Harness (`pgsim sweep/shrink/explore/fuzz/replay`)
 
 `Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors:
 
@@ -90,7 +92,7 @@ Use `harness.run_workers({1: w1, 2: w2})` when you need explicit worker IDs.
 
 ## API Surface
 
-- **Root (`pgsim`)**: `Harness`, `AsyncHarness`, `Worker`, `AsyncWorker`, `ProxySidecar`, `AsyncProxySidecar`, `ControlRpcClient`, `AsyncControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `resolve_binary`, result/DTO dataclasses (`ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`), and errors (`PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`).
+- **Root (`pgsim`)**: `Harness`, `AsyncHarness`, `Worker`, `AsyncWorker`, `ProxySidecar`, `AsyncProxySidecar`, `ControlRpcClient`, `AsyncControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `replay`, `resolve_binary`, result/DTO dataclasses (`ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`, `ReplayResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`), and errors (`PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`).
 - **Low-level (`pgsim.protocol`)**: wire framing (`encode_request_line`, `decode_response_line`, `parse_sidecar_event_line`), RPC request/response dataclasses, `PROTOCOL_VERSION`, `SDK_VERSION`, `CLI_SCHEMA_VERSION`, `SidecarConfig`, proof-carrying value types (`WorkerId`, `ChoiceDomain`, `CheckpointLabel`, `HostPort`, `ListenAddress`, `PostgresEndpoint`, `ActiveWorkers`, `HarnessEnv`, `SqlFingerprint`, `NonEmptyCommand`, enums), and URL/env helpers (`parse_host_port`, `rewrite_endpoint_with_app_name`, `parse_active_workers`, `validate_checkpoint_label`).
 - Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers`.
 

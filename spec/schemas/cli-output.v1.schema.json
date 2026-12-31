@@ -24,6 +24,14 @@
       "$ref": "#/$defs/DiffDifferentEnvelopeSchema"
     },
     {
+      "description": "One-shot `pgsim replay -- <cmd>` passed envelope.",
+      "$ref": "#/$defs/ReplayPassedEnvelopeSchema"
+    },
+    {
+      "description": "One-shot `pgsim replay -- <cmd>` failed envelope.",
+      "$ref": "#/$defs/ReplayFailedEnvelopeSchema"
+    },
+    {
       "description": "`pgsim sweep` all-passed envelope.",
       "$ref": "#/$defs/SweepAllPassedEnvelopeSchema"
     },
@@ -64,7 +72,7 @@
       "$ref": "#/$defs/ErrorEnvelopeJson"
     },
     {
-      "description": "Streaming NDJSON event emitted by `pgsim proxy` or `pgsim replay`.",
+      "description": "Streaming NDJSON event emitted by `pgsim proxy` or sidecar `pgsim replay`.",
       "$ref": "#/$defs/ServerEventEnvelopeJson"
     }
   ],
@@ -919,14 +927,7 @@
         },
         "next_commands": {
           "description": "Optional suggested follow-up commands for `trace_out`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NextCommandsJson"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/NextCommandsJson"
         },
         "observed_site_count": {
           "description": "Count of candidate fault sites observed during the failing execution.",
@@ -963,10 +964,7 @@
         },
         "trace_out": {
           "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "dependentRequired": {
@@ -1264,14 +1262,7 @@
         },
         "next_commands": {
           "description": "Optional suggested follow-up commands for `trace_out`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NextCommandsJson"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/NextCommandsJson"
         },
         "observed_site_count": {
           "description": "Count of candidate fault sites observed during the failing execution.",
@@ -1314,10 +1305,7 @@
         },
         "trace_out": {
           "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "dependentRequired": {
@@ -1474,6 +1462,202 @@
         "next_worker"
       ]
     },
+    "ReplayFailedData": {
+      "description": "Nested `\"data\"` payload for one-shot `pgsim replay -- <cmd>` when outcome is `\"failed\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Deterministic `any()` choice decisions recorded during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during replay.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "$ref": "#/$defs/NextCommandsJson"
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during replay.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Invariant failure message reported for the replayed run.",
+          "type": "string"
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted failing `.trace` v1 file.",
+          "type": "string"
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "reason",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "choices",
+        "coverage_features"
+      ]
+    },
+    "ReplayFailedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "replay"
+        },
+        "data": {
+          "$ref": "#/$defs/ReplayFailedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "ReplayPassedData": {
+      "description": "Nested `\"data\"` payload for one-shot `pgsim replay -- <cmd>` when outcome is `\"passed\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Deterministic `any()` choice decisions recorded during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during replay.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during replay.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during replay.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "choices",
+        "coverage_features"
+      ]
+    },
+    "ReplayPassedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "replay"
+        },
+        "data": {
+          "$ref": "#/$defs/ReplayPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
     "RowCountBucket": {
       "description": "Coarse row-count bucket distinguishing empty, singleton, and multi-row command results.",
       "oneOf": [
@@ -1524,7 +1708,7 @@
       "minimum": 0
     },
     "ServerEventEnvelopeJson": {
-      "description": "NDJSON lifecycle event wrapper emitted by `pgsim proxy` and `pgsim replay`.",
+      "description": "NDJSON lifecycle event wrapper emitted by `pgsim proxy` and sidecar `pgsim replay`.",
       "type": "object",
       "properties": {
         "schema_version": {
@@ -1748,14 +1932,7 @@
         },
         "next_commands": {
           "description": "Optional suggested follow-up commands for `trace_out`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NextCommandsJson"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/NextCommandsJson"
         },
         "preemptions": {
           "description": "Preemption points retained in the minimal reproducing scenario.",
@@ -1766,10 +1943,7 @@
         },
         "trace_out": {
           "description": "Optional path to the persisted minimal `.trace` v1 file.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "workers": {
           "description": "Active worker IDs retained in the minimal reproducing scenario.",
@@ -2151,14 +2325,7 @@
         },
         "next_commands": {
           "description": "Optional suggested follow-up commands for `trace_out`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NextCommandsJson"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/NextCommandsJson"
         },
         "observed_site_count": {
           "description": "Count of candidate fault sites observed during the baseline run.",
@@ -2183,10 +2350,7 @@
         },
         "trace_out": {
           "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "dependentRequired": {
@@ -2293,14 +2457,7 @@
         },
         "next_commands": {
           "description": "Optional suggested follow-up commands for `trace_out`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NextCommandsJson"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/NextCommandsJson"
         },
         "observed_site_count": {
           "description": "Count of candidate fault sites observed during the failing run.",
@@ -2325,10 +2482,7 @@
         },
         "trace_out": {
           "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "triggered_fault": {
           "description": "Enriched details for the triggered fault site, when available.",

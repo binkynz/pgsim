@@ -16,12 +16,19 @@ import {
   Worker,
   explore,
   fuzz,
+  replay,
   resolveBinary,
   shrink,
   sweep,
 } from "../src/index.ts";
-import { buildSweepArgs } from "../src/runner-args.ts";
-import { parseEnvelope } from "../src/runner-decode.ts";
+import {
+  buildExploreArgs,
+  buildFuzzArgs,
+  buildReplayArgs,
+  buildShrinkArgs,
+  buildSweepArgs,
+} from "../src/runner-args.ts";
+import { parseEnvelope, parseReplayResult } from "../src/runner-decode.ts";
 import { redactUrlCredentials } from "../src/url.ts";
 import {
   CLI_SCHEMA_VERSION,
@@ -1920,6 +1927,66 @@ process.exitCode = 2;`,
     assert.equal(vecExpFail.shrunk?.outcome, "not_reproduced");
     assert.equal((await runVector("fuzz_all_passed", 0, (b) => fuzz(["true"], { binary: b, upstream: upstreamStr }))).coverageFeatures, 42);
     assert.equal((await runVector("fuzz_failure_found", 1, (b) => fuzz(["true"], { binary: b, upstream: upstreamStr }))).coverageFeatures, 19);
+    const vecReplayPassed = await runVector("replay_passed", 0, (b) =>
+      replay("/tmp/a.trace", ["true"], { binary: b, upstream: upstreamStr }),
+    );
+    assert.equal(vecReplayPassed.ok, true);
+    assert.equal(vecReplayPassed.outcome, "passed");
+    if (vecReplayPassed.ok) {
+      assert.equal(vecReplayPassed.observedSiteCount, 3);
+      assert.equal(vecReplayPassed.choices[0]?.domain_len, 2);
+      assert.equal(vecReplayPassed.coverageFeatures, 5);
+    }
+    const vecReplayFailed = await runVector("replay_failed", 1, (b) =>
+      replay("/tmp/a.trace", ["true"], { binary: b, upstream: upstreamStr }),
+    );
+    assert.equal(vecReplayFailed.ok, false);
+    assert.equal(vecReplayFailed.outcome, "failed");
+    if (!vecReplayFailed.ok) {
+      assert.equal(vecReplayFailed.reason, "exit status exit status: 1: invariant violated");
+      assert.equal(vecReplayFailed.observedSiteCount, 4);
+      assert.equal(vecReplayFailed.faultsFired[0]?.site_index, 3);
+      assert.equal(vecReplayFailed.coverageFeatures, 7);
+      assert.equal(vecReplayFailed.harnessStdoutTail, "out\n");
+      assert.equal(vecReplayFailed.harnessStderrTail, "invariant violated\n");
+      assert.equal(vecReplayFailed.harnessExitCode, 1);
+      assert.equal(vecReplayFailed.traceOut, "replayed.trace");
+      assert.equal(vecReplayFailed.nextCommands?.inspect, "pgsim inspect replayed.trace");
+    }
+
+    assert.throws(() =>
+      parseReplayResult({
+        exitCode: 0,
+        stdout: JSON.stringify(envByName.get("replay_failed")),
+        stderr: "",
+      }),
+    );
+    assert.throws(() =>
+      parseReplayResult({
+        exitCode: 1,
+        stdout: JSON.stringify(envByName.get("replay_passed")),
+        stderr: "",
+      }),
+    );
+    assert.throws(() =>
+      parseReplayResult({
+        exitCode: 1,
+        stdout: JSON.stringify({
+          schema_version: 1,
+          command: "replay",
+          outcome: "failed",
+          duration_ms: 5,
+          data: {
+            observed_site_count: 0,
+            faults_fired: [],
+            deadlocks: [],
+            choices: [],
+            coverage_features: 0,
+          },
+        }),
+        stderr: "",
+      }),
+    );
 
     assert.throws(
       () =>
@@ -1962,24 +2029,81 @@ test("ProxySidecar handles error events immediately, concurrent close(), and bui
     listen: parseListenAddress("127.0.0.1:0"),
     seed: 7,
     faultPolicy: "strict",
+    setupSql: "CREATE TABLE t(id int);",
     resetSql: "TRUNCATE t;",
   });
   assert.equal(proxyArgs[0], "proxy");
   assert(proxyArgs.includes("--seed"));
   assert(proxyArgs.includes("--fault-policy"));
   assert(proxyArgs.includes("strict"));
+  assert(proxyArgs.indexOf("--setup-sql") !== -1);
+  assert(proxyArgs.indexOf("--setup-sql") < proxyArgs.indexOf("--reset-sql"));
 
   const replayArgs = buildSidecarArgs({
     kind: "replay",
     tracePath: "/tmp/sample.trace",
     upstream,
     divergence: "fallback",
+    setupSql: "CREATE TABLE t(id int);",
     resetSql: "TRUNCATE t;",
   });
   assert.equal(replayArgs[0], "replay");
   assert.equal(replayArgs[1], "/tmp/sample.trace");
   assert(replayArgs.includes("--divergence"));
   assert(replayArgs.includes("fallback"));
+  assert(replayArgs.indexOf("--setup-sql") !== -1);
+  assert(replayArgs.indexOf("--setup-sql") < replayArgs.indexOf("--reset-sql"));
+
+  const oneShotReplayArgs = buildReplayArgs("/tmp/min.trace", ["node", "app.js"], {
+    upstream,
+    divergence: "fallback",
+    faultPolicy: "permissive",
+    setupSql: "CREATE TABLE t(id int);",
+    resetSql: "TRUNCATE t;",
+    traceOut: "/tmp/out.trace",
+    extraArgs: ["--compact"],
+  });
+  assert.deepEqual(oneShotReplayArgs, [
+    "replay",
+    "/tmp/min.trace",
+    "--divergence",
+    "fallback",
+    "--fault-policy",
+    "permissive",
+    "--upstream",
+    "postgres://postgres@127.0.0.1:5432/db",
+    "--setup-sql",
+    "CREATE TABLE t(id int);",
+    "--reset-sql",
+    "TRUNCATE t;",
+    "--trace-out",
+    "/tmp/out.trace",
+    "--compact",
+    "--",
+    "node",
+    "app.js",
+  ]);
+  for (const runnerArgs of [
+    buildExploreArgs(["true"], { upstream, setupSql: "CREATE TABLE t(id int);", resetSql: "TRUNCATE t;" }),
+    buildSweepArgs(["true"], { upstream, setupSql: "CREATE TABLE t(id int);", resetSql: "TRUNCATE t;" }),
+    buildFuzzArgs(["true"], { upstream, setupSql: "CREATE TABLE t(id int);", resetSql: "TRUNCATE t;" }),
+    buildShrinkArgs("/tmp/in.trace", ["true"], { upstream, setupSql: "CREATE TABLE t(id int);", resetSql: "TRUNCATE t;" }),
+  ]) {
+    assert(runnerArgs.includes("--setup-sql"));
+    assert(runnerArgs.indexOf("--setup-sql") < runnerArgs.indexOf("--reset-sql"));
+  }
+  assert.throws(
+    () => buildReplayArgs("", ["true"], { upstream }),
+    ParseError,
+  );
+  assert.throws(
+    () => buildReplayArgs("/tmp/a.trace", ["true"], { upstream, divergence: "bogus" as never }),
+    ParseError,
+  );
+  assert.throws(
+    () => buildReplayArgs("/tmp/a.trace", ["true"], { upstream, extraArgs: ["--"] }),
+    ParseError,
+  );
 
   assert.throws(() => parseHostPort("127.0.0.1:05432"), ParseError);
   assert.throws(

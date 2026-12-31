@@ -41,6 +41,7 @@ from pgsim import (  # noqa: E402
     PreemptionPoint,
     ProtocolMismatchError,
     ProxySidecar,
+    ReplayResult,
     ScheduledFault,
     ShrinkResult,
     ShrunkSummary,
@@ -53,6 +54,7 @@ from pgsim import (  # noqa: E402
     Worker,
     explore,
     fuzz,
+    replay,
     resolve_binary,
     shrink,
     sweep,
@@ -322,16 +324,21 @@ class ValueTypeTests(unittest.TestCase):
             "postgres://postgres@127.0.0.1:5432/db",
             binary="/usr/bin/pgsim",
             seed=7,
+            setup_sql="CREATE TABLE items(id int);",
             reset_sql="TRUNCATE items;",
         )
         cmd = cfg.build_command()
+        self.assertIn("--setup-sql", cmd)
+        self.assertIn("CREATE TABLE items(id int);", cmd)
         self.assertIn("--reset-sql", cmd)
         self.assertIn("TRUNCATE items;", cmd)
+        self.assertLess(cmd.index("--setup-sql"), cmd.index("--reset-sql"))
 
         replay_cfg = SidecarConfig.create(
             "postgres://postgres@127.0.0.1:5432/db",
             binary="/usr/bin/pgsim",
             replay_trace="/tmp/fail.trace",
+            setup_sql="CREATE TABLE items(id int);",
             reset_sql="TRUNCATE items;",
             divergence="fallback",
         )
@@ -339,6 +346,8 @@ class ValueTypeTests(unittest.TestCase):
         self.assertEqual(rcmd[:3], ("/usr/bin/pgsim", "replay", "/tmp/fail.trace"))
         self.assertIn("--divergence", rcmd)
         self.assertIn("fallback", rcmd)
+        self.assertIn("--setup-sql", rcmd)
+        self.assertLess(rcmd.index("--setup-sql"), rcmd.index("--reset-sql"))
 
         with patch.dict(os.environ, {"PGSIM_BIN": ""}):
             with self.assertRaises(ValueError):
@@ -2953,11 +2962,13 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim
         import pgsim.protocol as protocol_mod
 
-        self.assertEqual(len(pgsim.__all__), 31)
+        self.assertEqual(len(pgsim.__all__), 33)
         self.assertNotIn("encode_request_line", pgsim.__all__)
         self.assertNotIn("WorkerId", pgsim.__all__)
         self.assertNotIn("SweepSampling", pgsim.__all__)
         self.assertIn("ShrunkSummary", pgsim.__all__)
+        self.assertIn("replay", pgsim.__all__)
+        self.assertIn("ReplayResult", pgsim.__all__)
         self.assertIn("encode_request_line", protocol_mod.__all__)
         self.assertIn("WorkerId", protocol_mod.__all__)
 
@@ -3007,6 +3018,37 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
             self.assertFalse(sh_nr.ok)
             self.assertFalse(sh_nr.reproduced)
             self.assertIsNone(sh_nr.final_size)
+
+            rp_ok = _run_vector("replay_passed", 0, lambda b: replay("/tmp/x.trace", ["app"], upstream=upstream, binary=b))
+            self.assertIsInstance(rp_ok, ReplayResult)
+            self.assertTrue(rp_ok.ok)
+            self.assertEqual(rp_ok.outcome, "passed")
+            self.assertIsNone(rp_ok.reason)
+            self.assertEqual(rp_ok.observed_site_count, 3)
+            self.assertEqual(rp_ok.faults_fired, ())
+            self.assertEqual(rp_ok.deadlocks, ())
+            self.assertEqual(len(rp_ok.choices), 1)
+            self.assertEqual(rp_ok.choices[0].domain_len, 2)
+            self.assertEqual(rp_ok.coverage_features, 5)
+            self.assertIsNone(rp_ok.trace_out)
+            self.assertIsNone(rp_ok.next_commands)
+            self.assertIsNone(rp_ok.harness_exit_code)
+
+            rp_fail = _run_vector("replay_failed", 1, lambda b: replay("/tmp/x.trace", ["app"], upstream=upstream, binary=b))
+            self.assertIsInstance(rp_fail, ReplayResult)
+            self.assertFalse(rp_fail.ok)
+            self.assertEqual(rp_fail.outcome, "failed")
+            self.assertEqual(rp_fail.reason, "exit status exit status: 1: invariant violated")
+            self.assertEqual(rp_fail.observed_site_count, 4)
+            self.assertEqual(len(rp_fail.faults_fired), 1)
+            self.assertEqual(rp_fail.faults_fired[0].site_index, 3)
+            self.assertEqual(rp_fail.coverage_features, 7)
+            self.assertEqual(rp_fail.harness_stdout_tail, "out\n")
+            self.assertEqual(rp_fail.harness_stderr_tail, "invariant violated\n")
+            self.assertEqual(rp_fail.harness_exit_code, 1)
+            self.assertEqual(rp_fail.trace_out, "replayed.trace")
+            assert rp_fail.next_commands is not None
+            self.assertEqual(rp_fail.next_commands.inspect, "pgsim inspect replayed.trace")
 
             exp_ok = _run_vector("explore_all_passed", 0, lambda b: explore(["app"], upstream=upstream, binary=b))
             self.assertTrue(exp_ok.ok)
@@ -3393,6 +3435,242 @@ class SegmentBRegressionTests(unittest.TestCase):
                 self.assertNotIn("waiting for pgsim proxy ready event", str(timeout_ctx.exception))
 
         asyncio.run(_run_oversized())
+
+    def test_replay_runner_and_setup_sql_arg_emission(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        with tempfile.TemporaryDirectory() as tmp:
+            args_file = Path(tmp) / "args.json"
+            script = Path(tmp) / "fake_pgsim.py"
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                f"pathlib.Path({str(args_file)!r}).write_text(json.dumps(args), encoding='utf-8')\n"
+                "cmd = args[0]\n"
+                "if cmd == 'replay':\n"
+                "    print(json.dumps({'schema_version': 1, 'command': 'replay', 'outcome': 'passed', 'duration_ms': 9, 'data': {'observed_site_count': 2, 'faults_fired': [], 'deadlocks': [], 'choices': [], 'coverage_features': 4}}))\n"
+                "elif cmd == 'explore':\n"
+                "    print(json.dumps({'schema_version': 1, 'command': 'explore', 'outcome': 'all_passed', 'duration_ms': 5, 'data': {'runs_executed': 1, 'choices': [], 'observed_site_count': 0, 'deadlocks': [], 'coverage_features': 0}}))\n"
+                "elif cmd == 'sweep':\n"
+                "    print(json.dumps({'schema_version': 1, 'command': 'sweep', 'outcome': 'all_passed', 'duration_ms': 5, 'data': {'faults_tested': 0, 'observed_site_count': 0, 'faults_fired': [], 'deadlocks': [], 'coverage_features': 0}}))\n"
+                "elif cmd == 'fuzz':\n"
+                "    print(json.dumps({'schema_version': 1, 'command': 'fuzz', 'outcome': 'all_passed', 'duration_ms': 5, 'data': {'runs_executed': 1, 'runs_attempted': 1, 'coverage_features': 0, 'observed_site_count': 0, 'faults_fired': [], 'deadlocks': [], 'choices': []}}))\n"
+                "elif cmd == 'shrink':\n"
+                "    print(json.dumps({'schema_version': 1, 'command': 'shrink', 'outcome': 'reproduced', 'duration_ms': 5, 'data': {'initial_size': 1, 'final_size': 1, 'evaluations': 1, 'workers': [], 'faults': [], 'preemptions': [], 'choices': []}}))\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+
+            rp = replay(
+                "/tmp/min.trace",
+                ["python3", "harness.py"],
+                upstream=upstream,
+                divergence="fallback",
+                fault_policy="permissive",
+                setup_sql="CREATE TABLE t(id int);",
+                reset_sql="TRUNCATE t;",
+                trace_out="/tmp/out.trace",
+                extra_args=("--compact",),
+                binary=str(script),
+            )
+            self.assertTrue(rp.ok)
+            self.assertEqual(rp.outcome, "passed")
+            got = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                got,
+                [
+                    "replay",
+                    "--upstream",
+                    upstream,
+                    "--divergence",
+                    "fallback",
+                    "--fault-policy",
+                    "permissive",
+                    "--setup-sql",
+                    "CREATE TABLE t(id int);",
+                    "--reset-sql",
+                    "TRUNCATE t;",
+                    "--trace-out",
+                    "/tmp/out.trace",
+                    "--compact",
+                    "/tmp/min.trace",
+                    "--",
+                    "python3",
+                    "harness.py",
+                ],
+            )
+
+            for fn in (
+                lambda: explore(["app"], upstream=upstream, setup_sql="CREATE TABLE t(id int);", reset_sql="TRUNCATE t;", binary=str(script)),
+                lambda: sweep(["app"], upstream=upstream, setup_sql="CREATE TABLE t(id int);", reset_sql="TRUNCATE t;", binary=str(script)),
+                lambda: fuzz(["app"], upstream=upstream, setup_sql="CREATE TABLE t(id int);", reset_sql="TRUNCATE t;", binary=str(script)),
+                lambda: shrink("/tmp/in.trace", ["app"], upstream=upstream, setup_sql="CREATE TABLE t(id int);", reset_sql="TRUNCATE t;", binary=str(script)),
+            ):
+                fn()
+                emitted = json.loads(args_file.read_text(encoding="utf-8"))
+                self.assertIn("--setup-sql", emitted)
+                self.assertIn("CREATE TABLE t(id int);", emitted)
+                self.assertLess(emitted.index("--setup-sql"), emitted.index("--reset-sql"))
+
+            with self.assertRaises(ValueError):
+                replay("", ["app"], upstream=upstream, binary=str(script))
+            with self.assertRaises(ValueError):
+                replay("/tmp/in.trace", ["app"], upstream=upstream, divergence="bogus", binary=str(script))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                replay("/tmp/in.trace", ["app"], upstream=upstream, extra_args=("--",), binary=str(script))
+
+    def test_timeout_error_redacts_setup_and_reset_sql_secrets(self) -> None:
+        upstream = "postgres://alice:url-secret@127.0.0.1:5432/db"
+        setup_secret = "s3cr3t-setup-token"
+        reset_secret = "s3cr3t-reset-token"
+        with tempfile.TemporaryDirectory() as tmp:
+            sleep_script = Path(tmp) / "fake_pgsim_sleep.py"
+            sleep_script.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+            sleep_script.chmod(0o755)
+            with self.assertRaises(SidecarError) as ctx:
+                replay(
+                    "/tmp/in.trace",
+                    ["app"],
+                    upstream=upstream,
+                    setup_sql=f"ALTER ROLE app WITH PASSWORD '{setup_secret}';",
+                    reset_sql=f"INSERT INTO tokens VALUES ('{reset_secret}');",
+                    binary=str(sleep_script),
+                    timeout=0.1,
+                )
+            msg = str(ctx.exception)
+            self.assertNotIn("url-secret", msg)
+            self.assertNotIn(setup_secret, msg)
+            self.assertNotIn(reset_secret, msg)
+            self.assertIn("--setup-sql <redacted>", msg)
+            self.assertIn("--reset-sql <redacted>", msg)
+
+        from pgsim._runner_exec import _redact_command
+
+        eq_redacted = _redact_command([
+            "pgsim",
+            "replay",
+            f"--setup-sql=ALTER ROLE app WITH PASSWORD '{setup_secret}';",
+            f"--reset-sql=INSERT INTO tokens VALUES ('{reset_secret}');",
+        ])
+        self.assertEqual(
+            eq_redacted,
+            ["pgsim", "replay", "--setup-sql=<redacted>", "--reset-sql=<redacted>"],
+        )
+
+    def test_setup_sql_and_reset_sql_reject_non_str(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        for bad in (123, ["SELECT 1;"], b"SELECT 1;"):
+            with self.assertRaises(TypeError):
+                explore(["app"], upstream=upstream, setup_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                explore(["app"], upstream=upstream, reset_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                sweep(["app"], upstream=upstream, setup_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                replay("/tmp/in.trace", ["app"], upstream=upstream, reset_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                SidecarConfig.create(upstream, setup_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                SidecarConfig.create(upstream, reset_sql=bad, binary="/usr/bin/true")  # type: ignore[arg-type]
+
+    def test_replay_decoder_enforces_schema_and_exit_code_parity(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake_pgsim.py"
+
+            def _run_case(exit_code: int, payload: dict[str, object]) -> ReplayResult:
+                fake.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"print(json.dumps({payload!r}))\n"
+                    f"sys.exit({exit_code})\n",
+                    encoding="utf-8",
+                )
+                fake.chmod(0o755)
+                return replay("/tmp/in.trace", ["app"], upstream=upstream, binary=str(fake))
+
+            # Missing reason on failed -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run_case(
+                    1,
+                    {
+                        "schema_version": 1,
+                        "command": "replay",
+                        "outcome": "failed",
+                        "duration_ms": 5,
+                        "data": {
+                            "observed_site_count": 0,
+                            "faults_fired": [],
+                            "deadlocks": [],
+                            "choices": [],
+                            "coverage_features": 0,
+                        },
+                    },
+                )
+
+            # outcome == "passed" with non-zero exit code -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run_case(
+                    1,
+                    {
+                        "schema_version": 1,
+                        "command": "replay",
+                        "outcome": "passed",
+                        "duration_ms": 5,
+                        "data": {
+                            "observed_site_count": 0,
+                            "faults_fired": [],
+                            "deadlocks": [],
+                            "choices": [],
+                            "coverage_features": 0,
+                        },
+                    },
+                )
+
+            # outcome == "failed" with zero exit code -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run_case(
+                    0,
+                    {
+                        "schema_version": 1,
+                        "command": "replay",
+                        "outcome": "failed",
+                        "duration_ms": 5,
+                        "data": {
+                            "reason": "boom",
+                            "observed_site_count": 0,
+                            "faults_fired": [],
+                            "deadlocks": [],
+                            "choices": [],
+                            "coverage_features": 0,
+                        },
+                    },
+                )
+
+            # outcome == "passed" ignores failure-only fields
+            passed = _run_case(
+                0,
+                {
+                    "schema_version": 1,
+                    "command": "replay",
+                    "outcome": "passed",
+                    "duration_ms": 5,
+                    "data": {
+                        "reason": "should be ignored",
+                        "trace_out": "ignored.trace",
+                        "observed_site_count": 1,
+                        "faults_fired": [],
+                        "deadlocks": [],
+                        "choices": [],
+                        "coverage_features": 2,
+                    },
+                },
+            )
+            self.assertTrue(passed.ok)
+            self.assertIsNone(passed.reason)
+            self.assertIsNone(passed.trace_out)
+            self.assertIsNone(passed.next_commands)
+            self.assertIsNone(passed.harness_exit_code)
 
 
 if __name__ == "__main__":

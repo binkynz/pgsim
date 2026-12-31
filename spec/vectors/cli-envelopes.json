@@ -239,6 +239,61 @@
       }
     },
     {
+      "name": "replay_passed",
+      "payload": {
+        "schema_version": 1,
+        "command": "replay",
+        "outcome": "passed",
+        "duration_ms": 42,
+        "data": {
+          "observed_site_count": 3,
+          "faults_fired": [],
+          "deadlocks": [],
+          "choices": [
+            {
+              "index": 0,
+              "worker": 1,
+              "domain_len": 2,
+              "value": 1
+            }
+          ],
+          "coverage_features": 5
+        }
+      }
+    },
+    {
+      "name": "replay_failed",
+      "payload": {
+        "schema_version": 1,
+        "command": "replay",
+        "outcome": "failed",
+        "duration_ms": 48,
+        "data": {
+          "reason": "exit status exit status: 1: invariant violated",
+          "observed_site_count": 4,
+          "faults_fired": [
+            {
+              "worker": 1,
+              "site_index": 3,
+              "kind": "ambiguous_commit"
+            }
+          ],
+          "deadlocks": [],
+          "choices": [],
+          "coverage_features": 7,
+          "harness_stdout_tail": "out\n",
+          "harness_stderr_tail": "invariant violated\n",
+          "harness_exit_code": 1,
+          "trace_out": "replayed.trace",
+          "next_commands": {
+            "inspect": "pgsim inspect replayed.trace",
+            "replay": "pgsim replay replayed.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>",
+            "shrink": "pgsim shrink replayed.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
+          }
+        }
+      }
+    },
+    {
       "name": "sweep_all_passed",
       "payload": {
         "schema_version": 1,
@@ -272,7 +327,7 @@
           "trace_out": "baseline.trace",
           "next_commands": {
             "inspect": "pgsim inspect baseline.trace",
-            "replay": "pgsim replay baseline.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "replay": "pgsim replay baseline.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>",
             "shrink": "pgsim shrink baseline.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
           }
         }
@@ -317,7 +372,7 @@
           "trace_out": "failing.trace",
           "next_commands": {
             "inspect": "pgsim inspect failing.trace",
-            "replay": "pgsim replay failing.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "replay": "pgsim replay failing.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>",
             "shrink": "pgsim shrink failing.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
           },
           "shrunk": {
@@ -375,7 +430,7 @@
           "trace_out": "minimal.trace",
           "next_commands": {
             "inspect": "pgsim inspect minimal.trace",
-            "replay": "pgsim replay minimal.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "replay": "pgsim replay minimal.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>",
             "shrink": "pgsim shrink minimal.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
           }
         }

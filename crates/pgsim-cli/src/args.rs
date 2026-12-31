@@ -208,6 +208,22 @@ impl PctArgs {
     }
 }
 
+/// Parsed external harness flags ready for command execution.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedHarnessArgs {
+    /// Non-empty external harness command executed after `--`.
+    pub(crate) command: harness::HarnessCommand,
+    /// Parsed upstream PostgreSQL endpoint.
+    pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Optional SQL executed once on the control connection before the first run and before
+    /// `--reset-sql`.
+    pub(crate) setup_sql: Option<String>,
+    /// Optional SQL executed on the control connection before every run.
+    pub(crate) reset_sql: Option<String>,
+    /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
+    pub(crate) trace_out: Option<PathBuf>,
+}
+
 /// Shared flags for subcommands executing an external harness command per simulation run.
 #[derive(Debug, Clone, Args)]
 #[command(after_help = "\
@@ -217,12 +233,16 @@ Environment variables passed to the harness command after `--`:
   PGSIM_RPC_ADDR       Bound TCP host:port of the NDJSON Control RPC listener
   PGSIM_UPSTREAM_URL   Original upstream PostgreSQL URL (contains credentials verbatim)
   PGSIM_RUN_INDEX      Zero-based monotonic run index within this command
-  PGSIM_PHASE          baseline | fault | shrink | explore | fuzz
-  PGSIM_WORKERS        Comma-separated active worker IDs during shrink (unset otherwise)")]
+  PGSIM_PHASE          baseline | fault | shrink | explore | fuzz | replay
+  PGSIM_WORKERS        Comma-separated active worker IDs during shrink/replay (unset otherwise)")]
 pub(crate) struct ExternalHarnessArgs {
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Optional SQL executed once on the control connection before the first run and before
+    /// `--reset-sql`.
+    #[arg(long)]
+    pub(crate) setup_sql: Option<String>,
     /// Optional SQL executed on the control connection before each run.
     #[arg(long)]
     pub(crate) reset_sql: Option<String>,
@@ -236,20 +256,16 @@ pub(crate) struct ExternalHarnessArgs {
 
 impl ExternalHarnessArgs {
     /// Parses the raw command vector into a non-empty [`harness::HarnessCommand`].
-    pub(crate) fn parse_command(
-        self,
-    ) -> Result<
-        (
-            harness::HarnessCommand,
-            proxy_config::UpstreamEndpoint,
-            Option<String>,
-            Option<PathBuf>,
-        ),
-        error::CliError,
-    > {
+    pub(crate) fn parse_command(self) -> Result<ParsedHarnessArgs, error::CliError> {
         let command = harness::HarnessCommand::try_from(self.command)?;
 
-        Ok((command, self.upstream, self.reset_sql, self.trace_out))
+        Ok(ParsedHarnessArgs {
+            command,
+            upstream: self.upstream,
+            setup_sql: self.setup_sql,
+            reset_sql: self.reset_sql,
+            trace_out: self.trace_out,
+        })
     }
 }
 
@@ -265,13 +281,22 @@ pub(crate) struct ServerListenArgs {
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Optional SQL executed on the control connection before listeners start.
+    /// Optional SQL executed once on the control connection before listeners start (or before the
+    /// first run) and before `--reset-sql`.
+    #[arg(long)]
+    pub(crate) setup_sql: Option<String>,
+    /// Optional SQL executed on the control connection before listeners start (sidecar mode) or
+    /// before the run (one-shot `replay -- <cmd>`).
     #[arg(long)]
     pub(crate) reset_sql: Option<String>,
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = FaultPolicyArg::Strict)]
     pub(crate) fault_policy: FaultPolicyArg,
     /// Optional output path for the redacted `.trace` v1 JSON file.
+    ///
+    /// Sidecar `proxy` / `replay` (without `-- <cmd>`) write `--trace-out` on completion.
+    /// One-shot `replay -- <cmd>` writes `--trace-out` only when the replayed run fails
+    /// (`outcome: "failed"`), skipping it on `passed` and strict divergence errors.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
 }

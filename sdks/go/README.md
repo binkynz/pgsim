@@ -43,6 +43,7 @@ upstream := os.Getenv("DATABASE_URL")
 
 res, err := pgsim.Explore(ctx, cmd, pgsim.ExploreOptions{
 	Upstream:      upstream,
+	SetupSQL:      "CREATE TABLE IF NOT EXISTS accounts (id int);",
 	ResetSQL:      "TRUNCATE accounts;",
 	MaxChoiceRuns: 1,
 	MaxDporRuns:   16,
@@ -62,21 +63,26 @@ if !res.OK {
 		panic(err)
 	}
 	if sh.OK {
-		replay, err := pgsim.ReplaySidecar(ctx, upstream, "/tmp/min.trace",
-			pgsim.WithResetSQL("TRUNCATE accounts;"),
-			pgsim.WithDivergence(pgsim.DivergenceStrict),
-		)
+		rp, err := pgsim.Replay(ctx, "/tmp/min.trace", cmd, pgsim.ReplayOptions{
+			Upstream:   upstream,
+			ResetSQL:   "TRUNCATE accounts;",
+			Divergence: pgsim.DivergenceStrict,
+		})
 		if err != nil {
 			panic(err)
 		}
-		defer replay.Close()
+		if !rp.OK {
+			fmt.Println(rp.Reason)
+		}
 	}
 }
 ```
 
+Use `pgsim.ReplaySidecar(...)` when you want a managed streaming sidecar instead of the one-shot `pgsim.Replay(...)` runner. `WithSetupSQL(...)` is also available for `StartSidecar` and `ReplaySidecar`.
+
 Positive-int option fields (`MaxDporRuns`, `MaxSteps`, `MaxChoiceRuns`, `MaxIterations`, `YieldBudget`) are plain `int` where `0` uses the CLI default and `< 0` returns an error. Pointers (`pgsim.Ptr`) are kept only where `0` is a distinct valid value (`Seed`, `MaxPreemptions`, `MaxChoiceDepth`, `InitialSeeds`, `SweepOptions.MaxFaults`, `FuzzOptions.MaxFaults`).
 
-## Harness (`pgsim sweep/shrink/explore/fuzz`)
+## Harness (`pgsim sweep/shrink/explore/fuzz/replay`)
 
 `pgsim.FromEnv(ctx)` parses `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers in sorted ID order before spawning goroutines, guarantees a bounded `Done`, and returns the first error.
 

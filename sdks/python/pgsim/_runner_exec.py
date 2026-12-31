@@ -161,13 +161,24 @@ def _start_cli_command(
     return [resolve_binary(binary), subcommand, "--upstream", upstream_url]
 
 
+def _validate_optional_sql(name: str, value: str | None) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise TypeError(f"{name} must be a str or None, got {type(value).__name__}")
+    return value
+
+
 def _append_common_tail(
     cmd: list[str],
     *,
+    setup_sql: str | None = None,
     reset_sql: str | None,
     trace_out: str | None,
     extra_args: Sequence[str],
 ) -> None:
+    _validate_optional_sql("setup_sql", setup_sql)
+    _validate_optional_sql("reset_sql", reset_sql)
+    if setup_sql is not None:
+        cmd.extend(["--setup-sql", setup_sql])
     if reset_sql is not None:
         cmd.extend(["--reset-sql", reset_sql])
     if trace_out is not None:
@@ -176,23 +187,39 @@ def _append_common_tail(
 
 
 _SENSITIVE_KV_RE = re.compile(r"\b(?:ssl)?password\s*=", re.IGNORECASE)
+_REDACTED_VALUE_FLAGS = frozenset({"--setup-sql", "--reset-sql"})
 
 
 def _redact_command(cmd: Sequence[str]) -> list[str]:
     sanitized: list[str] = []
-    redact_next = False
+    redact_next: str | None = None
     for arg in cmd:
-        if redact_next:
+        if redact_next == "url":
             sanitized.append(_redact_url_credentials(arg))
-            redact_next = False
+            redact_next = None
+            continue
+        if redact_next == "sql":
+            sanitized.append("<redacted>")
+            redact_next = None
             continue
         if arg == "--upstream":
             sanitized.append(arg)
-            redact_next = True
+            redact_next = "url"
             continue
         if arg.startswith("--upstream="):
             value = arg[len("--upstream=") :]
             sanitized.append(f"--upstream={_redact_url_credentials(value)}")
+            continue
+        if arg in _REDACTED_VALUE_FLAGS:
+            sanitized.append(arg)
+            redact_next = "sql"
+            continue
+        matched_sql_flag = next(
+            (flag for flag in _REDACTED_VALUE_FLAGS if arg.startswith(f"{flag}=")),
+            None,
+        )
+        if matched_sql_flag is not None:
+            sanitized.append(f"{matched_sql_flag}=<redacted>")
             continue
         if "://" in arg or _SENSITIVE_KV_RE.search(arg) is not None:
             sanitized.append(_redact_url_credentials(arg))

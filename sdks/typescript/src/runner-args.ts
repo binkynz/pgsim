@@ -4,6 +4,7 @@ import type {
   CommonRunnerOptions,
   ExploreOptions,
   FuzzOptions,
+  ReplayOptions,
   ShrinkOptions,
   SweepOptions,
 } from "./runner-types.ts";
@@ -15,6 +16,7 @@ import {
   parseFaultPolicy,
   parseNonEmptyCommand,
   parseNonEmptyPath,
+  parseReplayDivergence,
   parseSamplingStrategy,
   parseSiteKind,
   parseSqlFingerprintCli,
@@ -34,6 +36,9 @@ function parseSiteKindsOption(siteKinds: readonly SiteKind[]): readonly SiteKind
 
 function parseCommonOptions(options: CommonRunnerOptions): string {
   const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
+  if (options.setupSql !== undefined && typeof options.setupSql !== "string") {
+    throw new ParseError("setupSql must be a string", "setupSql");
+  }
   if (options.resetSql !== undefined && typeof options.resetSql !== "string") {
     throw new ParseError("resetSql must be a string", "resetSql");
   }
@@ -52,6 +57,9 @@ function parseCommonOptions(options: CommonRunnerOptions): string {
 
 function appendCommonArgs(args: string[], upstreamUrl: string, options: CommonRunnerOptions): void {
   args.push("--upstream", upstreamUrl);
+  if (options.setupSql !== undefined) {
+    args.push("--setup-sql", options.setupSql);
+  }
   if (options.resetSql !== undefined) {
     args.push("--reset-sql", options.resetSql);
   }
@@ -258,6 +266,29 @@ export function buildShrinkArgs(
 
   if (options.yieldBudget !== undefined) {
     pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
+  }
+  if (options.faultPolicy !== undefined) {
+    args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
+  }
+
+  appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}
+
+export function buildReplayArgs(
+  tracePath: string,
+  command: NonEmptyCommand | readonly string[],
+  options: ReplayOptions,
+): string[] {
+  const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseCommonOptions(options);
+  const args: string[] = ["replay", validatedTracePath];
+
+  if (options.divergence !== undefined) {
+    args.push("--divergence", parseReplayDivergence(options.divergence));
   }
   if (options.faultPolicy !== undefined) {
     args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));

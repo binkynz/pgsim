@@ -18,18 +18,19 @@ Standalone `pgsim` CLI binary that lets any language harness (Rust, Python, Type
 
 ## Output Contract & Exit Codes
 
-- Output is always structured JSON (`schema_version: 1`): pretty-printed on a TTY and compact when piped. Override with `--pretty` or `--compact`. `proxy` and `replay` stream NDJSON events.
+- Output is always structured JSON (`schema_version: 1`): pretty-printed on a TTY and compact when piped. Override with `--pretty` or `--compact`. `proxy` and sidecar `replay` (without `-- <cmd>`) stream NDJSON events.
 - Non-streaming commands nest subcommand payloads under `"data"` with `"outcome"` on the outer envelope as the single source of truth. `inspect` places the `.trace` v1 object directly under `"data"`.
 - Errors emit `{"schema_version": 1, "command": "...", "outcome": "error", "error": {"code": "...", "message": "..."}}`.
 - Wire enums use `snake_case`, trace events are tagged by `"type"`, command buckets by `"kind"`, diffs by `"status"`, event divergences by `"kind"`, choice domains by `"domain_len"`, fault site indices by `"site_index"`, and SQL fingerprints as 16-char lowercase hex.
 - `--upstream` falls back to `DATABASE_URL` on all commands that accept it.
+- `--setup-sql` runs **once** on the control connection before `--reset-sql` and before listeners start; `--reset-sql` runs before every iteration (or before listeners start in sidecar mode).
 - Exit codes: `0` success/identical/healthy, `1` domain failure, `2` usage/input/trace-parse error, `3` runtime/infrastructure error or strict replay divergence, `130` `SIGINT`, `143` `SIGTERM`.
 
 See [`spec/protocol.md`](../../spec/protocol.md) and [`spec/schemas/`](../../spec/schemas/) for the authoritative v1 contracts.
 
 ## Usage
 
-`proxy` and `replay` default to `127.0.0.1:6432` and `127.0.0.1:6433` (which can collide with PgBouncer); pass `:0` for ephemeral ports.
+`proxy` and sidecar `replay` (without `-- <cmd>`) default to `127.0.0.1:6432` and `127.0.0.1:6433` (which can collide with PgBouncer); pass `:0` for ephemeral ports. One-shot `replay -- <cmd>` binds ephemeral localhost ports automatically (explicit `--listen` / `--rpc-listen` are rejected with exit `2`) and emits a single JSON envelope (`outcome: "passed"` exit `0`, `outcome: "failed"` exit `1`, divergence/error exit `3`). One-shot `replay -- <cmd>` writes `--trace-out` only when the replayed run fails (`outcome: "failed"`), skipping it on `passed` and strict divergence errors; sidecar `replay` writes `--trace-out` on completion.
 
 ```sh
 pgsim doctor --upstream postgres://postgres@127.0.0.1:5432/postgres
@@ -42,6 +43,16 @@ pgsim proxy \
   --fault 1:0:ambiguous_commit \
   --trace-out run.trace
 
+# One-shot replay against a harness command (binds ephemeral ports, PGSIM_PHASE=replay)
+pgsim replay run.trace \
+  --upstream postgres://postgres@127.0.0.1:5432/postgres \
+  --divergence strict \
+  --setup-sql "CREATE TABLE IF NOT EXISTS items (id int);" \
+  --reset-sql "TRUNCATE items;" \
+  --trace-out replay.trace \
+  -- python3 harness.py
+
+# Streaming sidecar replay (blocks until RPC shutdown or SIGINT/SIGTERM)
 pgsim replay run.trace \
   --listen 127.0.0.1:0 \
   --rpc-listen 127.0.0.1:0 \

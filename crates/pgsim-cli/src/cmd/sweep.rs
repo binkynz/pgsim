@@ -48,7 +48,8 @@ pub(crate) struct SweepCmd {
     /// `--trace-out` to persist the minimized file (overwrites only when strictly smaller).
     #[arg(long)]
     pub(crate) auto_shrink: bool,
-    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).
+    /// Shared external harness flags (`--upstream`, `--setup-sql`, `--reset-sql`, `--trace-out`,
+    /// `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
 }
@@ -60,8 +61,9 @@ impl SweepCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let (command, upstream_ep, reset_sql, trace_out) = self.harness.parse_command()?;
-        let upstream = upstream_ep.clone();
+        let parsed = self.harness.parse_command()?;
+        let upstream = parsed.upstream.clone();
+        let trace_out = parsed.trace_out;
         let pct_args = self.pct.resolve();
         let fault_policy = self.fault_policy.to_fault_policy();
         let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
@@ -76,8 +78,11 @@ impl SweepCmd {
         if self.include_tx_control {
             site = site.include_tx_control();
         }
-        let ext_harness =
-            harness::ExternalHarness::new(command, upstream_ep).with_reset_sql(reset_sql);
+        let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
+            .with_reset_sql(parsed.reset_sql);
+        ext_harness
+            .run_setup_sql(parsed.setup_sql.as_deref())
+            .await?;
         let session = harness::HarnessSession::new(ext_harness);
 
         let result = if self.max_faults == Some(0) {

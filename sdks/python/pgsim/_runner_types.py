@@ -25,6 +25,7 @@ _VALID_SWEEP_OUTCOMES: Final[frozenset[str]] = frozenset(
 )
 _VALID_FUZZ_OUTCOMES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
 _VALID_SHRINK_OUTCOMES: Final[frozenset[str]] = frozenset({"reproduced", "not_reproduced"})
+_VALID_REPLAY_OUTCOMES: Final[frozenset[str]] = frozenset({"passed", "failed"})
 _CANONICAL_UINT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
 _MAX_U32: Final[int] = 0xFFFF_FFFF
 
@@ -36,6 +37,7 @@ __all__ = [
     "FuzzResult",
     "NextCommands",
     "PreemptionPoint",
+    "ReplayResult",
     "ScheduledFault",
     "ShrinkResult",
     "ShrunkSummary",
@@ -389,3 +391,37 @@ class ShrinkResult:
     def reproduced(self) -> bool:
         """Return ``True`` when the trace reproduced (derived from ``outcome``)."""
         return self.outcome == "reproduced"
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayResult:
+    """Typed result parsed from one-shot ``pgsim replay <trace> -- <cmd>``."""
+
+    ok: bool
+    outcome: str
+    reason: str | None
+    observed_site_count: int
+    faults_fired: tuple[ScheduledFault, ...]
+    deadlocks: tuple[tuple[int, ...], ...]
+    choices: tuple[ChoiceDecision, ...]
+    coverage_features: int
+    trace_out: str | None
+    next_commands: NextCommands | None
+    harness_stdout_tail: str | None
+    harness_stderr_tail: str | None
+    harness_exit_code: int | None
+    duration_ms: int
+    returncode: int
+    stderr: str
+    raw: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.outcome not in _VALID_REPLAY_OUTCOMES:
+            raise ValueError(f"invalid ReplayResult.outcome {self.outcome!r}")
+        _validate_ok_flag(
+            ok=self.ok,
+            returncode=self.returncode,
+            expected=(self.returncode == 0 and self.outcome == "passed"),
+            context="ReplayResult",
+        )
+        object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))

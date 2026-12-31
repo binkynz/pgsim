@@ -19,6 +19,7 @@ import type {
   FuzzResult,
   NextCommands,
   PreemptionPoint,
+  ReplayResult,
   RunnerCommand,
   ScheduledFault,
   ShrinkResult,
@@ -832,5 +833,79 @@ export function parseShrinkResult(exec: ExecResult): ShrinkResult {
     ...(nextCommands !== undefined ? { nextCommands } : {}),
     stderr: exec.stderr,
     raw: freezeRawEnvelope(envelope, "shrink", exec),
+  };
+}
+
+export function parseReplayResult(exec: ExecResult): ReplayResult {
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "replay");
+  if (outcome !== "passed" && outcome !== "failed") {
+    throw protocolError("replay", `unexpected outcome '${outcome}'`, exec);
+  }
+
+  const observedSiteCount = requireNonNegativeInt(data, "observed_site_count", "replay", exec);
+  const faultsFired = parseScheduledFaultArray(data.faults_fired, "faults_fired", "replay", exec);
+  const deadlocks = parseDeadlocks(data.deadlocks, "replay", exec);
+  const choices = parseChoiceDecisionArray(data.choices, "choices", "replay", exec);
+  const coverageFeatures = requireNonNegativeInt(data, "coverage_features", "replay", exec);
+  const raw = freezeRawEnvelope(envelope, "replay", exec);
+
+  if (outcome === "passed") {
+    if (exec.exitCode !== 0) {
+      throw protocolError(
+        "replay",
+        `outcome 'passed' expects exit code 0, got ${exec.exitCode}`,
+        exec,
+      );
+    }
+
+    return {
+      ok: true,
+      exitCode: exec.exitCode,
+      outcome: "passed",
+      durationMs,
+      observedSiteCount,
+      faultsFired,
+      deadlocks,
+      choices,
+      coverageFeatures,
+      stderr: exec.stderr,
+      raw,
+    };
+  }
+
+  if (exec.exitCode === 0) {
+    throw protocolError("replay", "outcome 'failed' expects non-zero exit code, got 0", exec);
+  }
+  const reason = data.reason;
+  if (typeof reason !== "string") {
+    throw protocolError("replay", "reason must be a string", exec);
+  }
+  const traceOut = optionalString(data, "trace_out", "replay", exec);
+  const harnessStdoutTail = optionalString(data, "harness_stdout_tail", "replay", exec);
+  const harnessStderrTail = optionalString(data, "harness_stderr_tail", "replay", exec);
+  const harnessExitCode = optionalSafeInt(data, "harness_exit_code", "replay", exec);
+  const nextCommands =
+    data.next_commands !== undefined
+      ? parseNextCommands(data.next_commands, "next_commands", "replay", exec)
+      : undefined;
+
+  return {
+    ok: false,
+    exitCode: exec.exitCode,
+    outcome: "failed",
+    durationMs,
+    reason,
+    observedSiteCount,
+    faultsFired,
+    deadlocks,
+    choices,
+    coverageFeatures,
+    ...(traceOut !== undefined ? { traceOut } : {}),
+    ...(harnessStdoutTail !== undefined ? { harnessStdoutTail } : {}),
+    ...(harnessStderrTail !== undefined ? { harnessStderrTail } : {}),
+    ...(harnessExitCode !== undefined ? { harnessExitCode } : {}),
+    ...(nextCommands !== undefined ? { nextCommands } : {}),
+    stderr: exec.stderr,
+    raw,
   };
 }

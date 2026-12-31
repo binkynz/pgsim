@@ -259,10 +259,8 @@ func TestLiveCatchShrinkReplay(t *testing.T) {
 	}
 
 	schema := randomSchema("pgsim_go_csr")
-	resetSQL, err := examples.ResetSQLForScenario("01-lost-update")
-	if err != nil {
-		t.Fatal(err)
-	}
+	setupSQL := "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance INT NOT NULL);"
+	resetSQL := "TRUNCATE TABLE accounts; INSERT INTO accounts (id, balance) VALUES (1, 100);"
 	scopedURL, err := withSearchPath(dbURL, schema)
 	if err != nil {
 		t.Fatalf("withSearchPath failed: %v", err)
@@ -287,6 +285,7 @@ func TestLiveCatchShrinkReplay(t *testing.T) {
 	caught, err := pgsim.Explore(ctx, harnessCmd, pgsim.ExploreOptions{
 		Upstream:      scopedURL,
 		Binary:        pgsimBin,
+		SetupSQL:      setupSQL,
 		ResetSQL:      resetSQL,
 		MaxChoiceRuns: 1,
 		MaxDporRuns:   16,
@@ -302,6 +301,7 @@ func TestLiveCatchShrinkReplay(t *testing.T) {
 	shrunk, err := pgsim.Shrink(ctx, rawTrace, harnessCmd, pgsim.ShrinkOptions{
 		Upstream: scopedURL,
 		Binary:   pgsimBin,
+		SetupSQL: setupSQL,
 		ResetSQL: resetSQL,
 		TraceOut: minTrace,
 	})
@@ -314,6 +314,7 @@ func TestLiveCatchShrinkReplay(t *testing.T) {
 
 	replay, err := pgsim.ReplaySidecar(ctx, scopedURL, minTrace,
 		pgsim.WithBinary(pgsimBin),
+		pgsim.WithSetupSQL(setupSQL),
 		pgsim.WithResetSQL(resetSQL),
 	)
 	if err != nil {
@@ -342,6 +343,37 @@ func TestLiveCatchShrinkReplay(t *testing.T) {
 	cmd.Env = env
 	if err := cmd.Run(); err == nil {
 		t.Fatal("expected replayed minimal trace to reproduce lost update")
+	}
+
+	buggyReplay, err := pgsim.Replay(ctx, minTrace, harnessCmd, pgsim.ReplayOptions{
+		Upstream:   scopedURL,
+		Binary:     pgsimBin,
+		Divergence: pgsim.DivergenceStrict,
+		SetupSQL:   setupSQL,
+		ResetSQL:   resetSQL,
+	})
+	if err != nil {
+		t.Fatalf("pgsim.Replay(buggy) failed: %v", err)
+	}
+	if buggyReplay.OK || buggyReplay.Outcome != "failed" {
+		t.Fatalf("expected failed replay for buggy, got ok=%v outcome=%q", buggyReplay.OK, buggyReplay.Outcome)
+	}
+
+	// Replay the unshrunk trace for `fixed`: shrink can drop worker 2
+	// because a single +10 delta also fails the balance==130 assertion.
+	fixedCmd := []string{harnessBin, "-scenario", "01-lost-update", "-mode", "fixed"}
+	fixedReplay, err := pgsim.Replay(ctx, rawTrace, fixedCmd, pgsim.ReplayOptions{
+		Upstream:   scopedURL,
+		Binary:     pgsimBin,
+		Divergence: pgsim.DivergenceFallback,
+		SetupSQL:   setupSQL,
+		ResetSQL:   resetSQL,
+	})
+	if err != nil {
+		t.Fatalf("pgsim.Replay(fixed) failed: %v", err)
+	}
+	if !fixedReplay.OK || fixedReplay.Outcome != "passed" {
+		t.Fatalf("expected passed replay for fixed, got ok=%v outcome=%q reason=%q", fixedReplay.OK, fixedReplay.Outcome, fixedReplay.Reason)
 	}
 }
 

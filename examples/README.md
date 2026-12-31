@@ -36,24 +36,23 @@ All commands that accept `--upstream` fall back to `DATABASE_URL`:
 
 ```sh
 export DATABASE_URL="postgres://postgres@127.0.0.1:5432/pgsim_test"
-export RESET_SQL="CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance INT NOT NULL); TRUNCATE TABLE accounts; INSERT INTO accounts (id, balance) VALUES (1, 100);"
+export SETUP_SQL="CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance INT NOT NULL);"
+export RESET_SQL="TRUNCATE TABLE accounts; INSERT INTO accounts (id, balance) VALUES (1, 100);"
 
 # 1. Explore and save the failing .trace v1 file
-pgsim explore --reset-sql "$RESET_SQL" --trace-out fail.trace -- \
+pgsim explore --setup-sql "$SETUP_SQL" --reset-sql "$RESET_SQL" --trace-out fail.trace -- \
   python3 examples/python/scenarios.py --scenario 01-lost-update --mode buggy
 
 # 2. Validate and inspect the redacted trace
 pgsim inspect fail.trace
 
 # 3. Shrink the failing trace via 4-stage ddmin
-pgsim shrink fail.trace --reset-sql "$RESET_SQL" --trace-out min.trace -- \
+pgsim shrink fail.trace --setup-sql "$SETUP_SQL" --reset-sql "$RESET_SQL" --trace-out min.trace -- \
   python3 examples/python/scenarios.py --scenario 01-lost-update --mode buggy
 
-# 4. Start a replay server for the minimized trace (run #1, no search).
-# Unlike explore/shrink, `replay` takes no `-- <cmd>`: it emits {"event":"ready",...}
-# and blocks until a client/harness connects (e.g., via ProxySidecar.replay or
-# PGSIM_PROXY_URL + PGSIM_RPC_ADDR) and sends Control RPC `shutdown` (or SIGINT).
-pgsim replay min.trace --reset-sql "$RESET_SQL"
+# 4. Replay the minimized trace deterministically (run #1, no search)
+pgsim replay min.trace --setup-sql "$SETUP_SQL" --reset-sql "$RESET_SQL" -- \
+  python3 examples/python/scenarios.py --scenario 01-lost-update --mode buggy
 ```
 
 ## Polyglot Test Suites

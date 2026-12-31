@@ -22,7 +22,7 @@ import s03_ambiguous_commit  # noqa: E402
 import s04_timeout_recovery  # noqa: E402
 import s05_failover_readonly  # noqa: E402
 import scenarios  # noqa: E402
-from pgsim import ExploreResult, ProxySidecar, SweepResult, explore, shrink, sweep  # noqa: E402
+from pgsim import ExploreResult, ProxySidecar, SweepResult, explore, replay, shrink, sweep  # noqa: E402
 
 _EXPECTED_SCENARIOS = (
     "01-lost-update",
@@ -230,7 +230,11 @@ class LiveExampleConformanceTests(unittest.TestCase):
         import psycopg  # type: ignore[import-not-found]
 
         schema = f"pgsim_py_csr_{uuid.uuid4().hex[:10]}"
-        reset_sql = scenarios.reset_sql_for_scenario("01-lost-update")
+        setup_sql = "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance INT NOT NULL);"
+        reset_sql = (
+            "TRUNCATE TABLE accounts; "
+            "INSERT INTO accounts (id, balance) VALUES (1, 100);"
+        )
         upstream = _with_search_path(self.db_url, schema)
         script = str(_EXAMPLES_PYTHON / "scenarios.py")
         harness_cmd = [
@@ -254,6 +258,7 @@ class LiveExampleConformanceTests(unittest.TestCase):
                 caught = explore(
                     harness_cmd,
                     upstream=upstream,
+                    setup_sql=setup_sql,
                     reset_sql=reset_sql,
                     max_choice_runs=1,
                     max_dpor_runs=16,
@@ -268,6 +273,7 @@ class LiveExampleConformanceTests(unittest.TestCase):
                     raw_trace,
                     harness_cmd,
                     upstream=upstream,
+                    setup_sql=setup_sql,
                     reset_sql=reset_sql,
                     trace_out=min_trace,
                     binary=self.pgsim_bin,
@@ -279,15 +285,16 @@ class LiveExampleConformanceTests(unittest.TestCase):
                 with ProxySidecar.replay(
                     min_trace,
                     upstream=upstream,
+                    setup_sql=setup_sql,
                     reset_sql=reset_sql,
                     binary=self.pgsim_bin,
-                ) as replay:
+                ) as sidecar_replay:
                     env = dict(os.environ)
                     env.update(
                         {
-                            "PGSIM_PROXY_ADDR": replay.proxy_listen,
-                            "PGSIM_PROXY_URL": replay.connection_url(upstream, "pgsim:replay"),
-                            "PGSIM_RPC_ADDR": replay.rpc_listen,
+                            "PGSIM_PROXY_ADDR": sidecar_replay.proxy_listen,
+                            "PGSIM_PROXY_URL": sidecar_replay.connection_url(upstream, "pgsim:replay"),
+                            "PGSIM_RPC_ADDR": sidecar_replay.rpc_listen,
                             "PGSIM_UPSTREAM_URL": upstream,
                             "PGSIM_RUN_INDEX": "0",
                             "PGSIM_PHASE": "shrink",
@@ -309,6 +316,41 @@ class LiveExampleConformanceTests(unittest.TestCase):
                         0,
                         msg=f"expected replayed minimal trace to reproduce bug: stdout={proc.stdout!r}",
                     )
+
+                buggy_replay = replay(
+                    min_trace,
+                    harness_cmd,
+                    upstream=upstream,
+                    divergence="strict",
+                    setup_sql=setup_sql,
+                    reset_sql=reset_sql,
+                    binary=self.pgsim_bin,
+                )
+                self.assertFalse(buggy_replay.ok, msg=f"expected buggy replay failure: {buggy_replay}")
+                self.assertEqual(buggy_replay.outcome, "failed")
+
+                # Replay the unshrunk trace for `fixed`: shrink can drop worker 2
+                # because a single +10 delta also fails the balance==130 assertion.
+                fixed_cmd = [
+                    sys.executable,
+                    "-B",
+                    script,
+                    "--scenario",
+                    "01-lost-update",
+                    "--mode",
+                    "fixed",
+                ]
+                fixed_replay = replay(
+                    raw_trace,
+                    fixed_cmd,
+                    upstream=upstream,
+                    divergence="fallback",
+                    setup_sql=setup_sql,
+                    reset_sql=reset_sql,
+                    binary=self.pgsim_bin,
+                )
+                self.assertTrue(fixed_replay.ok, msg=f"expected fixed replay pass: {fixed_replay}")
+                self.assertEqual(fixed_replay.outcome, "passed")
         finally:
             with psycopg.connect(self.db_url, autocommit=True) as conn:
                 conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
