@@ -7,7 +7,7 @@ use std::{
 
 use pgsim_core::{choice, error as core_error, ids, policy::dpor, trace};
 
-use crate::{shrink, sim, sweep};
+use crate::{diagnostics, shrink, sim, sweep};
 
 /// Controls how bounded exhaustive exploration reacts when a DPOR execution emits
 /// [`core_error::CoreError::ScheduleDiverged`].
@@ -217,11 +217,49 @@ impl ExploreOutcome {
     /// Asserts that every explored schedule passed the invariant.
     #[track_caller]
     pub fn assert_passed(&self) {
-        assert!(
-            self.is_passed(),
-            "expected exploration to pass, but failed: {}",
-            self.failure_reason().unwrap_or("unknown failure")
-        );
+        assert!(self.is_passed(), "{}", self.format_failure_report());
+    }
+
+    /// Formats a rich multi-line diagnostic report for failure variants.
+    pub(crate) fn format_failure_report(&self) -> String {
+        let Self::FailureFound {
+            run_index,
+            choices,
+            outcome,
+            reason,
+            shrunk,
+            trace_path,
+        } = self
+        else {
+            return String::new();
+        };
+
+        let has_shrunk_trace = shrunk
+            .as_deref()
+            .and_then(shrink::ShrinkOutcome::trace)
+            .is_some();
+        let seed = outcome.trace().seed();
+        let choices_text = diagnostics::format_display_list(choices);
+        let context_lines = if has_shrunk_trace {
+            [
+                format!("run_index={run_index} | initial_seed={seed}"),
+                format!("initial_choices={choices_text}"),
+            ]
+        } else {
+            [
+                format!("run_index={run_index} | seed={seed}"),
+                format!("choices={choices_text}"),
+            ]
+        };
+
+        diagnostics::format_failure_report(&diagnostics::FailureReport {
+            heading: "exploration failed",
+            reason,
+            context_lines: &context_lines,
+            shrunk: shrunk.as_deref(),
+            trace_path: trace_path.as_deref(),
+            failing_trace: self.failing_trace(),
+        })
     }
 
     /// Asserts that exploration discovered an invariant violation.

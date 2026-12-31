@@ -39,6 +39,7 @@ pub use crate::error::{BoxError, BoxResult};
 pub mod advanced;
 pub mod check;
 pub mod config;
+mod diagnostics;
 pub mod error;
 pub mod explore;
 pub mod fuzz;

@@ -574,3 +574,128 @@ async fn check_context_reuses_upstream_connection_and_supports_params() {
     .await
     .unwrap();
 }
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn check_context_query_opt_all_scalar_opt_and_range_assertions() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let scenario = Scenario::connect(db.database_url())
+            .unwrap()
+            .seed(67u64)
+            .setup_sql(
+                "CREATE TABLE IF NOT EXISTS sc_chk_helpers (id int PRIMARY KEY, label text);",
+            )
+            .reset_sql(
+                "TRUNCATE sc_chk_helpers; \
+                 INSERT INTO sc_chk_helpers VALUES (1, 'alpha'), (2, NULL);",
+            )
+            .worker(|worker| async move {
+                let client = worker.connect().await?;
+                client.simple_query("SELECT 1").await?;
+                Ok(())
+            });
+
+        let res = scenario
+            .sweep()
+            .faults(FaultKind::AmbiguousCommit)
+            .check(|ctx| async move {
+                let some_row = ctx
+                    .query_opt("SELECT label FROM sc_chk_helpers WHERE id = $1", &[&1_i32])
+                    .await?;
+                ctx.ensure_eq(
+                    some_row.and_then(|r| r.get::<_, Option<String>>(0)),
+                    Some("alpha".to_owned()),
+                    "query_opt some",
+                )?;
+
+                let none_row = ctx
+                    .query_opt("SELECT label FROM sc_chk_helpers WHERE id = $1", &[&99_i32])
+                    .await?;
+                ctx.ensure_eq(none_row.is_none(), true, "query_opt none")?;
+
+                let all_rows = ctx
+                    .query_all("SELECT id FROM sc_chk_helpers ORDER BY id", &[])
+                    .await?;
+                let ids: Vec<i32> = all_rows.iter().map(|r| r.get(0)).collect();
+                ctx.ensure_eq(ids, vec![1, 2], "query_all ids")?;
+
+                let scalar_some: Option<i32> = ctx
+                    .query_scalar_opt("SELECT id FROM sc_chk_helpers WHERE id = 1")
+                    .await?;
+                ctx.ensure_eq(scalar_some, Some(1), "query_scalar_opt some")?;
+
+                let scalar_none: Option<i32> = ctx
+                    .query_scalar_opt("SELECT id FROM sc_chk_helpers WHERE id = 99")
+                    .await?;
+                ctx.ensure_eq(scalar_none, None, "query_scalar_opt none")?;
+
+                let scalar_null: Option<Option<String>> = ctx
+                    .query_scalar_opt_with(
+                        "SELECT label FROM sc_chk_helpers WHERE id = $1",
+                        &[&2_i32],
+                    )
+                    .await?;
+                ctx.ensure_eq(scalar_null, Some(None), "query_scalar_opt_with null")?;
+
+                ctx.ensure_at_most(all_rows.len(), 2, "row cap")?;
+                ctx.ensure_in_range(all_rows.len(), 1..=3, "row range")
+            })
+            .await
+            .unwrap();
+
+        res.assert_passed();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tokio-postgres")]
+#[tokio::test]
+async fn check_context_preserves_handle_on_sql_error_and_reconnects_after_terminate() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let scenario = Scenario::connect(db.database_url())
+            .unwrap()
+            .seed(71u64)
+            .worker(|worker| async move {
+                let client = worker.connect().await?;
+                client.simple_query("SELECT 1").await?;
+                Ok(())
+            });
+
+        let res = scenario
+            .sweep()
+            .faults(FaultKind::AmbiguousCommit)
+            .check(|ctx| async move {
+                let pid1: i32 = ctx.query_scalar("SELECT pg_backend_pid()").await?;
+
+                let div_err = ctx.query_scalar::<i32>("SELECT 1 / 0").await;
+                assert!(div_err.is_err(), "expected division-by-zero error");
+
+                let pid_after_sql_err: i32 = ctx.query_scalar("SELECT pg_backend_pid()").await?;
+                ctx.ensure_eq(
+                    pid_after_sql_err,
+                    pid1,
+                    "non-close SQL error must not evict cached handle",
+                )?;
+
+                let admin = ctx.connect().await?;
+                let terminated: bool = admin
+                    .query_one("SELECT pg_terminate_backend($1)", &[&pid1])
+                    .await?
+                    .get(0);
+                ctx.ensure_eq(terminated, true, "pg_terminate_backend should return true")?;
+
+                let pid2 = match ctx.query_scalar::<i32>("SELECT pg_backend_pid()").await {
+                    Ok(pid) => pid,
+                    Err(_) => ctx.query_scalar::<i32>("SELECT pg_backend_pid()").await?,
+                };
+                ctx.ensure_ne(pid2, pid1, "reconnected handle must use a new backend pid")
+            })
+            .await
+            .unwrap();
+
+        res.assert_passed();
+    })
+    .await
+    .unwrap();
+}

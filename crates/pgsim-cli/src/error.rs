@@ -53,6 +53,9 @@ pub(crate) enum CliError {
     /// Core scheduler, ID validation, or trace codec failure.
     #[error(transparent)]
     Core(#[from] core_error::CoreError),
+    /// A `.trace` v1 file failed parsing or structural validation in an inspection command.
+    #[error(transparent)]
+    InvalidTraceInput(core_error::CoreError),
     /// Local stdout or non-path I/O failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -113,9 +116,10 @@ impl CliError {
     pub(crate) fn exit_code(&self) -> ExitCode {
         let code = match self {
             Self::Interrupted { signal } => signal.exit_code(),
-            Self::InvalidFaultSpec { .. } | Self::InvalidWorkerId { .. } | Self::EmptyCommand => {
-                EXIT_USAGE_OR_INPUT
-            }
+            Self::InvalidFaultSpec { .. }
+            | Self::InvalidWorkerId { .. }
+            | Self::EmptyCommand
+            | Self::InvalidTraceInput(_) => EXIT_USAGE_OR_INPUT,
             Self::Core(err) if is_input_core_error(err) => EXIT_USAGE_OR_INPUT,
             Self::Proxy(_)
             | Self::Sim(_)
@@ -166,16 +170,18 @@ impl CliError {
                 _ => "proxy_error",
             },
             Self::Sim(_) => "sim_error",
-            Self::Core(err) => match err {
-                core_error::CoreError::ScheduleDiverged { .. } => "schedule_diverged",
-                core_error::CoreError::ChoiceDiverged { .. } => "choice_diverged",
-                core_error::CoreError::TraceCodec(_) => "invalid_trace",
-                core_error::CoreError::UnsupportedTraceVersion { .. } => {
-                    "unsupported_trace_version"
-                }
-                _ => "core_error",
-            },
+            Self::Core(err) | Self::InvalidTraceInput(err) => core_error_code(err),
         }
+    }
+}
+
+const fn core_error_code(err: &core_error::CoreError) -> &'static str {
+    match err {
+        core_error::CoreError::ScheduleDiverged { .. } => "schedule_diverged",
+        core_error::CoreError::ChoiceDiverged { .. } => "choice_diverged",
+        core_error::CoreError::TraceCodec(_) => "invalid_trace",
+        core_error::CoreError::UnsupportedTraceVersion { .. } => "unsupported_trace_version",
+        _ => "core_error",
     }
 }
 

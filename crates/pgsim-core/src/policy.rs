@@ -6,6 +6,8 @@ pub mod pct;
 pub mod round_robin;
 pub mod scripted;
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{coordinator, error, ids};
@@ -26,6 +28,20 @@ pub enum ExplorationMode {
     CoverageGuided,
     /// Replay an explicit breakpoint schedule or committed `.trace` file.
     Scripted,
+}
+
+impl fmt::Display for ExplorationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::ExhaustiveFaults => "exhaustive_faults",
+            Self::BoundedExhaustive => "bounded_exhaustive",
+            Self::Pct => "pct",
+            Self::CoverageGuided => "coverage_guided",
+            Self::Scripted => "scripted",
+        };
+
+        f.write_str(label)
+    }
 }
 
 /// Whether a policy permits any runnable worker or enforces a strict next worker.

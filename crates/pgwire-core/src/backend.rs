@@ -153,6 +153,18 @@ impl From<TransactionStatus> for u8 {
     }
 }
 
+impl std::fmt::Display for TransactionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Idle => "idle",
+            Self::InTransaction => "in_transaction",
+            Self::Failed => "failed",
+        };
+
+        f.write_str(label)
+    }
+}
+
 #[cfg(feature = "schema")]
 impl schemars::JsonSchema for TransactionStatus {
     fn schema_name() -> std::borrow::Cow<'static, str> {

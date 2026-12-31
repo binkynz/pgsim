@@ -9,7 +9,7 @@ Standalone `pgsim` CLI binary that lets any language harness (Rust, Python, Type
 | `doctor` | Verify PostgreSQL readiness and `pg_stat_activity` visibility. |
 | `proxy` | Run the simulation proxy and NDJSON Control RPC server. |
 | `replay` | Replay a saved `.trace` v1 file deterministically. |
-| `inspect` | Validate and print a redacted `.trace` v1 file under `data`. |
+| `inspect` | Validate and print a redacted `.trace` v1 file under `data` (or `--timeline` text). |
 | `diff` | Compare two `.trace` v1 files structurally and report the first divergence. |
 | `sweep` | Run a clean baseline followed by single-fault sweeps (`--max-faults 0` runs baseline only). |
 | `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
@@ -18,7 +18,7 @@ Standalone `pgsim` CLI binary that lets any language harness (Rust, Python, Type
 
 ## Output Contract & Exit Codes
 
-- Output is always structured JSON (`schema_version: 1`): pretty-printed on a TTY and compact when piped. Override with `--pretty` or `--compact`. `proxy` and sidecar `replay` (without `-- <cmd>`) stream NDJSON events.
+- Output is structured JSON (`schema_version: 1`) — pretty-printed on a TTY and compact when piped; override with `--pretty` or `--compact` — except `inspect --timeline`, which emits plain text on success (and JSON envelopes on error; `--pretty`/`--compact` apply only to JSON output), and streaming `proxy` / sidecar `replay` (without `-- <cmd>`), which emit NDJSON events.
 - Non-streaming commands nest subcommand payloads under `"data"` with `"outcome"` on the outer envelope as the single source of truth. `inspect` places the `.trace` v1 object directly under `"data"`.
 - Errors emit `{"schema_version": 1, "command": "...", "outcome": "error", "error": {"code": "...", "message": "..."}}`.
 - Wire enums use `snake_case`, trace events are tagged by `"type"`, command buckets by `"kind"`, diffs by `"status"`, event divergences by `"kind"`, choice domains by `"domain_len"`, fault site indices by `"site_index"`, and SQL fingerprints as 16-char lowercase hex.
@@ -61,6 +61,7 @@ pgsim replay run.trace \
   --trace-out replay.trace
 
 pgsim inspect run.trace
+pgsim inspect --timeline run.trace
 pgsim diff left.trace right.trace
 
 pgsim sweep \

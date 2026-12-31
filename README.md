@@ -82,7 +82,7 @@ cargo test --workspace --all-features
 
 ## CLI Subcommands
 
-All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`). `proxy` and sidecar `replay` (without `-- <cmd>`) stream NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`; `--setup-sql` runs once before `--reset-sql`.
+All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`), except `inspect --timeline`, which emits plain text on success (and JSON envelopes on error; `--pretty`/`--compact` apply only to JSON output), and streaming `proxy` / sidecar `replay` (without `-- <cmd>`), which emit NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`; `--setup-sql` runs once before `--reset-sql`.
 
 | Command | Purpose |
 | --- | --- |
@@ -92,7 +92,7 @@ All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compa
 | `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
 | `replay` | Replay a saved `.trace` v1 file deterministically (one-shot `-- <cmd>` or streaming sidecar; `--divergence strict\|fallback`). |
 | `proxy` | Run the simulation proxy and Control RPC sidecar directly. |
-| `inspect` | Validate and print a redacted `.trace` v1 file under `data`. |
+| `inspect` | Validate and print a redacted `.trace` v1 file under `data` (or `--timeline` text). |
 | `diff` | Structurally compare two `.trace` v1 files and report the first divergence. |
 | `doctor` | Check PostgreSQL settings and `pg_stat_activity` visibility. |
 

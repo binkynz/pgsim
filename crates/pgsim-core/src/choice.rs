@@ -325,6 +325,19 @@ impl From<ChoiceDecision> for ChoiceDecisionWire {
     }
 }
 
+impl fmt::Display for ChoiceDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "#{} {} {}/{}",
+            self.index,
+            self.worker,
+            self.value(),
+            self.domain()
+        )
+    }
+}
+
 impl TryFrom<RawChoiceDecision> for ChoiceDecision {
     type Error = error::CoreError;
 

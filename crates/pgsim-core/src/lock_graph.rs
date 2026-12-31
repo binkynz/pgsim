@@ -1,6 +1,9 @@
 //! Deterministic wait-for graph, validated wait cycles, and cascade wakeup drain queue.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
+};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -61,6 +64,20 @@ impl WaitCycle {
 impl AsRef<[ids::WorkerId]> for WaitCycle {
     fn as_ref(&self) -> &[ids::WorkerId] {
         self.as_slice()
+    }
+}
+
+impl fmt::Display for WaitCycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(first) = self.0.first() {
+            for worker in &self.0 {
+                write!(f, "{worker} -> ")?;
+            }
+
+            write!(f, "{first}")?;
+        }
+
+        Ok(())
     }
 }
 

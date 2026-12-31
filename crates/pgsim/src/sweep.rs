@@ -7,7 +7,7 @@ use std::{
 
 use pgsim_core::{fault, trace};
 
-use crate::{shrink, sim};
+use crate::{diagnostics, shrink, sim};
 
 /// Outcome of evaluating a scenario invariant after a simulation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,11 +154,73 @@ impl SweepOutcome {
     /// Asserts that the baseline and every single-fault run passed the invariant.
     #[track_caller]
     pub fn assert_passed(&self) {
-        assert!(
-            self.is_passed(),
-            "expected sweep to pass, but failed: {}",
-            self.failure_reason().unwrap_or("unknown failure")
-        );
+        assert!(self.is_passed(), "{}", self.format_failure_report());
+    }
+
+    /// Formats a rich multi-line diagnostic report for failure variants.
+    pub(crate) fn format_failure_report(&self) -> String {
+        match self {
+            Self::AllPassed { .. } => String::new(),
+            Self::BaselineFailed {
+                outcome,
+                reason,
+                shrunk,
+                trace_path,
+            } => {
+                let has_shrunk_trace = shrunk
+                    .as_deref()
+                    .and_then(shrink::ShrinkOutcome::trace)
+                    .is_some();
+                let seed = outcome.trace().seed();
+                let seed_label = if has_shrunk_trace {
+                    "initial_seed"
+                } else {
+                    "seed"
+                };
+                let context_lines = [format!("{seed_label}={seed} | phase=baseline")];
+
+                diagnostics::format_failure_report(&diagnostics::FailureReport {
+                    heading: "sweep baseline failed",
+                    reason,
+                    context_lines: &context_lines,
+                    shrunk: shrunk.as_deref(),
+                    trace_path: trace_path.as_deref(),
+                    failing_trace: self.failing_trace(),
+                })
+            }
+            Self::FailureFound {
+                fault,
+                outcome,
+                reason,
+                faults_tested,
+                shrunk,
+                trace_path,
+            } => {
+                let has_shrunk_trace = shrunk
+                    .as_deref()
+                    .and_then(shrink::ShrinkOutcome::trace)
+                    .is_some();
+                let seed = outcome.trace().seed();
+                let context_lines = if has_shrunk_trace {
+                    [format!(
+                        "initial_fault={fault} | faults_tested={faults_tested} | initial_seed={seed}"
+                    )]
+                } else {
+                    [format!(
+                        "fault={fault} | faults_tested={faults_tested} | seed={seed}"
+                    )]
+                };
+
+                diagnostics::format_failure_report(&diagnostics::FailureReport {
+                    heading: "sweep failed",
+                    reason,
+                    context_lines: &context_lines,
+                    shrunk: shrunk.as_deref(),
+                    trace_path: trace_path.as_deref(),
+                    failing_trace: self.failing_trace(),
+                })
+            }
+        }
     }
 
     /// Asserts that the sweep discovered a baseline or single-fault violation.

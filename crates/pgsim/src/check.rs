@@ -1,6 +1,6 @@
 //! High-level invariant check context, verdict errors, and worker-error handling.
 
-use std::{fmt, future::Future};
+use std::{fmt, future::Future, ops::RangeInclusive};
 
 use pgsim_core::error as core_error;
 use pgsim_proxy::config as proxy_config;
@@ -76,7 +76,7 @@ pub enum WorkerErrors {
 #[cfg_attr(feature = "tokio-postgres", doc = "")]
 #[cfg_attr(
     feature = "tokio-postgres",
-    doc = "The query helpers ([`Self::query_one`], [`Self::query_scalar`], [`Self::query_scalar_with`]) lazily cache a single direct `NoTls` upstream connection shared across clones of this context and reconnect automatically if that connection closes. Use [`Self::connect`] when a fresh, independent connection is needed."
+    doc = "The query helpers ([`Self::query_one`], [`Self::query_opt`], [`Self::query_all`], [`Self::query_scalar`], [`Self::query_scalar_with`], [`Self::query_scalar_opt`], [`Self::query_scalar_opt_with`]) lazily cache a single direct `NoTls` upstream connection shared across clones of this context. If a cached connection is already closed, the next call reconnects; if an in-flight query fails because the connection closed, that call returns an error once and evicts the handle so the *next* call reconnects (it does not transparently retry). Use [`Self::connect`] when a fresh, independent connection is needed."
 )]
 #[derive(Clone)]
 pub struct CheckContext {
@@ -191,6 +191,50 @@ impl CheckContext {
         )))
     }
 
+    /// Ensures `actual <= max`, returning [`CheckError::Violated`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Violated`] if `!(actual <= max)`.
+    pub fn ensure_at_most<T: PartialOrd + fmt::Debug>(
+        &self,
+        actual: T,
+        max: T,
+        context: impl Into<String>,
+    ) -> CheckResult {
+        if actual <= max {
+            return Ok(());
+        }
+
+        Err(CheckError::Violated(format!(
+            "{}: expected at most {max:?}, got {actual:?}",
+            context.into()
+        )))
+    }
+
+    /// Ensures `actual` falls within the inclusive `range`, returning [`CheckError::Violated`]
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Violated`] if `!range.contains(&actual)` (including `NaN` or empty
+    /// reversed ranges).
+    pub fn ensure_in_range<T: PartialOrd + fmt::Debug>(
+        &self,
+        actual: T,
+        range: RangeInclusive<T>,
+        context: impl Into<String>,
+    ) -> CheckResult {
+        if range.contains(&actual) {
+            return Ok(());
+        }
+
+        Err(CheckError::Violated(format!(
+            "{}: expected value in {range:?}, got {actual:?}",
+            context.into()
+        )))
+    }
+
     /// Opens a fresh direct `tokio-postgres` client to the upstream database (bypassing the
     /// proxy) and spawns a detached background I/O driver task using `tokio_postgres::NoTls`.
     ///
@@ -208,6 +252,38 @@ impl CheckContext {
         Ok(client)
     }
 
+    /// Runs a cached-connection query operation, connecting lazily, clearing closed handles before
+    /// reconnect, and evicting the handle if the query fails due to connection closure.
+    #[cfg(feature = "tokio-postgres")]
+    async fn exec_cached<O: CachedQueryOp>(
+        &self,
+        op: O,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<O::Output, error::SimError> {
+        let mut guard = self.client.lock().await;
+
+        let res = match guard.as_ref() {
+            Some(client) if !client.is_closed() => op.exec(client, sql, params).await,
+            _ => {
+                *guard = None;
+                let client = guard.insert(self.connect().await?);
+                op.exec(client, sql, params).await
+            }
+        };
+
+        match res {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if should_evict_client(&err, guard.as_ref()) {
+                    *guard = None;
+                }
+
+                Err(error::SimError::from(err))
+            }
+        }
+    }
+
     /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
     /// and reconnecting if closed), returning its single row.
     ///
@@ -221,25 +297,38 @@ impl CheckContext {
         sql: &str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<tokio_postgres::Row, error::SimError> {
-        let mut guard = self.client.lock().await;
+        self.exec_cached(QueryOne, sql, params).await
+    }
 
-        let res = if let Some(client) = guard.as_ref().filter(|client| !client.is_closed()) {
-            client.query_one(sql, params).await
-        } else {
-            let client = guard.insert(self.connect().await?);
-            client.query_one(sql, params).await
-        };
+    /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
+    /// and reconnecting if closed), returning `None` if no rows were returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Postgres`] if connecting or querying fails, or if the query
+    /// returns more than one row.
+    #[cfg(feature = "tokio-postgres")]
+    pub async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<tokio_postgres::Row>, error::SimError> {
+        self.exec_cached(QueryOpt, sql, params).await
+    }
 
-        match res {
-            Ok(row) => Ok(row),
-            Err(err) => {
-                if err.is_closed() {
-                    *guard = None;
-                }
-
-                Err(error::SimError::from(err))
-            }
-        }
+    /// Executes `sql` against the cached direct upstream `NoTls` connection (opening one lazily
+    /// and reconnecting if closed), returning all rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Postgres`] if connecting or querying fails.
+    #[cfg(feature = "tokio-postgres")]
+    pub async fn query_all(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Vec<tokio_postgres::Row>, error::SimError> {
+        self.exec_cached(QueryAll, sql, params).await
     }
 
     /// Executes `sql` against the cached direct upstream `NoTls` connection and decodes the first
@@ -274,6 +363,136 @@ impl CheckContext {
         let row = self.query_one(sql, params).await?;
 
         Ok(row.try_get(0)?)
+    }
+
+    /// Executes `sql` against the cached direct upstream `NoTls` connection, returning `None` when
+    /// no row is returned or decoding the first column as `T` otherwise.
+    ///
+    /// To accept a SQL `NULL` value in a returned row without failing decoding, pass `T = Option<U>`
+    /// (which returns `Ok(Some(None))`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Postgres`] if connecting, querying, or column decoding fails,
+    /// or if the query returns more than one row.
+    #[cfg(feature = "tokio-postgres")]
+    pub async fn query_scalar_opt<T>(&self, sql: &str) -> Result<Option<T>, error::SimError>
+    where
+        T: for<'a> tokio_postgres::types::FromSql<'a>,
+    {
+        self.query_scalar_opt_with(sql, &[]).await
+    }
+
+    /// Executes parameterized `sql` against the cached direct upstream `NoTls` connection,
+    /// returning `None` when no row is returned or decoding the first column as `T` otherwise.
+    ///
+    /// To accept a SQL `NULL` value in a returned row without failing decoding, pass `T = Option<U>`
+    /// (which returns `Ok(Some(None))`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Postgres`] if connecting, querying, or column decoding fails,
+    /// or if the query returns more than one row.
+    #[cfg(feature = "tokio-postgres")]
+    pub async fn query_scalar_opt_with<T>(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<T>, error::SimError>
+    where
+        T: for<'a> tokio_postgres::types::FromSql<'a>,
+    {
+        let row = self.query_opt(sql, params).await?;
+
+        row.map(|r| r.try_get(0)).transpose().map_err(Into::into)
+    }
+}
+
+/// Returns `true` when a `tokio-postgres` error or handle state indicates the cached connection
+/// is closed or fatally terminated and should be evicted before the next call.
+#[cfg(feature = "tokio-postgres")]
+fn should_evict_client(
+    err: &tokio_postgres::Error,
+    client: Option<&tokio_postgres::Client>,
+) -> bool {
+    err.is_closed()
+        || client.is_some_and(tokio_postgres::Client::is_closed)
+        || err.code().is_some_and(|code| {
+            matches!(
+                *code,
+                tokio_postgres::error::SqlState::ADMIN_SHUTDOWN
+                    | tokio_postgres::error::SqlState::CRASH_SHUTDOWN
+                    | tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW
+            ) || code.code().starts_with("08")
+        })
+}
+
+/// Dispatch trait unifying cached-connection query methods while preserving `Send` futures.
+#[cfg(feature = "tokio-postgres")]
+trait CachedQueryOp: Send {
+    /// Result value returned by the `tokio-postgres` query method.
+    type Output;
+
+    /// Executes the underlying `tokio-postgres` query on `client`.
+    fn exec<'a>(
+        self,
+        client: &'a tokio_postgres::Client,
+        sql: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl Future<Output = Result<Self::Output, tokio_postgres::Error>> + Send + 'a;
+}
+
+/// Cached-connection adapter for [`tokio_postgres::Client::query_one`].
+#[cfg(feature = "tokio-postgres")]
+struct QueryOne;
+
+#[cfg(feature = "tokio-postgres")]
+impl CachedQueryOp for QueryOne {
+    type Output = tokio_postgres::Row;
+
+    fn exec<'a>(
+        self,
+        client: &'a tokio_postgres::Client,
+        sql: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl Future<Output = Result<Self::Output, tokio_postgres::Error>> + Send + 'a {
+        client.query_one(sql, params)
+    }
+}
+
+/// Cached-connection adapter for [`tokio_postgres::Client::query_opt`].
+#[cfg(feature = "tokio-postgres")]
+struct QueryOpt;
+
+#[cfg(feature = "tokio-postgres")]
+impl CachedQueryOp for QueryOpt {
+    type Output = Option<tokio_postgres::Row>;
+
+    fn exec<'a>(
+        self,
+        client: &'a tokio_postgres::Client,
+        sql: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl Future<Output = Result<Self::Output, tokio_postgres::Error>> + Send + 'a {
+        client.query_opt(sql, params)
+    }
+}
+
+/// Cached-connection adapter for [`tokio_postgres::Client::query`].
+#[cfg(feature = "tokio-postgres")]
+struct QueryAll;
+
+#[cfg(feature = "tokio-postgres")]
+impl CachedQueryOp for QueryAll {
+    type Output = Vec<tokio_postgres::Row>;
+
+    fn exec<'a>(
+        self,
+        client: &'a tokio_postgres::Client,
+        sql: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl Future<Output = Result<Self::Output, tokio_postgres::Error>> + Send + 'a {
+        client.query(sql, params)
     }
 }
 
@@ -371,6 +590,25 @@ mod tests {
     }
 
     #[test]
+    fn check_context_debug_redacts_upstream_password() {
+        let outcome = test_support::stub_outcome(
+            policy::ExplorationMode::BoundedExhaustive,
+            vec![ids::WorkerId(1)],
+            fault::IsolationLevel::ReadCommitted,
+            |_| {},
+        );
+        let endpoint = proxy_config::UpstreamEndpoint::parse(
+            "postgres://appuser:supersecret@127.0.0.1:5432/postgres",
+        )
+        .unwrap();
+        let ctx = CheckContext::new(outcome, endpoint);
+        let debug = format!("{ctx:?}");
+
+        assert!(!debug.contains("supersecret"));
+        assert!(debug.contains("***"));
+    }
+
+    #[test]
     fn check_context_ensure_helpers_and_fail() {
         let outcome = test_support::stub_outcome(
             policy::ExplorationMode::BoundedExhaustive,
@@ -397,6 +635,25 @@ mod tests {
         assert!(matches!(
             ctx.ensure_at_least(0, 1, "on_call"),
             Err(CheckError::Violated(msg)) if msg.contains("on_call")
+        ));
+
+        assert!(ctx.ensure_at_most(3, 3, "retries").is_ok());
+        assert!(ctx.ensure_at_most(2, 3, "retries").is_ok());
+        assert!(matches!(
+            ctx.ensure_at_most(4, 3, "retries"),
+            Err(CheckError::Violated(msg)) if msg.contains("retries") && msg.contains('3') && msg.contains('4')
+        ));
+
+        assert!(ctx.ensure_in_range(2, 1..=3, "replicas").is_ok());
+        assert!(ctx.ensure_in_range(1, 1..=3, "replicas").is_ok());
+        assert!(ctx.ensure_in_range(3, 1..=3, "replicas").is_ok());
+        assert!(matches!(
+            ctx.ensure_in_range(0, 1..=3, "replicas"),
+            Err(CheckError::Violated(msg)) if msg.contains("replicas") && msg.contains("1..=3") && msg.contains('0')
+        ));
+        assert!(matches!(
+            ctx.ensure_in_range(f64::NAN, 0.0..=1.0, "ratio"),
+            Err(CheckError::Violated(msg)) if msg.contains("ratio")
         ));
 
         assert!(matches!(

@@ -25,6 +25,7 @@ Examples:
   pgsim doctor
   pgsim explore --reset-sql \"TRUNCATE accounts;\" --trace-out fail.trace -- ./harness
   pgsim inspect fail.trace
+  pgsim inspect --timeline fail.trace
   pgsim shrink fail.trace --reset-sql \"TRUNCATE accounts;\" --trace-out min.trace -- ./harness
   pgsim replay min.trace --reset-sql \"TRUNCATE accounts;\" -- ./harness
 
@@ -56,7 +57,7 @@ enum Command {
     Proxy(cmd::proxy::ProxyCmd),
     /// Replay a saved `.trace` v1 file deterministically.
     Replay(cmd::replay::ReplayCmd),
-    /// Validate and print a `.trace` v1 file as JSON.
+    /// Validate and print a `.trace` v1 file as JSON (or a timeline with `--timeline`).
     Inspect(cmd::inspect::InspectCmd),
     /// Compare two `.trace` v1 files structurally and report the first divergence.
     Diff(cmd::diff::DiffCmd),

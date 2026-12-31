@@ -11,6 +11,7 @@ use crate::{choice, error, fault, ids, policy};
 mod diff;
 mod event;
 mod fingerprint;
+mod timeline;
 
 pub use diff::{
     DistinctPair, EventDivergence, EventIndex, EventStreamDiff, ModifiedEvent, TraceDiff,
@@ -18,6 +19,7 @@ pub use diff::{
 };
 pub use event::TraceEvent;
 pub use fingerprint::{CheckpointLabel, MAX_CHECKPOINT_LABEL_BYTES, SqlFingerprint, StepMetadata};
+pub use timeline::{TraceSummary, is_unsafe_terminal_char};
 
 /// Format version written and accepted by [`Trace`].
 pub const TRACE_FORMAT_VERSION: u32 = 1;

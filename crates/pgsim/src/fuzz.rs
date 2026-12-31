@@ -7,7 +7,7 @@ use std::{
 
 use pgsim_core::{choice, fault, observer, policy, trace};
 
-use crate::{shrink, sim, sweep};
+use crate::{diagnostics, shrink, sim, sweep};
 
 /// Outcome of a single coverage-guided fuzz iteration.
 #[derive(Debug)]
@@ -175,11 +175,55 @@ impl FuzzOutcome {
     /// Asserts that every executed fuzz iteration passed the invariant.
     #[track_caller]
     pub fn assert_passed(&self) {
-        assert!(
-            self.is_passed(),
-            "expected fuzz run to pass, but failed: {}",
-            self.failure_reason().unwrap_or("unknown failure")
-        );
+        assert!(self.is_passed(), "{}", self.format_failure_report());
+    }
+
+    /// Formats a rich multi-line diagnostic report for failure variants.
+    pub(crate) fn format_failure_report(&self) -> String {
+        let Self::FailureFound {
+            run_index,
+            input,
+            reason,
+            coverage_features,
+            shrunk,
+            trace_path,
+            ..
+        } = self
+        else {
+            return String::new();
+        };
+
+        let has_shrunk_trace = shrunk
+            .as_deref()
+            .and_then(shrink::ShrinkOutcome::trace)
+            .is_some();
+        let faults_text = diagnostics::format_display_list(&input.faults);
+        let context_lines = if has_shrunk_trace {
+            [
+                format!(
+                    "run_index={run_index} | initial_seed={} | coverage_features={coverage_features}",
+                    input.seed
+                ),
+                format!("initial_faults={faults_text}"),
+            ]
+        } else {
+            [
+                format!(
+                    "run_index={run_index} | seed={} | coverage_features={coverage_features}",
+                    input.seed
+                ),
+                format!("faults={faults_text}"),
+            ]
+        };
+
+        diagnostics::format_failure_report(&diagnostics::FailureReport {
+            heading: "fuzz run failed",
+            reason,
+            context_lines: &context_lines,
+            shrunk: shrunk.as_deref(),
+            trace_path: trace_path.as_deref(),
+            failing_trace: self.failing_trace(),
+        })
     }
 
     /// Asserts that fuzzing discovered an invariant violation.

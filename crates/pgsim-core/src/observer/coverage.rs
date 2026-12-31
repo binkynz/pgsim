@@ -5,7 +5,7 @@
 //! deadlock cycles, choice decisions) in ordered sets so coverage feedback is reproducible across
 //! hosts and runs.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 
 use pgwire_core::{backend, command_tag, sqlstate};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,18 @@ impl RowCountBucket {
             1 => Self::One,
             _ => Self::Many,
         }
+    }
+}
+
+impl fmt::Display for RowCountBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Zero => "zero",
+            Self::One => "one",
+            Self::Many => "many",
+        };
+
+        f.write_str(label)
     }
 }
 
@@ -171,6 +183,25 @@ impl CommandBucket {
             command_tag::CommandKind::Other => Self::Other,
             // Future `#[non_exhaustive]` `CommandKind` variants normalize to `Self::Other`.
             _ => Self::Other,
+        }
+    }
+}
+
+impl fmt::Display for CommandBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Begin => f.write_str("begin"),
+            Self::Commit => f.write_str("commit"),
+            Self::Rollback => f.write_str("rollback"),
+            Self::Savepoint => f.write_str("savepoint"),
+            Self::Release => f.write_str("release"),
+            Self::Insert(rows) => write!(f, "insert({rows})"),
+            Self::Update(rows) => write!(f, "update({rows})"),
+            Self::Delete(rows) => write!(f, "delete({rows})"),
+            Self::Merge(rows) => write!(f, "merge({rows})"),
+            Self::Select(rows) => write!(f, "select({rows})"),
+            Self::Copy(rows) => write!(f, "copy({rows})"),
+            Self::Other => f.write_str("other"),
         }
     }
 }

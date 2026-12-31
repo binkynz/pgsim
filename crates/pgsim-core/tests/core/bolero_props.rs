@@ -1508,3 +1508,196 @@ fn bolero_access_footprint_algebra() {
             assert!(merged.conflicts_with(&empty));
         });
 }
+
+#[derive(Debug, TypeGenerator)]
+struct TimelinePropInput {
+    seed: u64,
+    mode: ModeGen,
+    worker_count_raw: u8,
+    faults: Vec<FaultSpecGen>,
+    events: Vec<TraceEventGen>,
+    preview_limit_raw: u8,
+}
+
+#[test]
+fn bolero_trace_summary_and_timeline_are_deterministic_and_accurate() {
+    bolero::check!()
+        .with_type::<TimelinePropInput>()
+        .with_iterations(256)
+        .for_each(|input| {
+            let seed = ids::Seed(input.seed);
+            let mode = input.mode.into_mode();
+            let worker_count = usize::from(input.worker_count_raw % 4);
+            let workers: Vec<_> = (0..worker_count)
+                .map(|i| ids::WorkerId(i as u32 + 1))
+                .collect();
+            let faults = if workers.is_empty() {
+                Vec::new()
+            } else {
+                input
+                    .faults
+                    .iter()
+                    .take(4)
+                    .map(|f| fault::ScheduledFault {
+                        worker: workers[usize::from(f.worker_idx) % worker_count],
+                        site_index: ids::SiteIndex(u32::from(f.site_idx % 4)),
+                        kind: f.kind.into_kind(),
+                    })
+                    .collect()
+            };
+            let events = if workers.is_empty() {
+                Vec::new()
+            } else {
+                let gen_input = TraceGenInput {
+                    seed: 0,
+                    alt_seed: 0,
+                    mode: input.mode,
+                    alt_mode: input.mode,
+                    worker_count_raw: worker_count as u8,
+                    alt_worker_count_raw: worker_count as u8,
+                    faults: Vec::new(),
+                    alt_faults: Vec::new(),
+                    events: input.events.iter().take(6).map(clone_event_gen).collect(),
+                    mutate_mode: 0,
+                };
+                build_trace_events(&gen_input, &workers)
+            };
+
+            let recorded = trace::Trace::new(seed, mode, workers.clone(), faults, events).unwrap();
+            let summary = recorded.summary();
+
+            assert_eq!(summary.seed, seed);
+            assert_eq!(summary.mode, mode);
+            assert_eq!(summary.workers, workers);
+
+            let expected_steps = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::Step { .. }))
+                .count();
+            let expected_faults = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::FaultInjected { .. }))
+                .count();
+            let expected_checkpoints = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::Checkpoint { .. }))
+                .count();
+            let expected_wakeups = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::WakeupObserved { .. }))
+                .count();
+            let expected_deadlocks = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::DeadlockObserved { .. }))
+                .count();
+            let expected_choices = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::ChoiceMade { .. }))
+                .count();
+            let expected_teardowns = recorded
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev, trace::TraceEvent::TeardownCompleted { .. }))
+                .count();
+            let expected_preemptions = shrink::ShrinkCandidate::from_trace(&recorded)
+                .preemptions()
+                .len();
+
+            assert_eq!(summary.step_count, expected_steps);
+            assert_eq!(summary.preemption_count, expected_preemptions);
+            assert_eq!(summary.fault_count, expected_faults);
+            assert_eq!(summary.checkpoint_count, expected_checkpoints);
+            assert_eq!(summary.wakeup_count, expected_wakeups);
+            assert_eq!(summary.deadlock_count, expected_deadlocks);
+            assert_eq!(summary.choice_count, expected_choices);
+            assert_eq!(summary.teardown_count, expected_teardowns);
+            assert_eq!(
+                summary.step_count
+                    + summary.fault_count
+                    + summary.checkpoint_count
+                    + summary.wakeup_count
+                    + summary.deadlock_count
+                    + summary.choice_count
+                    + summary.teardown_count,
+                recorded.events().len()
+            );
+
+            let full = recorded.render_timeline();
+            assert_eq!(full, recorded.render_timeline());
+            assert!(full.ends_with('\n'));
+            let expected_lines = 2 + recorded.events().len().max(1);
+            assert_eq!(full.lines().count(), expected_lines);
+
+            let limit = usize::from(input.preview_limit_raw % 9);
+            let preview = recorded.render_timeline_preview(limit);
+            assert_eq!(preview, recorded.render_timeline_preview(limit));
+            assert!(preview.ends_with('\n'));
+
+            if recorded.events().is_empty() {
+                assert_eq!(preview, full);
+            } else if limit >= recorded.events().len() {
+                assert_eq!(preview, full);
+                assert!(!preview.contains("... ("));
+            } else {
+                let omitted = recorded.events().len() - limit;
+                assert_eq!(preview.lines().count(), 2 + limit + 1);
+                assert!(preview.contains(&format!("... ({omitted} more event")));
+            }
+        });
+}
+
+fn clone_event_gen(ev: &TraceEventGen) -> TraceEventGen {
+    match ev {
+        TraceEventGen::Step {
+            worker_idx,
+            meta_mode,
+        } => TraceEventGen::Step {
+            worker_idx: *worker_idx,
+            meta_mode: *meta_mode,
+        },
+        TraceEventGen::Checkpoint {
+            worker_idx,
+            label_idx,
+        } => TraceEventGen::Checkpoint {
+            worker_idx: *worker_idx,
+            label_idx: *label_idx,
+        },
+        TraceEventGen::FaultInjected {
+            worker_idx,
+            site_idx,
+            kind,
+        } => TraceEventGen::FaultInjected {
+            worker_idx: *worker_idx,
+            site_idx: *site_idx,
+            kind: *kind,
+        },
+        TraceEventGen::WakeupObserved { worker_idx } => TraceEventGen::WakeupObserved {
+            worker_idx: *worker_idx,
+        },
+        TraceEventGen::DeadlockObserved {
+            worker_idx,
+            cycle_len_raw,
+        } => TraceEventGen::DeadlockObserved {
+            worker_idx: *worker_idx,
+            cycle_len_raw: *cycle_len_raw,
+        },
+        TraceEventGen::ChoiceMade {
+            worker_idx,
+            domain_raw,
+            value_raw,
+        } => TraceEventGen::ChoiceMade {
+            worker_idx: *worker_idx,
+            domain_raw: *domain_raw,
+            value_raw: *value_raw,
+        },
+        TraceEventGen::TeardownCompleted { worker_idx } => TraceEventGen::TeardownCompleted {
+            worker_idx: *worker_idx,
+        },
+    }
+}

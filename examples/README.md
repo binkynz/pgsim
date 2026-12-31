@@ -43,8 +43,8 @@ export RESET_SQL="TRUNCATE TABLE accounts; INSERT INTO accounts (id, balance) VA
 pgsim explore --setup-sql "$SETUP_SQL" --reset-sql "$RESET_SQL" --trace-out fail.trace -- \
   python3 examples/python/scenarios.py --scenario 01-lost-update --mode buggy
 
-# 2. Validate and inspect the redacted trace
-pgsim inspect fail.trace
+# 2. Validate and inspect the redacted trace (add --timeline for human-readable output)
+pgsim inspect --timeline fail.trace
 
 # 3. Shrink the failing trace via 4-stage ddmin
 pgsim shrink fail.trace --setup-sql "$SETUP_SQL" --reset-sql "$RESET_SQL" --trace-out min.trace -- \

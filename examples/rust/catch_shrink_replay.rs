@@ -8,7 +8,7 @@
 
 use std::{fs, path::PathBuf, process};
 
-use pgsim::{BoxResult, core::trace::TraceEvent, prelude::*, trace_io};
+use pgsim::{BoxResult, prelude::*, trace_io};
 
 const SEED: Seed = Seed(404);
 
@@ -146,26 +146,8 @@ async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
         )
         .into());
     }
-    let steps = trace
-        .events()
-        .iter()
-        .filter(|event| matches!(event, TraceEvent::Step { .. }))
-        .count();
-    let checkpoints: Vec<&str> = trace
-        .events()
-        .iter()
-        .filter_map(|event| match event {
-            TraceEvent::Checkpoint { label, .. } => Some(label.as_str()),
-            _ => None,
-        })
-        .collect();
-    println!(
-        "     Inspect trace: seed={}, workers={:?}, faults={}, steps={}, checkpoints={checkpoints:?}",
-        trace.seed(),
-        trace.workers(),
-        trace.faults().len(),
-        steps
-    );
+    println!("     Timeline ({}):", trace_path.display());
+    print!("{}", trace.render_timeline());
 
     // Step 4: Replay bug in 1 shot without searching (`replay()` does not expose `.check(...)`,
     // so we inspect final database rows directly after the replay completes).
