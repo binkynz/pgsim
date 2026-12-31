@@ -58,21 +58,19 @@ pub struct RawFrame {
 }
 
 impl RawFrame {
-    /// Decodes one tagged PostgreSQL v3 frame from `src` with zero-copy slicing.
+    /// Validates the 5-byte tagged frame header in `src` without consuming or allocating bytes.
     ///
-    /// Validates the 4-byte length prefix (`>= 4`, `<= limits.max_frame_bytes`, and overflow-safe
-    /// `1 + length`) on just the 5-byte header before waiting for body bytes.
-    ///
-    /// Returns `Ok(None)` when `src` holds an incomplete but valid prefix.
+    /// Returns `Ok(Some(total_len))` when a complete frame (`1 + declared_length`) is buffered,
+    /// or `Ok(None)` when `src` holds an incomplete but valid prefix.
     ///
     /// # Errors
     ///
     /// Returns [`error::WireError::LengthTooSmall`], [`error::WireError::FrameTooLarge`], or
-    /// [`error::WireError::LengthOverflow`] when the header violates bounds.
-    pub fn decode(
-        src: &mut BytesMut,
+    /// [`error::WireError::LengthOverflow`] when the header violates `limits`.
+    pub fn peek_frame_len(
+        src: &[u8],
         limits: limits::FrameLimits,
-    ) -> Result<Option<Self>, error::WireError> {
+    ) -> Result<Option<usize>, error::WireError> {
         if src.len() < TAGGED_HEADER_LEN {
             return Ok(None);
         }
@@ -96,6 +94,28 @@ impl RawFrame {
         if src.len() < total_len {
             return Ok(None);
         }
+
+        Ok(Some(total_len))
+    }
+
+    /// Decodes one tagged PostgreSQL v3 frame from `src` with zero-copy slicing.
+    ///
+    /// Validates the 4-byte length prefix (`>= 4`, `<= limits.max_frame_bytes`, and overflow-safe
+    /// `1 + length`) on just the 5-byte header before waiting for body bytes.
+    ///
+    /// Returns `Ok(None)` when `src` holds an incomplete but valid prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::WireError::LengthTooSmall`], [`error::WireError::FrameTooLarge`], or
+    /// [`error::WireError::LengthOverflow`] when the header violates bounds.
+    pub fn decode(
+        src: &mut BytesMut,
+        limits: limits::FrameLimits,
+    ) -> Result<Option<Self>, error::WireError> {
+        let Some(total_len) = Self::peek_frame_len(src, limits)? else {
+            return Ok(None);
+        };
 
         let raw = take_frozen(src, total_len);
 
@@ -426,21 +446,23 @@ pub struct StartupPacket {
 }
 
 impl StartupPacket {
-    /// Decodes one untagged startup-phase frame from `src` without allocating before header checks.
+    /// Validates the untagged startup header in `src` without consuming or allocating bytes.
     ///
     /// Checks for PostgreSQL 17+ direct TLS (`0x16`) before reading the 4-byte length prefix so a
     /// `ClientHello` is rejected immediately without waiting for more bytes.
     ///
-    /// Returns `Ok(None)` when `src` holds an incomplete but valid prefix.
+    /// Returns `Ok(Some(len))` when a complete startup packet is buffered, or `Ok(None)` when
+    /// `src` holds an incomplete but valid prefix.
     ///
     /// # Errors
     ///
-    /// Returns [`error::WireError`] if direct TLS is detected, the declared length violates
-    /// bounds, the startup code is unsupported, or parameter pairs are malformed or non-UTF-8.
-    pub fn decode(
-        src: &mut BytesMut,
+    /// Returns [`error::WireError::DirectTlsUnsupported`], [`error::WireError::LengthTooSmall`],
+    /// [`error::WireError::FrameTooLarge`], [`error::WireError::InvalidStartupFrame`], or
+    /// [`error::WireError::LengthOverflow`] when the header violates bounds.
+    pub fn peek_packet_len(
+        src: &[u8],
         limits: limits::FrameLimits,
-    ) -> Result<Option<Self>, error::WireError> {
+    ) -> Result<Option<usize>, error::WireError> {
         if src.is_empty() {
             return Ok(None);
         }
@@ -476,6 +498,28 @@ impl StartupPacket {
         if src.len() < len_usize {
             return Ok(None);
         }
+
+        Ok(Some(len_usize))
+    }
+
+    /// Decodes one untagged startup-phase frame from `src` without allocating before header checks.
+    ///
+    /// Checks for PostgreSQL 17+ direct TLS (`0x16`) before reading the 4-byte length prefix so a
+    /// `ClientHello` is rejected immediately without waiting for more bytes.
+    ///
+    /// Returns `Ok(None)` when `src` holds an incomplete but valid prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::WireError`] if direct TLS is detected, the declared length violates
+    /// bounds, the startup code is unsupported, or parameter pairs are malformed or non-UTF-8.
+    pub fn decode(
+        src: &mut BytesMut,
+        limits: limits::FrameLimits,
+    ) -> Result<Option<Self>, error::WireError> {
+        let Some(len_usize) = Self::peek_packet_len(src, limits)? else {
+            return Ok(None);
+        };
 
         let code = u32::from_be_bytes([src[4], src[5], src[6], src[7]]);
         match code {
@@ -691,5 +735,96 @@ impl wire::Encode for StartupMessage {
                 w.put_u8(0);
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type PeekCase<'a> = (&'a [u8], Result<Option<usize>, error::WireError>);
+
+    #[test]
+    fn peek_frame_len_matches_decode_across_boundaries() {
+        let lim = limits::FrameLimits::new(
+            limits::MaxFrameBytes::new(16).unwrap(),
+            limits::MaxPipelineDepth::DEFAULT,
+        );
+
+        let cases: &[PeekCase<'_>] = &[
+            (&[], Ok(None)),
+            (&[b'Q', 0, 0, 0], Ok(None)),
+            (
+                &[b'Q', 0, 0, 0, 3],
+                Err(error::WireError::LengthTooSmall { length: 3 }),
+            ),
+            (&[b'Q', 0, 0, 0, 4], Ok(Some(5))),
+            (&[b'Q', 0, 0, 0, 5], Ok(None)),
+            (&[b'Q', 0, 0, 0, 5, 0], Ok(Some(6))),
+            (
+                &[b'Q', 0, 0, 0, 17],
+                Err(error::WireError::FrameTooLarge {
+                    length: 17,
+                    limit: 16,
+                }),
+            ),
+        ];
+
+        for &(bytes, ref expected) in cases {
+            assert_eq!(RawFrame::peek_frame_len(bytes, lim), *expected);
+            let mut buf = BytesMut::from(bytes);
+            let decoded = RawFrame::decode(&mut buf, lim);
+            match expected {
+                Ok(Some(len)) => assert_eq!(decoded.unwrap().unwrap().as_wire_bytes().len(), *len),
+                Ok(None) => assert_eq!(decoded, Ok(None)),
+                Err(err) => assert_eq!(decoded, Err(err.clone())),
+            }
+        }
+    }
+
+    #[test]
+    fn peek_packet_len_matches_decode_across_boundaries() {
+        let lim = limits::FrameLimits::new(
+            limits::MaxFrameBytes::new(16).unwrap(),
+            limits::MaxPipelineDepth::DEFAULT,
+        );
+
+        let ssl_req = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+        let cases: &[PeekCase<'_>] = &[
+            (&[], Ok(None)),
+            (
+                &[DIRECT_TLS_CLIENT_HELLO_BYTE],
+                Err(error::WireError::DirectTlsUnsupported),
+            ),
+            (&[0, 0, 0], Ok(None)),
+            (
+                &[0, 0, 0, 3],
+                Err(error::WireError::LengthTooSmall { length: 3 }),
+            ),
+            (
+                &[0, 0, 0, 7],
+                Err(error::WireError::InvalidStartupFrame { code: 0, length: 7 }),
+            ),
+            (
+                &[0, 0, 0, 17],
+                Err(error::WireError::FrameTooLarge {
+                    length: 17,
+                    limit: 16,
+                }),
+            ),
+            (&[0, 0, 0, 8], Ok(None)),
+            (&ssl_req, Ok(Some(8))),
+        ];
+
+        for &(bytes, ref expected) in cases {
+            assert_eq!(StartupPacket::peek_packet_len(bytes, lim), *expected);
+            let mut buf = BytesMut::from(bytes);
+            let decoded = StartupPacket::decode(&mut buf, lim);
+            match expected {
+                Ok(Some(len)) => assert_eq!(decoded.unwrap().unwrap().as_wire_bytes().len(), *len),
+                Ok(None) => assert_eq!(decoded, Ok(None)),
+                Err(err) => assert_eq!(decoded, Err(err.clone())),
+            }
+        }
     }
 }

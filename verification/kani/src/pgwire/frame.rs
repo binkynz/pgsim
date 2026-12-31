@@ -1,26 +1,15 @@
-use bytes::BytesMut;
 use pgwire_core::{error, frame, limits};
 
-#[kani::proof]
-#[kani::unwind(6)]
-fn verify_raw_frame_decode_bounds() {
-    let tag: u8 = kani::any();
-    let length: u32 = kani::any();
-    let max_bytes_raw: u16 = kani::any();
-    let max_bytes = usize::from(max_bytes_raw);
-    kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
-
+fn check_raw_frame_header(tag: u8, length: u32, max_bytes: usize) {
     let Ok(max_frame_bytes) = limits::MaxFrameBytes::new(max_bytes) else {
         return;
     };
 
     let lim = limits::FrameLimits::new(max_frame_bytes, limits::MaxPipelineDepth::DEFAULT);
-
     let len_bytes = length.to_be_bytes();
     let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
-    let mut src = BytesMut::from(&header[..]);
 
-    let res = frame::RawFrame::decode(&mut src, lim);
+    let res = frame::RawFrame::peek_frame_len(&header, lim);
 
     if (length as usize) < limits::MIN_FRAME_BYTES {
         assert_eq!(res, Err(error::WireError::LengthTooSmall { length }));
@@ -35,38 +24,19 @@ fn verify_raw_frame_decode_bounds() {
     } else if (length as usize) > limits::MIN_FRAME_BYTES {
         assert_eq!(res, Ok(None));
     } else {
-        assert!(matches!(
-            res,
-            Ok(Some(ref raw))
-                if raw.tag() == tag
-                    && raw.payload().is_empty()
-                    && raw.as_wire_bytes()
-                        == [tag, 0, 0, 0, limits::MIN_FRAME_BYTES as u8]
-        ));
+        assert_eq!(res, Ok(Some(frame::TAGGED_HEADER_LEN)));
     }
 }
 
-#[kani::proof]
-#[kani::unwind(6)]
-fn verify_startup_packet_direct_tls_and_bounds() {
-    let b0: u8 = kani::any();
-    let b1: u8 = kani::any();
-    let b2: u8 = kani::any();
-    let b3: u8 = kani::any();
-    let max_bytes_raw: u16 = kani::any();
-    let max_bytes = usize::from(max_bytes_raw);
-    kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
-
+fn check_startup_header(b0: u8, b1: u8, b2: u8, b3: u8, max_bytes: usize) {
     let Ok(max_frame_bytes) = limits::MaxFrameBytes::new(max_bytes) else {
         return;
     };
 
     let lim = limits::FrameLimits::new(max_frame_bytes, limits::MaxPipelineDepth::DEFAULT);
-
     let header = [b0, b1, b2, b3];
-    let mut src = BytesMut::from(&header[..]);
 
-    let res = frame::StartupPacket::decode(&mut src, lim);
+    let res = frame::StartupPacket::peek_packet_len(&header, lim);
 
     if b0 == frame::DIRECT_TLS_CLIENT_HELLO_BYTE {
         assert_eq!(res, Err(error::WireError::DirectTlsUnsupported));
@@ -95,5 +65,49 @@ fn verify_startup_packet_direct_tls_and_bounds() {
         );
     } else {
         assert_eq!(res, Ok(None));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_raw_frame_decode_bounds() {
+    let tag: u8 = kani::any();
+    let length: u32 = kani::any();
+    let max_bytes_raw: u16 = kani::any();
+    let max_bytes = usize::from(max_bytes_raw);
+    kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
+
+    check_raw_frame_header(tag, length, max_bytes);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_startup_packet_direct_tls_and_bounds() {
+    let b0: u8 = kani::any();
+    let b1: u8 = kani::any();
+    let b2: u8 = kani::any();
+    let b3: u8 = kani::any();
+    let max_bytes_raw: u16 = kani::any();
+    let max_bytes = usize::from(max_bytes_raw);
+    kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
+
+    check_startup_header(b0, b1, b2, b3, max_bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_bounds_smoke() {
+        for length in [0u32, 3, 4, 5, 16, 1025, u32::MAX] {
+            check_raw_frame_header(b'Q', length, 1024);
+            let [b0, b1, b2, b3] = length.to_be_bytes();
+            check_startup_header(b0, b1, b2, b3, 1024);
+        }
+
+        check_startup_header(frame::DIRECT_TLS_CLIENT_HELLO_BYTE, 0x03, 0x01, 0x00, 1024);
     }
 }

@@ -210,7 +210,10 @@ mod tests {
             core_shrink::ShrinkReport::not_reproduced(candidate, 11)
         };
 
-        shrink::ShrinkOutcome::new(status, report, Some(sample_trace(mode, 25)))
+        let trace = matches!(status, shrink::ReproductionStatus::Reproduced)
+            .then(|| sample_trace(mode, 25));
+
+        shrink::ShrinkOutcome::new(status, report, trace)
     }
 
     #[test]
@@ -311,7 +314,7 @@ mod tests {
                 site_index: ids::SiteIndex(2),
                 kind: fault::FaultKind::AmbiguousCommit,
             },
-            outcome: Box::new(outcome),
+            outcome: Box::new(outcome.clone()),
             reason: "duplicate charge".to_owned(),
             faults_tested: 4,
             shrunk: Some(Box::new(sample_shrunk(
@@ -322,11 +325,32 @@ mod tests {
         };
         let single_report = single.format_failure_report();
         assert!(single_report.contains("sweep failed: duplicate charge"));
-        assert!(single_report.contains("initial_fault=w1:2:ambiguous_commit"));
+        assert!(single_report.contains("fault=w1:2:ambiguous_commit"));
         assert!(single_report.contains("faults_tested=4"));
-        assert!(single_report.contains("initial_seed=1"));
+        assert!(single_report.contains("seed=1"));
         assert!(single_report.contains("shrink: not reproduced (11 evals)"));
         assert!(single_report.contains("pgsim inspect --timeline /tmp/fail.trace"));
+
+        let shrunk_single = sweep::SweepOutcome::FailureFound {
+            fault: fault::ScheduledFault {
+                worker: ids::WorkerId(1),
+                site_index: ids::SiteIndex(2),
+                kind: fault::FaultKind::AmbiguousCommit,
+            },
+            outcome: Box::new(outcome),
+            reason: "duplicate charge".to_owned(),
+            faults_tested: 4,
+            shrunk: Some(Box::new(sample_shrunk(
+                policy::ExplorationMode::ExhaustiveFaults,
+                shrink::ReproductionStatus::Reproduced,
+            ))),
+            trace_path: Some(PathBuf::from("/tmp/fail.trace")),
+        };
+        let shrunk_report = shrunk_single.format_failure_report();
+        assert!(shrunk_report.contains("sweep failed: duplicate charge"));
+        assert!(shrunk_report.contains("initial_fault=w1:2:ambiguous_commit"));
+        assert!(shrunk_report.contains("initial_seed=1"));
+        assert!(shrunk_report.contains("shrink: 3 -> 2 ("));
     }
 
     #[test]

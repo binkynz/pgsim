@@ -1,6 +1,6 @@
 #[cfg(any(kani, test))]
 mod cancel;
-#[cfg(kani)]
+#[cfg(any(kani, test))]
 mod frame;
 #[cfg(any(kani, test))]
 mod session;
