@@ -2,7 +2,7 @@
 
 Zero-zombie ephemeral PostgreSQL fixture for Rust integration tests.
 
-Each test gets its own isolated database without leaking background Postgres processes or orphaned databases—even when a test panics or exits abruptly.
+Each test gets its own isolated database without leaking background Postgres processes or orphaned databases, even when a test panics or exits abruptly.
 
 ## How It Works
 

@@ -4,7 +4,7 @@ Runnable PostgreSQL concurrency, fault-recovery, virtual-clock, and external-eff
 
 ## Rust Examples (`examples/rust/`)
 
-Each example starts its own isolated PostgreSQL instance via `pgsim-testdb`—no manual database setup required:
+Each example starts its own isolated PostgreSQL instance via `pgsim-testdb`. No manual database setup required:
 
 | Example | What it shows |
 | --- | --- |

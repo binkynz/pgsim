@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.0] - 2026-12-31
 
-Initial public release of `pgsim` — deterministic simulation testing for applications backed by real PostgreSQL.
+Initial public release of `pgsim`: deterministic simulation testing for applications backed by real PostgreSQL.
 
 ### Added
 

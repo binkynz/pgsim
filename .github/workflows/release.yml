@@ -235,7 +235,7 @@ jobs:
           python3 -m build ./sdks/python --outdir dist/python
           ls -la dist/python
       - name: Publish to PyPI via Trusted Publishing
-        if: ${{ needs.verify.outputs.dry_run != 'true' }}
+        if: ${{ needs.verify.outputs.dry_run != 'true' && vars.PYPI_PUBLISH_ENABLED == 'true' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/python/
@@ -306,6 +306,13 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "NPM_TOKEN secret is not configured; running npm pack --dry-run and skipping npm publish."
+            for dir in dist/npm/cli-* sdks/typescript; do
+              (cd "${dir}" && npm pack --dry-run)
+            done
+            exit 0
+          fi
           for dir in dist/npm/cli-*; do
             (cd "${dir}" && npm publish --provenance --access public)
           done

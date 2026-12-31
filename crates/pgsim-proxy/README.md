@@ -2,7 +2,7 @@
 
 Tokio proxy connecting standard PostgreSQL drivers to a real PostgreSQL server under `pgsim-core` control.
 
-`pgsim-proxy` sits between your test workers and PostgreSQL, turning ordinary wire traffic into observable, schedulable simulation steps—no patched database or custom driver required.
+`pgsim-proxy` sits between your test workers and PostgreSQL, turning ordinary wire traffic into observable, schedulable simulation steps. No patched database or custom driver required.
 
 ## What It Does
 

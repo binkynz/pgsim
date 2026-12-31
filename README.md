@@ -1,6 +1,11 @@
 # pgsim
 
-Deterministic simulation testing for applications backed by **real PostgreSQL**—not a mock or in-memory substitute.
+[![CI](https://github.com/binkynz/pgsim/actions/workflows/ci.yml/badge.svg)](https://github.com/binkynz/pgsim/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/pgsim.svg)](https://crates.io/crates/pgsim)
+[![docs.rs](https://docs.rs/pgsim/badge.svg)](https://docs.rs/pgsim)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
+Deterministic simulation testing for applications backed by **real PostgreSQL**, not a mock or in-memory substitute.
 
 ```text
 Your App / Tests  <──>  pgsim Proxy  <──>  Real PostgreSQL
@@ -36,6 +41,12 @@ cargo run -p pgsim-examples --example catch_shrink_replay
 ```
 
 ## Quickstart (Rust)
+
+```sh
+cargo add --dev pgsim
+# Standalone CLI (for Python, TypeScript, Go, or CI):
+cargo install pgsim-cli
+```
 
 ```rust,no_run
 use pgsim::prelude::*;
@@ -110,3 +121,7 @@ cargo test --workspace --all-features
 - Core protocol and scheduler invariants are checked with Kani (`verification/kani`), Stateright (`verification/stateright`), and a PostgreSQL 16–18 CI matrix.
 - Wire contracts, JSON Schemas, and golden test vectors live in [spec/README.md](spec/README.md) ([spec/protocol.md](spec/protocol.md)).
 - See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [AGENTS.md](AGENTS.md).
+
+## License
+
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

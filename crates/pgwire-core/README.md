@@ -2,7 +2,7 @@
 
 Sans-IO PostgreSQL v3.0/v3.2 wire-protocol codec and session state tracker.
 
-`pgsim` needs to know where queries start and finish, whether a connection is inside a transaction, and when a `COMMIT` completes—all from raw bytes on the wire. `pgwire-core` parses message envelopes and tracks session state cleanly so the proxy can intercept traffic without doing I/O or decoding every application row value.
+`pgsim` needs to know where queries start and finish, whether a connection is inside a transaction, and when a `COMMIT` completes, all from raw bytes on the wire. `pgwire-core` parses message envelopes and tracks session state cleanly so the proxy can intercept traffic without doing I/O or decoding every application row value.
 
 ## Guarantees & Boundaries
 
