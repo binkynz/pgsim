@@ -10,9 +10,10 @@ fn begin_session(
 ) -> Option<(session::Session, limits::FrameLimits)> {
     let depth_cap = limits::MaxPipelineDepth::new(max_depth).ok()?;
     let lim = limits::FrameLimits::new(limits::MaxFrameBytes::DEFAULT, depth_cap);
-    let startup_msg = frame::StartupMessage::new(proto, Vec::<(&str, &str)>::new());
-    let encoded = wire::Encode::encode_to_bytes(&startup_msg, lim).ok()?;
-    let mut buf = BytesMut::from(encoded.as_ref());
+    let code = proto.code().to_be_bytes();
+    let raw = [0, 0, 0, 9, code[0], code[1], code[2], code[3], 0];
+    let mut buf = BytesMut::with_capacity(raw.len());
+    buf.extend_from_slice(&raw);
     let packet = handshake::Handshake::new(lim).decode(&mut buf).ok()??;
     let handshake::HandshakeStep::Authenticate(auth) =
         handshake::Handshake::new(lim).step(&packet).ok()?

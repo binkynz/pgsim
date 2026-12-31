@@ -4,20 +4,37 @@ use pgsim_core::{error, fault};
 
 const ALL_BITS: u8 = 0x7f;
 
+const fn kind_index(kind: fault::FaultKind) -> usize {
+    match kind {
+        fault::FaultKind::AmbiguousCommit => 0,
+        fault::FaultKind::SerializationFailure => 1,
+        fault::FaultKind::DeadlockDetected => 2,
+        fault::FaultKind::LockNotAvailable => 3,
+        fault::FaultKind::StatementTimeout => 4,
+        fault::FaultKind::ReadOnlyTransaction => 5,
+        fault::FaultKind::Disconnect => 6,
+        _ => unreachable!(),
+    }
+}
+
 fn fault_set_from_mask(mask: u8) -> Option<fault::FaultSet> {
     let masked = mask & ALL_BITS;
     if masked == 0 {
         return None;
     }
 
-    let kinds = fault::FaultKind::ALL
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(idx, _)| (masked & (1u8 << idx)) != 0)
-        .map(|(_, kind)| kind);
+    let mut acc: Option<fault::FaultSet> = None;
 
-    fault::FaultSet::try_from_iter(kinds).ok()
+    for (idx, &kind) in fault::FaultKind::ALL.iter().enumerate() {
+        if (masked & (1u8 << idx)) != 0 {
+            acc = match acc {
+                Some(set) => Some(set | kind),
+                None => Some(fault::FaultSet::only(kind)),
+            };
+        }
+    }
+
+    acc
 }
 
 fn check_fault_set_invariants(a_raw: u8, b_raw: u8, c_raw: u8) {
@@ -48,12 +65,12 @@ fn check_fault_set_invariants(a_raw: u8, b_raw: u8, c_raw: u8) {
         assert!(kind.is_some());
         if let Some(k) = kind {
             assert!(a.contains(k));
-            let pos = fault::FaultKind::ALL.iter().position(|x| *x == k);
-            assert!(pos.is_some());
-            if let (Some(prev), Some(curr)) = (prev_pos, pos) {
-                assert!(prev < curr);
+            let pos = kind_index(k);
+            assert_eq!(fault::FaultKind::ALL[pos], k);
+            if let Some(prev) = prev_pos {
+                assert!(prev < pos);
             }
-            prev_pos = pos;
+            prev_pos = Some(pos);
         }
     }
 
@@ -71,6 +88,12 @@ fn check_fault_set_invariants(a_raw: u8, b_raw: u8, c_raw: u8) {
     // All 4 BitOr impls: FaultKind|FaultKind, FaultKind|FaultSet, FaultSet|FaultKind, FaultSet|FaultSet.
     let k1 = fault::FaultKind::ALL[usize::from(b_raw) % fault::FaultKind::ALL.len()];
     let k2 = fault::FaultKind::ALL[usize::from(c_raw) % fault::FaultKind::ALL.len()];
+
+    assert_eq!(
+        fault::FaultSet::try_from_iter([k1]),
+        Ok(fault::FaultSet::only(k1))
+    );
+    assert_eq!(fault::FaultSet::try_from_iter([k1, k2]), Ok(k1 | k2));
 
     assert_eq!(k1 | k2, k2 | k1);
     #[allow(clippy::eq_op)]

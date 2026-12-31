@@ -1,4 +1,4 @@
-#[cfg(kani)]
+#[cfg(any(kani, test))]
 mod cancel;
 #[cfg(kani)]
 mod frame;
