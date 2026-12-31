@@ -25,25 +25,23 @@ from ._runner_decode import (
     _require_str,
 )
 from ._runner_exec import (
-    _append_clock_args,
+    _ParsedClockConfig,
+    _ParsedTlsConfig,
     _append_common_tail,
     _append_external_fault_args,
-    _append_tls_args,
     _format_worker_arg,
     _parse_enum_sequence,
+    _parse_external_fault_specs,
     _parse_fingerprints,
     _parse_optional_attribution,
     _parse_optional_fault_policy,
     _run_cli_json,
     _start_cli_command,
-    _validate_clock_args,
-    _validate_external_fault_specs,
     _validate_extra_args,
     _validate_int_bound,
     _validate_optional_sql,
     _validate_optional_trace_out,
     _validate_timeout_arg,
-    _validate_tls_args,
     _validate_trace_path,
 )
 from .errors import SidecarProtocolError
@@ -198,15 +196,15 @@ def explore(
         ExploreDivergence.coerce(divergence).value if divergence is not None else None
     )
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
     _validate_optional_sql("setup_sql", setup_sql)
     _validate_optional_sql("reset_sql", reset_sql)
 
@@ -229,17 +227,9 @@ def explore(
         cmd.extend(["--divergence", parsed_divergence])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     if auto_shrink:
         cmd.append("--auto-shrink")
     if validated_trace_out is not None:
@@ -358,8 +348,8 @@ def sweep(
     _validate_int_bound("max_faults", max_faults, minimum=0)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
@@ -369,7 +359,7 @@ def sweep(
         SamplingStrategy.coerce(sampling).value if sampling is not None else None
     )
     worker_tokens = [_format_worker_arg(worker) for worker in workers]
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("sweep", upstream=upstream, binary=binary)
@@ -391,17 +381,9 @@ def sweep(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     if parsed_sampling is not None:
         cmd.extend(["--sampling", parsed_sampling])
     if include_tx_control:
@@ -531,8 +513,8 @@ def fuzz(
     parsed_fault_kinds = _parse_enum_sequence("fault_kinds", fault_kinds, FaultKind)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
@@ -542,7 +524,7 @@ def fuzz(
         "max_preemptions", max_preemptions, minimum=0, maximum=MAX_WORKER_ID
     )
     _validate_int_bound("yield_budget", yield_budget, minimum=1)
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("fuzz", upstream=upstream, binary=binary)
@@ -560,17 +542,9 @@ def fuzz(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     if max_preemptions is not None:
         cmd.extend(["--max-preemptions", str(max_preemptions)])
     if yield_budget is not None:
@@ -688,15 +662,15 @@ def shrink(
     _validate_int_bound("yield_budget", yield_budget, minimum=1)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("shrink", upstream=upstream, binary=binary)
     if yield_budget is not None:
@@ -705,17 +679,9 @@ def shrink(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -820,15 +786,15 @@ def replay(
     )
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
         client_tls_key=client_tls_key,
     )
     validated_trace_out = _validate_optional_trace_out(trace_out)
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
     if parsed_divergence is not None:
@@ -837,17 +803,9 @@ def replay(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -978,8 +936,8 @@ def verify(
     _validate_bool_flag("fail_fast", fail_fast)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
-    _validate_clock_args(clock_initial_us, clock_step_us)
-    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+    parsed_clock = _ParsedClockConfig.parse(clock_initial_us, clock_step_us)
+    parsed_tls = _ParsedTlsConfig.parse(
         upstream_tls=upstream_tls,
         upstream_ca_cert=upstream_ca_cert,
         client_tls_cert=client_tls_cert,
@@ -988,24 +946,16 @@ def verify(
     parsed_divergence = (
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
-    validated_external_faults = _validate_external_fault_specs(external_faults)
+    parsed_external_faults = _parse_external_fault_specs(external_faults)
 
     cmd = _start_cli_command("verify", upstream=upstream, binary=binary)
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
-    _append_clock_args(
-        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
-    )
-    _append_tls_args(
-        cmd,
-        upstream_tls=parsed_tls,
-        upstream_ca_cert=ca_cert,
-        client_tls_cert=client_cert,
-        client_tls_key=client_key,
-    )
-    _append_external_fault_args(cmd, validated_external_faults)
+    parsed_clock.append_args(cmd)
+    parsed_tls.append_args(cmd)
+    _append_external_fault_args(cmd, parsed_external_faults)
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])
     if fail_fast:

@@ -230,9 +230,18 @@ impl<'a> ScenarioReplaySuite<'a> {
         entry: &suite::TraceSuiteEntry,
         invariant: &E,
     ) -> Result<Option<suite::TraceFailureKind>, error::SimError> {
+        let selected_workers = match super::SelectedReplayWorkers::parse(
+            entry.trace().workers(),
+            &self.scenario.workers,
+        ) {
+            Ok(workers) => workers,
+            Err(err) => return Ok(Some(suite::classify_sim_error(&err))),
+        };
+
         match replay::execute_without_setup(
             self.scenario,
             entry.trace(),
+            selected_workers,
             self.divergence,
             self.worker_errors,
         )

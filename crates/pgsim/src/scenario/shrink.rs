@@ -59,7 +59,7 @@ impl<'a> ScenarioShrink<'a> {
         Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
         InvFut: Future<Output = check::CheckResult> + Send,
     {
-        super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
+        super::SelectedReplayWorkers::parse(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
         let evaluator = self.scenario.check_evaluator(self.worker_errors, invariant);
@@ -242,12 +242,13 @@ async fn run_shrink_candidate(
         build_shrink_policy_and_plan(seed, shrink_ctx, schedule_mode, candidate);
     let oracle = choice::SparseChoices::new(candidate.choices());
     let workers: Vec<ids::WorkerId> = candidate.workers().iter().copied().collect();
+    let selected_workers = super::SelectedReplayWorkers::parse(&workers, &scenario.workers)?;
 
     scenario
-        .builder_for_workers_with_clock(
+        .builder_for_selected_workers_with_clock(
             seed,
             shrink_ctx.lock_observation,
-            Some(&workers),
+            selected_workers,
             shrink_ctx.pct_options,
             shrink_ctx.clock,
         )

@@ -3,8 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[allow(dead_code)]
-#[path = "../../src/output.rs"]
-mod output;
+#[path = "../../src"]
+mod cli_src {
+    pub(crate) mod output;
+}
+use cli_src::output;
 
 mod diff;
 mod doctor;

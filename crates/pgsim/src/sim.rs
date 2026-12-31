@@ -29,6 +29,35 @@ type WorkerFactory = Box<dyn FnOnce(worker::WorkerHandle) -> WorkerFuture + Send
 /// Per-worker join task output returned when a worker future finishes without panicking.
 type WorkerTaskOutput = (ids::WorkerId, Result<(), String>);
 
+/// Proof-carrying non-empty worker list with unique [`ids::WorkerId`]s.
+struct ValidatedWorkers(Vec<(ids::WorkerId, WorkerFactory)>);
+
+impl ValidatedWorkers {
+    fn parse(workers: Vec<(ids::WorkerId, WorkerFactory)>) -> Result<Self, error::SimError> {
+        if workers.is_empty() {
+            return Err(error::SimError::NoWorkersRegistered);
+        }
+
+        let mut seen = BTreeSet::new();
+
+        for (id, _) in &workers {
+            if !seen.insert(*id) {
+                return Err(error::SimError::DuplicateWorker(*id));
+            }
+        }
+
+        Ok(Self(workers))
+    }
+
+    fn ids(&self) -> Vec<ids::WorkerId> {
+        self.0.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn into_inner(self) -> Vec<(ids::WorkerId, WorkerFactory)> {
+        self.0
+    }
+}
+
 /// Per-worker completion outcome captured at the end of a simulation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -517,9 +546,12 @@ where
     /// Runs the simulation and returns [`SimRunOutput<P>`] so the owned scheduling policy `P` is
     /// recovered even when the run stops early with `SleepSetPruned` or `ScheduleDiverged`.
     pub async fn run_with_policy(self) -> SimRunOutput<P> {
-        if let Err(err) = Self::validate_workers(&self.workers) {
-            return SimRunOutput::failed_before_start(err);
-        }
+        let workers = match ValidatedWorkers::parse(self.workers) {
+            Ok(workers) => workers,
+            Err(err) => {
+                return SimRunOutput::failed_before_start(err);
+            }
+        };
 
         let proxy_cfg = self.config.to_proxy_config();
         let mut options = runtime::RuntimeOptions::new(self.config.seed, self.config.mode);
@@ -554,7 +586,7 @@ where
 
         Self::drive_running(
             running,
-            self.workers,
+            workers,
             self.config.proxy.upstream,
             self.config.isolation_override,
             self.config.proxy.clock,
@@ -564,7 +596,7 @@ where
 
     async fn drive_running(
         running: runtime::ProxyRuntime<P>,
-        workers: Vec<(ids::WorkerId, WorkerFactory)>,
+        workers: ValidatedWorkers,
         upstream: proxy_config::UpstreamEndpoint,
         isolation_override: Option<fault::IsolationLevel>,
         clock_policy: clock::ClockPolicy,
@@ -574,7 +606,7 @@ where
         let doctor = running.doctor().clone();
         let effective_isolation = isolation_override.unwrap_or(doctor.detected_isolation);
 
-        let worker_ids: Vec<ids::WorkerId> = workers.iter().map(|(id, _)| *id).collect();
+        let worker_ids = workers.ids();
         if let Err(err) = Self::register_workers(&handle, &worker_ids).await {
             return match running.abort_and_join_output().await {
                 Some(out) => SimRunOutput::failed_with_policy(err, out.policy),
@@ -642,23 +674,8 @@ where
         SimRunOutput::failed_with_policy(selected_err, out.policy)
     }
 
-    fn validate_workers(workers: &[(ids::WorkerId, WorkerFactory)]) -> Result<(), error::SimError> {
-        if workers.is_empty() {
-            return Err(error::SimError::NoWorkersRegistered);
-        }
-
-        let mut seen = BTreeSet::new();
-        for (id, _) in workers {
-            if !seen.insert(*id) {
-                return Err(error::SimError::DuplicateWorker(*id));
-            }
-        }
-
-        Ok(())
-    }
-
     fn spawn_workers(
-        workers: Vec<(ids::WorkerId, WorkerFactory)>,
+        workers: ValidatedWorkers,
         upstream: &proxy_config::UpstreamEndpoint,
         proxy_addr: SocketAddr,
         handle: &broker::BrokerHandle,
@@ -670,7 +687,7 @@ where
         let mut worker_tasks = JoinSet::new();
         let mut task_workers = BTreeMap::new();
 
-        for (id, factory) in workers {
+        for (id, factory) in workers.into_inner() {
             let worker_handle = worker::WorkerHandle::new(
                 id,
                 upstream.clone(),

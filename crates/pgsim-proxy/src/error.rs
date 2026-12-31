@@ -111,6 +111,47 @@ impl fmt::Display for ListenerKind {
     }
 }
 
+/// Proxy-side handshake, TLS upgrade, or authentication invariant violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HandshakeViolation {
+    /// Unexpected handshake step outcome for a startup packet.
+    UnexpectedStartupStep,
+    /// TLS upgrade requested without a terminating server TLS configuration.
+    UpgradeTls,
+    /// Client pipelined bytes prior to completing the TLS upgrade.
+    PipelinedBytesBeforeTls,
+    /// Attempted nested TLS upgrade on an already-upgraded client stream.
+    NestedTlsUpgrade,
+    /// Upstream sent unexpected bytes prior to completing the TLS upgrade.
+    UnexpectedUpstreamBytesBeforeTls,
+    /// Attempted nested TLS upgrade on an already-upgraded upstream stream.
+    NestedUpstreamTlsUpgrade,
+    /// Unexpected backend authentication step outcome variant.
+    AuthStepOutcome,
+    /// Unexpected frontend authentication step outcome variant.
+    AuthFrontendStepOutcome,
+}
+
+impl fmt::Display for HandshakeViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::UnexpectedStartupStep => "unexpected handshake step for startup packet",
+            Self::UpgradeTls => "TLS upgrade requested without terminating server TLS config",
+            Self::PipelinedBytesBeforeTls => "client pipelined bytes before TLS upgrade",
+            Self::NestedTlsUpgrade => "nested TLS upgrade on client stream",
+            Self::UnexpectedUpstreamBytesBeforeTls => {
+                "unexpected upstream bytes before TLS upgrade"
+            }
+            Self::NestedUpstreamTlsUpgrade => "nested TLS upgrade on upstream stream",
+            Self::AuthStepOutcome => "unexpected backend authentication step outcome",
+            Self::AuthFrontendStepOutcome => "unexpected frontend authentication step outcome",
+        };
+
+        f.write_str(label)
+    }
+}
+
 /// Focused error type for Control RPC NDJSON framing, timeouts, version negotiation, and JSON
 /// codec failures.
 #[derive(Debug, Error)]
@@ -214,6 +255,9 @@ pub enum ProxyError {
     /// Wire framing or protocol validation failed.
     #[error(transparent)]
     Wire(#[from] pgwire_core::error::WireError),
+    /// Proxy-side handshake, TLS upgrade, or authentication invariant violation.
+    #[error("handshake protocol violation: {0}")]
+    HandshakeViolation(HandshakeViolation),
     /// TLS configuration or handshake failed.
     #[error(transparent)]
     Tls(#[from] crate::tls::TlsError),
@@ -407,6 +451,7 @@ impl ProxyError {
             },
             Self::UpstreamTlsRefused => Self::UpstreamTlsRefused,
             Self::ChannelBindingUnsupported => Self::ChannelBindingUnsupported,
+            Self::HandshakeViolation(v) => Self::HandshakeViolation(*v),
             Self::Io(_) | Self::Postgres(_) | Self::Wire(_) | Self::Tls(_) | Self::TaskJoin(_) => {
                 Self::Shared(Arc::clone(fatal))
             }

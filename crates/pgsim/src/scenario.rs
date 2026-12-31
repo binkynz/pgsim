@@ -518,11 +518,10 @@ impl Scenario<Ready> {
         )
     }
 
-    pub(super) fn builder_for_workers_with_clock(
+    fn base_builder(
         &self,
         seed: ids::Seed,
         lock_observation: proxy_config::LockObservationMode,
-        only_workers: Option<&[ids::WorkerId]>,
         pct_options: pct::PctOptions,
         clock_policy: clock::ClockPolicy,
     ) -> sim::SimBuilder<pct::Pct, fault::NoFaults> {
@@ -537,6 +536,19 @@ impl Scenario<Ready> {
             builder = builder.policy(seed, pct::Pct::new(pct_options.to_pct_config(seed)));
         }
 
+        builder
+    }
+
+    pub(super) fn builder_for_workers_with_clock(
+        &self,
+        seed: ids::Seed,
+        lock_observation: proxy_config::LockObservationMode,
+        only_workers: Option<&[ids::WorkerId]>,
+        pct_options: pct::PctOptions,
+        clock_policy: clock::ClockPolicy,
+    ) -> sim::SimBuilder<pct::Pct, fault::NoFaults> {
+        let mut builder = self.base_builder(seed, lock_observation, pct_options, clock_policy);
+
         for (id, factory) in &self.workers {
             if let Some(allowed) = only_workers
                 && !allowed.contains(id)
@@ -546,6 +558,23 @@ impl Scenario<Ready> {
 
             let cloned = Arc::clone(factory);
             builder = builder.worker(*id, move |handle| cloned(handle));
+        }
+
+        builder
+    }
+
+    pub(super) fn builder_for_selected_workers_with_clock(
+        &self,
+        seed: ids::Seed,
+        lock_observation: proxy_config::LockObservationMode,
+        selected_workers: SelectedReplayWorkers,
+        pct_options: pct::PctOptions,
+        clock_policy: clock::ClockPolicy,
+    ) -> sim::SimBuilder<pct::Pct, fault::NoFaults> {
+        let mut builder = self.base_builder(seed, lock_observation, pct_options, clock_policy);
+
+        for (id, factory) in selected_workers.into_vec() {
+            builder = builder.worker(id, move |handle| factory(handle));
         }
 
         builder
@@ -568,25 +597,47 @@ impl Scenario<Ready> {
     }
 }
 
-/// Validates that every worker ID recorded in a trace is registered on a [`Scenario`].
-///
-/// # Errors
-///
-/// Returns [`error::SimError::Core`] with [`core_error::CoreError::UnknownWorker`] for the first
-/// missing worker ID.
-pub(super) fn validate_replay_workers(
-    recorded: &[ids::WorkerId],
-    registered: &[(ids::WorkerId, SharedWorkerFactory)],
-) -> Result<(), error::SimError> {
-    let available: BTreeSet<ids::WorkerId> = registered.iter().map(|(id, _)| *id).collect();
+/// Proof-carrying replay worker subset in exact registered scenario order.
+pub(super) struct SelectedReplayWorkers(Vec<(ids::WorkerId, SharedWorkerFactory)>);
 
-    if let Some(&missing) = recorded.iter().find(|id| !available.contains(id)) {
-        return Err(error::SimError::Core(core_error::CoreError::UnknownWorker(
-            missing,
-        )));
+impl SelectedReplayWorkers {
+    /// Validates that every worker ID recorded in a trace is registered on a [`Scenario`] and
+    /// selects the matching worker factories in registered order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Core`] with [`core_error::CoreError::UnknownWorker`] for the
+    /// first missing worker ID.
+    pub(super) fn parse(
+        recorded: &[ids::WorkerId],
+        registered: &[(ids::WorkerId, SharedWorkerFactory)],
+    ) -> Result<Self, error::SimError> {
+        let available: BTreeSet<ids::WorkerId> = registered.iter().map(|(id, _)| *id).collect();
+
+        if let Some(&missing) = recorded.iter().find(|id| !available.contains(id)) {
+            return Err(error::SimError::Core(core_error::CoreError::UnknownWorker(
+                missing,
+            )));
+        }
+
+        let wanted: BTreeSet<ids::WorkerId> = recorded.iter().copied().collect();
+        let selected = registered
+            .iter()
+            .filter(|(id, _)| wanted.contains(id))
+            .map(|(id, factory)| (*id, Arc::clone(factory)))
+            .collect();
+
+        Ok(Self(selected))
     }
 
-    Ok(())
+    #[cfg(test)]
+    pub(super) fn ids(&self) -> Vec<ids::WorkerId> {
+        self.0.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn into_vec(self) -> Vec<(ids::WorkerId, SharedWorkerFactory)> {
+        self.0
+    }
 }
 
 /// Whether automatic delta-debugging shrinking runs after a failure.

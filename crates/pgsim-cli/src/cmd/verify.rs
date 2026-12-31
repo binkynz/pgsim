@@ -101,9 +101,9 @@ Example:
 pub(crate) struct VerifyCmd {
     /// Directory containing `.trace` v1 JSON files to replay deterministically.
     pub(crate) trace_dir: PathBuf,
-    /// Shared proxy, control SQL, attribution, clock, TLS, and external-fault flags.
+    /// Shared proxy and external harness command flags.
     #[command(flatten)]
-    pub(crate) proxy: args::CommonProxyArgs,
+    pub(crate) base: args::HarnessBaseArgs,
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = args::FaultPolicyArg::Strict)]
     pub(crate) fault_policy: args::FaultPolicyArg,
@@ -113,9 +113,6 @@ pub(crate) struct VerifyCmd {
     /// Stop after the first failing, diverged, or errored trace.
     #[arg(long)]
     pub(crate) fail_fast: bool,
-    /// External harness command executed after `--` for each trace in `<TRACE_DIR>`.
-    #[arg(last = true, required = true)]
-    pub(crate) command: Vec<String>,
 }
 
 impl VerifyCmd {
@@ -126,34 +123,22 @@ impl VerifyCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let command = harness::HarnessCommand::try_from(self.command)?;
+        let parsed = self.base.parse_command(None)?;
         let stop_policy = stop_policy_from_flag(self.fail_fast);
+        let base = parsed.proxy.resolve_base()?;
         let loaded_suite =
             suite::TraceSuite::load_dir(&self.trace_dir).map_err(sim_error::SimError::from)?;
-        let resolved_clocks: Vec<_> = loaded_suite
+        let resolved_overrides: Vec<_> = loaded_suite
             .iter()
-            .map(|entry| self.proxy.clock.resolve_or_inherit(entry.trace().clock()))
+            .map(|entry| base.resolve_for_trace(Some(entry.trace())))
             .collect::<Result<_, _>>()?;
 
-        let tls = self.proxy.tls_resolved()?;
-        let ext_harness = harness::ExternalHarness::new(command, self.proxy.target.upstream)
-            .with_reset_sql(self.proxy.reset_sql)
-            .with_attribution(self.proxy.attribution.to_attribution_mode())
-            .with_tls(tls);
-        ext_harness
-            .run_setup_sql(self.proxy.setup_sql.as_deref())
-            .await?;
-
-        let session = harness::HarnessSession::new(ext_harness);
+        let session = base.prepare_harness(parsed.command).await?;
         let fault_policy = self.fault_policy.to_fault_policy();
         let mut report = VerifyReport::with_capacity(loaded_suite.len().get());
 
-        for (entry, clock) in loaded_suite.iter().zip(resolved_clocks) {
+        for (entry, (clock, external_faults)) in loaded_suite.iter().zip(resolved_overrides) {
             let trace_started = Instant::now();
-            let external_faults = args::resolve_external_fault_plan(
-                &self.proxy.external_faults,
-                Some(entry.trace()),
-            )?;
             let run_result = replay::run_trace_on_session(
                 &session,
                 entry.trace(),
@@ -265,7 +250,7 @@ mod tests {
                     stop_policy_from_flag(cmd.fail_fast),
                     scenario::SuiteStopPolicy::FailFast
                 );
-                assert_eq!(cmd.command, vec!["true"]);
+                assert_eq!(cmd.base.command, vec!["true"]);
             }
             other => panic!("expected Verify command, got {other:?}"),
         }

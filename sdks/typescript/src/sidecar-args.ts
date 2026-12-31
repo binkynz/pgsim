@@ -2,6 +2,7 @@ import { ParseError } from "./errors.ts";
 import { isNonNegativeSafeInteger, isPositiveSafeInteger, isU32Integer } from "./json.ts";
 import {
   MAX_WORKER_ID,
+  appendTlsArgs,
   parseAttributionMode,
   parseClockDelta,
   parseExternalFaultSpecs,
@@ -15,6 +16,7 @@ import {
 } from "./types.ts";
 import type {
   AttributionMode,
+  ExternalFaultSpec,
   FaultPolicy,
   ParsedTlsConfig,
   ReplayDivergence,
@@ -135,7 +137,7 @@ function parseCommonFields(mode: SidecarMode): {
   readonly clockInitialUs?: bigint;
   readonly clockStepUs?: bigint;
   readonly tls: ParsedTlsConfig;
-  readonly externalFaults: readonly string[];
+  readonly externalFaults: readonly ExternalFaultSpec[];
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -281,18 +283,7 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
   if (common.clockStepUs !== undefined) {
     args.push("--clock-step-us", common.clockStepUs.toString(10));
   }
-  if (common.tls.upstreamTls !== undefined) {
-    args.push("--upstream-tls", common.tls.upstreamTls);
-  }
-  if (common.tls.upstreamCaCert !== undefined) {
-    args.push("--upstream-ca-cert", common.tls.upstreamCaCert);
-  }
-  if (common.tls.clientTlsCert !== undefined) {
-    args.push("--client-tls-cert", common.tls.clientTlsCert);
-  }
-  if (common.tls.clientTlsKey !== undefined) {
-    args.push("--client-tls-key", common.tls.clientTlsKey);
-  }
+  appendTlsArgs(args, common.tls);
   for (const externalFault of common.externalFaults) {
     args.push("--external-fault", externalFault);
   }

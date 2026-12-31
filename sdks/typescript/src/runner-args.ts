@@ -11,6 +11,7 @@ import type {
 } from "./runner-types.ts";
 import {
   MAX_WORKER_ID,
+  appendTlsArgs,
   parseAttributionMode,
   parseClockDelta,
   parseExploreDivergence,
@@ -30,6 +31,7 @@ import {
   validatePositiveTimeout,
 } from "./types.ts";
 import type {
+  ExternalFaultSpec,
   FaultKind,
   NonEmptyCommand,
   ParsedTlsConfig,
@@ -54,7 +56,7 @@ function parseSiteKindsOption(siteKinds: readonly SiteKind[]): readonly SiteKind
 function parseBaseOptions(options: BaseRunnerOptions): {
   readonly upstreamUrl: string | undefined;
   readonly tls: ParsedTlsConfig;
-  readonly externalFaults: readonly string[];
+  readonly externalFaults: readonly ExternalFaultSpec[];
 } {
   const upstreamUrl =
     options.upstream !== undefined
@@ -93,7 +95,7 @@ function parseBaseOptions(options: BaseRunnerOptions): {
 function parseCommonOptions(options: CommonRunnerOptions): {
   readonly upstreamUrl: string;
   readonly tls: ParsedTlsConfig;
-  readonly externalFaults: readonly string[];
+  readonly externalFaults: readonly ExternalFaultSpec[];
 } {
   const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
   const { tls, externalFaults } = parseBaseOptions({ ...options, upstream: undefined });
@@ -108,7 +110,7 @@ function appendBaseArgs(
   args: string[],
   upstreamUrl: string | undefined,
   tls: ParsedTlsConfig,
-  externalFaults: readonly string[],
+  externalFaults: readonly ExternalFaultSpec[],
   options: BaseRunnerOptions,
 ): void {
   if (upstreamUrl !== undefined) {
@@ -132,18 +134,7 @@ function appendBaseArgs(
   if (options.clockStepUs !== undefined) {
     args.push("--clock-step-us", parseClockDelta(options.clockStepUs, "clockStepUs").toString(10));
   }
-  if (tls.upstreamTls !== undefined) {
-    args.push("--upstream-tls", tls.upstreamTls);
-  }
-  if (tls.upstreamCaCert !== undefined) {
-    args.push("--upstream-ca-cert", tls.upstreamCaCert);
-  }
-  if (tls.clientTlsCert !== undefined) {
-    args.push("--client-tls-cert", tls.clientTlsCert);
-  }
-  if (tls.clientTlsKey !== undefined) {
-    args.push("--client-tls-key", tls.clientTlsKey);
-  }
+  appendTlsArgs(args, tls);
   for (const externalFault of externalFaults) {
     args.push("--external-fault", externalFault);
   }
@@ -159,7 +150,7 @@ function appendCommonArgs(
   args: string[],
   upstreamUrl: string,
   tls: ParsedTlsConfig,
-  externalFaults: readonly string[],
+  externalFaults: readonly ExternalFaultSpec[],
   options: CommonRunnerOptions,
 ): void {
   appendBaseArgs(args, upstreamUrl, tls, externalFaults, options);

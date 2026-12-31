@@ -71,12 +71,14 @@ impl<'a> ScenarioReplay<'a> {
     }
 
     async fn execute(self) -> Result<sim::SimOutcome, error::SimError> {
-        super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
+        let selected_workers =
+            super::SelectedReplayWorkers::parse(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
         execute_without_setup(
             self.scenario,
             self.recorded,
+            selected_workers,
             self.divergence,
             self.worker_errors,
         )
@@ -92,16 +94,14 @@ impl<'a> ScenarioReplay<'a> {
 pub(super) async fn execute_without_setup(
     scenario: &super::Scenario<super::Ready>,
     recorded: &trace::Trace,
+    selected_workers: super::SelectedReplayWorkers,
     divergence: ReplayDivergence,
     worker_errors: check::WorkerErrors,
 ) -> Result<sim::SimOutcome, error::SimError> {
-    super::validate_replay_workers(recorded.workers(), &scenario.workers)?;
-
     let steps = recorded.to_scripted_steps();
     let decisions = recorded.to_choice_decisions();
     let fault_plan = recorded.to_fault_plan(scenario.fault_policy);
     let external_faults = recorded.to_external_fault_plan()?;
-    let workers = recorded.workers().to_vec();
     let seed = recorded.seed();
     let lock_obs = if recorded.requires_relation_lock_observation() {
         proxy_config::LockObservationMode::WaitAndRelationLocks
@@ -114,7 +114,13 @@ pub(super) async fn execute_without_setup(
         .map_or(scenario.config.proxy.clock, clock::ClockPolicy::Virtual);
 
     let base = scenario
-        .builder_for_workers_with_clock(seed, lock_obs, Some(&workers), scenario.pct, clock_policy)
+        .builder_for_selected_workers_with_clock(
+            seed,
+            lock_obs,
+            selected_workers,
+            scenario.pct,
+            clock_policy,
+        )
         .fault_injector(fault_plan)
         .external_faults(external_faults);
 
@@ -153,22 +159,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_replay_workers_rejects_missing_worker_ids() {
+    fn selected_replay_workers_preserves_registered_order_and_rejects_missing_ids() {
         let scenario =
             super::super::Scenario::connect("postgres://postgres@127.0.0.1:5432/postgres")
                 .unwrap()
+                .worker_at(3u32, |_| async { Ok(()) })
+                .unwrap()
                 .worker_at(1u32, |_| async { Ok(()) })
+                .unwrap()
+                .worker_at(2u32, |_| async { Ok(()) })
                 .unwrap();
 
-        assert!(
-            super::super::validate_replay_workers(&[ids::WorkerId(1)], &scenario.workers).is_ok()
-        );
-
-        let err = super::super::validate_replay_workers(
-            &[ids::WorkerId(1), ids::WorkerId(9)],
+        let selected = super::super::SelectedReplayWorkers::parse(
+            &[ids::WorkerId(2), ids::WorkerId(3), ids::WorkerId(2)],
             &scenario.workers,
         )
-        .unwrap_err();
+        .unwrap();
+        assert_eq!(selected.ids(), vec![ids::WorkerId(3), ids::WorkerId(2)]);
+
+        let err = super::super::SelectedReplayWorkers::parse(
+            &[ids::WorkerId(1), ids::WorkerId(9), ids::WorkerId(8)],
+            &scenario.workers,
+        )
+        .err()
+        .expect("missing worker id should fail");
         assert!(matches!(
             err,
             error::SimError::Core(core_error::CoreError::UnknownWorker(ids::WorkerId(9)))

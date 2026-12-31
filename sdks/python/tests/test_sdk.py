@@ -6468,6 +6468,62 @@ class Wave5ExternalEffectsTests(unittest.TestCase):
                 external_faults="1:0:timeout",  # type: ignore[arg-type]
             )
 
+        # Valid colon-in-label and unlabeled specs round-trip losslessly.
+        from pgsim._runner_exec import _parse_external_fault_spec
+
+        colon_spec = _parse_external_fault_spec("w1:stripe:charge:0:timeout")
+        self.assertEqual(colon_spec.worker, WorkerId(1))
+        self.assertEqual(colon_spec.label, EffectLabel("stripe:charge"))
+        self.assertEqual(colon_spec.occurrence, 0)
+        self.assertIs(colon_spec.fault, ExternalFault.TIMEOUT)
+        self.assertEqual(colon_spec.to_cli_arg(), "w1:stripe:charge:0:timeout")
+
+        unlabeled_spec = _parse_external_fault_spec("1:0:unavailable")
+        self.assertEqual(unlabeled_spec.worker, WorkerId(1))
+        self.assertIsNone(unlabeled_spec.label)
+        self.assertEqual(unlabeled_spec.occurrence, 0)
+        self.assertIs(unlabeled_spec.fault, ExternalFault.UNAVAILABLE)
+        self.assertEqual(unlabeled_spec.to_cli_arg(), "1:0:unavailable")
+
+        labeled_spec = _parse_external_fault_spec("w2:refund:3:ambiguous_outcome")
+        self.assertEqual(labeled_spec.worker, WorkerId(2))
+        self.assertEqual(labeled_spec.label, EffectLabel("refund"))
+        self.assertEqual(labeled_spec.occurrence, 3)
+        self.assertIs(labeled_spec.fault, ExternalFault.AMBIGUOUS_OUTCOME)
+        self.assertEqual(labeled_spec.to_cli_arg(), "w2:refund:3:ambiguous_outcome")
+
+        for valid_spec in (
+            "w1:stripe:charge:0:timeout",
+            "1:0:unavailable",
+            "w2:refund:3:ambiguous_outcome",
+        ):
+            with self.subTest(valid_spec=valid_spec):
+                cfg = SidecarConfig.create(
+                    upstream, binary="/usr/bin/pgsim", external_faults=(valid_spec,)
+                )
+                self.assertEqual(
+                    _extract_repeated_flag(cfg.build_command(), "--external-fault"),
+                    [valid_spec],
+                )
+
+        malformed_specs = (
+            "bogus",
+            "1:0:unknown",
+            "1:-1:timeout",
+            "w1::0:timeout",
+            "4294967296:0:timeout",
+            "1:4294967296:timeout",
+            "+1:0:timeout",
+        )
+        for bad_spec in malformed_specs:
+            with self.subTest(bad_spec=bad_spec):
+                with self.assertRaises(ValueError):
+                    _parse_external_fault_spec(bad_spec)
+                with self.assertRaises(ValueError):
+                    SidecarConfig.create(
+                        upstream, binary="/usr/bin/pgsim", external_faults=(bad_spec,)
+                    )
+
         for bad_faults, exc_type in (
             ("1:0:timeout", TypeError),
             (b"1:0:timeout", TypeError),
@@ -6714,6 +6770,13 @@ class Wave5ExternalEffectsTests(unittest.TestCase):
                         ([""], ValueError),
                         (["  "], ValueError),
                         (["-1:0:timeout"], ValueError),
+                        (["bogus"], ValueError),
+                        (["1:0:unknown"], ValueError),
+                        (["1:-1:timeout"], ValueError),
+                        (["w1::0:timeout"], ValueError),
+                        (["4294967296:0:timeout"], ValueError),
+                        (["1:4294967296:timeout"], ValueError),
+                        (["+1:0:timeout"], ValueError),
                     ):
                         with self.assertRaises(exc_type):
                             invoke(

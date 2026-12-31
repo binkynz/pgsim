@@ -251,26 +251,23 @@ impl ParsedReplayCmd {
     ) -> Result<ExitCode, error::CliError> {
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
-        let clock = server.proxy.clock.resolve_or_inherit(recorded.clock())?;
-        let tls = server.proxy.tls_resolved()?;
-        let external_faults =
-            args::resolve_external_fault_plan(&server.proxy.external_faults, Some(&recorded))?;
+        let resolved = server.proxy.resolve_base()?.resolve(Some(&recorded))?;
         let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
                 listen: server.listen,
                 rpc_listen: server.rpc_listen,
-                upstream: server.proxy.target.upstream,
+                upstream: resolved.upstream,
                 seed: recorded.seed(),
                 mode: policy::ExplorationMode::Scripted,
-                reset_sql: server.proxy.reset_sql,
+                reset_sql: resolved.reset_sql,
                 lock_observation: plan.lock_observation,
-                attribution: server.proxy.attribution.to_attribution_mode(),
-                clock,
-                tls,
-                external_faults,
+                attribution: resolved.attribution,
+                clock: resolved.clock,
+                tls: resolved.tls,
+                external_faults: resolved.external_faults,
             },
-            setup_sql: server.proxy.setup_sql,
+            setup_sql: resolved.setup_sql,
             trace_out: server.trace_out,
         };
 
@@ -298,21 +295,11 @@ impl ParsedReplayCmd {
         let started = Instant::now();
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
-        let clock = server.proxy.clock.resolve_or_inherit(recorded.clock())?;
-        let tls = server.proxy.tls_resolved()?;
-        let external_faults =
-            args::resolve_external_fault_plan(&server.proxy.external_faults, Some(&recorded))?;
-        let upstream = server.proxy.target.upstream.clone();
-        let ext_harness = harness::ExternalHarness::new(command, server.proxy.target.upstream)
-            .with_reset_sql(server.proxy.reset_sql)
-            .with_attribution(server.proxy.attribution.to_attribution_mode())
-            .with_tls(tls);
-
-        ext_harness
-            .run_setup_sql(server.proxy.setup_sql.as_deref())
-            .await?;
-
-        let session = harness::HarnessSession::new(ext_harness);
+        let resolved = server.proxy.resolve_base()?.resolve(Some(&recorded))?;
+        let upstream = resolved.upstream.clone();
+        let clock = resolved.clock;
+        let external_faults = resolved.external_faults.clone();
+        let session = resolved.prepare_harness(command).await?;
         let run_result = run_trace_on_session(
             &session,
             &recorded,

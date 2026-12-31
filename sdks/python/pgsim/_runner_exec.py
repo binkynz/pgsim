@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from ._protocol import (
@@ -23,10 +24,13 @@ from .errors import SidecarError, SidecarProtocolError
 from .types import (
     AttributionMode,
     AttributionModeInput,
+    EffectLabel,
+    ExternalFault,
     FaultKind,
     FaultPolicy,
     FaultPolicyInput,
     MAX_SIM_TIMESTAMP_MICROS,
+    MAX_WORKER_ID,
     MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
     SqlFingerprint,
@@ -83,34 +87,104 @@ def _validate_fault_specs(faults: Sequence[str]) -> list[str]:
     return [_validate_fault_spec(spec) for spec in faults]
 
 
-def _validate_external_fault_spec(raw: str) -> str:
+@dataclass(frozen=True, slots=True)
+class _ParsedExternalFaultSpec:
+    worker: WorkerId
+    label: EffectLabel | None
+    occurrence: int
+    fault: ExternalFault
+    raw: str
+
+    def to_cli_arg(self) -> str:
+        return self.raw
+
+
+def _parse_u32_digits(raw: str, *, context: str, field_name: str) -> int:
+    if not raw or not (raw.isascii() and raw.isdigit()):
+        raise ValueError(
+            f"invalid external fault spec {context!r}: {field_name} must be an unsigned integer"
+        )
+    value = int(raw, 10)
+    if value > MAX_WORKER_ID:
+        raise ValueError(
+            f"invalid external fault spec {context!r}: {field_name} overflows u32"
+        )
+    return value
+
+
+def _parse_external_fault_spec(raw: str) -> _ParsedExternalFaultSpec:
     if not isinstance(raw, str):
         raise TypeError(
             f"external_faults entries must be str, got {type(raw).__name__}"
         )
-    if not raw.strip():
-        raise ValueError("external_faults entries must not be empty")
-    if raw.startswith("-"):
+
+    worker_sep = raw.find(":")
+    if worker_sep == -1:
         raise ValueError(
-            f"external_faults entries must not start with '-', got {raw!r}"
+            f"invalid external fault spec {raw!r}: "
+            "expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>"
         )
-    return raw
+
+    worker_raw = raw[:worker_sep]
+    rest = raw[worker_sep + 1 :]
+    fault_sep = rest.rfind(":")
+    if fault_sep == -1:
+        raise ValueError(
+            f"invalid external fault spec {raw!r}: "
+            "expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>"
+        )
+
+    before_fault = rest[:fault_sep]
+    fault_raw = rest[fault_sep + 1 :]
+    label_sep = before_fault.rfind(":")
+    if label_sep != -1:
+        label_raw = before_fault[:label_sep]
+        occurrence_raw = before_fault[label_sep + 1 :]
+        try:
+            label: EffectLabel | None = EffectLabel.parse(label_raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid external fault spec {raw!r}: {exc}") from exc
+    else:
+        label = None
+        occurrence_raw = before_fault
+
+    worker_digits = worker_raw[1:] if worker_raw.startswith("w") else worker_raw
+    worker = WorkerId(
+        _parse_u32_digits(worker_digits, context=raw, field_name="worker id")
+    )
+    occurrence = _parse_u32_digits(
+        occurrence_raw, context=raw, field_name="occurrence index"
+    )
+    try:
+        fault = ExternalFault.parse(fault_raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid external fault spec {raw!r}: {exc}") from exc
+
+    return _ParsedExternalFaultSpec(
+        worker=worker,
+        label=label,
+        occurrence=occurrence,
+        fault=fault,
+        raw=raw,
+    )
 
 
-def _validate_external_fault_specs(external_faults: Sequence[str]) -> list[str]:
+def _parse_external_fault_specs(
+    external_faults: Sequence[str],
+) -> tuple[_ParsedExternalFaultSpec, ...]:
     if isinstance(external_faults, (str, bytes)):
         raise TypeError(
             "external_faults must be a sequence of strings, not a raw str/bytes"
         )
-    return [_validate_external_fault_spec(spec) for spec in external_faults]
+    return tuple(_parse_external_fault_spec(spec) for spec in external_faults)
 
 
 def _append_external_fault_args(
     cmd: list[str],
-    external_faults: Sequence[str],
+    external_faults: Sequence[_ParsedExternalFaultSpec],
 ) -> None:
     for spec in external_faults:
-        cmd.extend(["--external-fault", spec])
+        cmd.extend(["--external-fault", spec.to_cli_arg()])
 
 
 def _validate_int_bound(
@@ -130,34 +204,57 @@ def _validate_int_bound(
         raise ValueError(f"{name} must be <= {maximum}, got {value}")
 
 
-def _validate_clock_args(
-    clock_initial_us: int | None,
-    clock_step_us: int | None,
-) -> None:
-    _validate_int_bound(
-        "clock_initial_us",
-        clock_initial_us,
-        minimum=MIN_SIM_TIMESTAMP_MICROS,
-        maximum=MAX_SIM_TIMESTAMP_MICROS,
-    )
-    _validate_int_bound(
-        "clock_step_us",
-        clock_step_us,
-        minimum=0,
-        maximum=_MAX_U64,
-    )
+@dataclass(frozen=True, slots=True)
+class _ParsedClockConfig:
+    clock_initial_us: int | None
+    clock_step_us: int | None
 
+    @classmethod
+    def parse(
+        cls,
+        clock_initial_us: int | None,
+        clock_step_us: int | None,
+        *,
+        type_error: type[TypeError] | type[ValueError] = TypeError,
+    ) -> _ParsedClockConfig:
+        if clock_initial_us is not None:
+            if isinstance(clock_initial_us, bool) or not isinstance(
+                clock_initial_us, int
+            ):
+                raise type_error(
+                    "clock_initial_us must be an int, "
+                    f"got {type(clock_initial_us).__name__}"
+                )
+            if clock_initial_us < MIN_SIM_TIMESTAMP_MICROS:
+                raise ValueError(
+                    f"clock_initial_us must be >= {MIN_SIM_TIMESTAMP_MICROS}, "
+                    f"got {clock_initial_us}"
+                )
+            if clock_initial_us > MAX_SIM_TIMESTAMP_MICROS:
+                raise ValueError(
+                    f"clock_initial_us must be <= {MAX_SIM_TIMESTAMP_MICROS}, "
+                    f"got {clock_initial_us}"
+                )
 
-def _append_clock_args(
-    cmd: list[str],
-    *,
-    clock_initial_us: int | None,
-    clock_step_us: int | None,
-) -> None:
-    if clock_initial_us is not None:
-        cmd.extend(["--clock-initial-us", str(clock_initial_us)])
-    if clock_step_us is not None:
-        cmd.extend(["--clock-step-us", str(clock_step_us)])
+        if clock_step_us is not None:
+            if isinstance(clock_step_us, bool) or not isinstance(clock_step_us, int):
+                raise type_error(
+                    f"clock_step_us must be an int, got {type(clock_step_us).__name__}"
+                )
+            if clock_step_us < 0:
+                raise ValueError(f"clock_step_us must be >= 0, got {clock_step_us}")
+            if clock_step_us > _MAX_U64:
+                raise ValueError(
+                    f"clock_step_us must be <= {_MAX_U64}, got {clock_step_us}"
+                )
+
+        return cls(clock_initial_us=clock_initial_us, clock_step_us=clock_step_us)
+
+    def append_args(self, cmd: list[str]) -> None:
+        if self.clock_initial_us is not None:
+            cmd.extend(["--clock-initial-us", str(self.clock_initial_us)])
+        if self.clock_step_us is not None:
+            cmd.extend(["--clock-step-us", str(self.clock_step_us)])
 
 
 def _validate_optional_tls_path(
@@ -173,53 +270,59 @@ def _validate_optional_tls_path(
     return raw
 
 
-def _validate_tls_args(
-    *,
-    upstream_tls: UpstreamTlsModeInput | None,
-    upstream_ca_cert: str | os.PathLike[str] | None,
-    client_tls_cert: str | os.PathLike[str] | None,
-    client_tls_key: str | os.PathLike[str] | None,
-) -> tuple[UpstreamTlsMode | None, str | None, str | None, str | None]:
-    parsed_mode = (
-        UpstreamTlsMode.coerce(upstream_tls) if upstream_tls is not None else None
-    )
-    ca_path = _validate_optional_tls_path(upstream_ca_cert, name="upstream_ca_cert")
-    cert_path = _validate_optional_tls_path(client_tls_cert, name="client_tls_cert")
-    key_path = _validate_optional_tls_path(client_tls_key, name="client_tls_key")
+@dataclass(frozen=True, slots=True)
+class _ParsedTlsConfig:
+    upstream_tls: UpstreamTlsMode | None
+    upstream_ca_cert: str | None
+    client_tls_cert: str | None
+    client_tls_key: str | None
 
-    if (cert_path is None) != (key_path is None):
-        if cert_path is not None:
-            raise ValueError("client_tls_cert requires client_tls_key")
-        raise ValueError("client_tls_key requires client_tls_cert")
+    @classmethod
+    def parse(
+        cls,
+        *,
+        upstream_tls: UpstreamTlsModeInput | None,
+        upstream_ca_cert: str | os.PathLike[str] | None,
+        client_tls_cert: str | os.PathLike[str] | None,
+        client_tls_key: str | os.PathLike[str] | None,
+    ) -> _ParsedTlsConfig:
+        parsed_mode = (
+            UpstreamTlsMode.coerce(upstream_tls) if upstream_tls is not None else None
+        )
+        ca_path = _validate_optional_tls_path(upstream_ca_cert, name="upstream_ca_cert")
+        cert_path = _validate_optional_tls_path(client_tls_cert, name="client_tls_cert")
+        key_path = _validate_optional_tls_path(client_tls_key, name="client_tls_key")
 
-    if ca_path is not None and parsed_mode not in (
-        UpstreamTlsMode.VERIFY_CA,
-        UpstreamTlsMode.VERIFY_FULL,
-    ):
-        mode_label = parsed_mode.value if parsed_mode is not None else "unset"
-        raise ValueError(
-            f"upstream_ca_cert cannot be used when upstream_tls is {mode_label}"
+        if (cert_path is None) != (key_path is None):
+            if cert_path is not None:
+                raise ValueError("client_tls_cert requires client_tls_key")
+            raise ValueError("client_tls_key requires client_tls_cert")
+
+        if ca_path is not None and parsed_mode not in (
+            UpstreamTlsMode.VERIFY_CA,
+            UpstreamTlsMode.VERIFY_FULL,
+        ):
+            mode_label = parsed_mode.value if parsed_mode is not None else "unset"
+            raise ValueError(
+                f"upstream_ca_cert cannot be used when upstream_tls is {mode_label}"
+            )
+
+        return cls(
+            upstream_tls=parsed_mode,
+            upstream_ca_cert=ca_path,
+            client_tls_cert=cert_path,
+            client_tls_key=key_path,
         )
 
-    return parsed_mode, ca_path, cert_path, key_path
-
-
-def _append_tls_args(
-    cmd: list[str],
-    *,
-    upstream_tls: UpstreamTlsMode | None,
-    upstream_ca_cert: str | None,
-    client_tls_cert: str | None,
-    client_tls_key: str | None,
-) -> None:
-    if upstream_tls is not None:
-        cmd.extend(["--upstream-tls", upstream_tls.value])
-    if upstream_ca_cert is not None:
-        cmd.extend(["--upstream-ca-cert", upstream_ca_cert])
-    if client_tls_cert is not None:
-        cmd.extend(["--client-tls-cert", client_tls_cert])
-    if client_tls_key is not None:
-        cmd.extend(["--client-tls-key", client_tls_key])
+    def append_args(self, cmd: list[str]) -> None:
+        if self.upstream_tls is not None:
+            cmd.extend(["--upstream-tls", self.upstream_tls.value])
+        if self.upstream_ca_cert is not None:
+            cmd.extend(["--upstream-ca-cert", self.upstream_ca_cert])
+        if self.client_tls_cert is not None:
+            cmd.extend(["--client-tls-cert", self.client_tls_cert])
+        if self.client_tls_key is not None:
+            cmd.extend(["--client-tls-key", self.client_tls_key])
 
 
 def _parse_enum_sequence(name: str, items: Sequence[Any], cls: Any) -> list[str]:

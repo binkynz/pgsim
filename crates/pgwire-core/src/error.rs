@@ -256,22 +256,6 @@ impl fmt::Display for ProtocolPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProtocolEvent {
-    /// Startup packet received outside expected handshake step.
-    StartupPacket,
-    /// TLS upgrade requested without a terminating server TLS config.
-    UpgradeTls,
-    /// Client pipelined bytes prior to completing TLS upgrade.
-    PipelinedBytesBeforeTls,
-    /// Attempted nested TLS upgrade on an already-upgraded client stream.
-    NestedTlsUpgrade,
-    /// Upstream sent unexpected bytes prior to completing TLS upgrade.
-    UnexpectedUpstreamBytesBeforeTls,
-    /// Attempted nested TLS upgrade on an already-upgraded upstream stream.
-    NestedUpstreamTlsUpgrade,
-    /// Unexpected `AuthStep` outcome variant.
-    AuthStepOutcome,
-    /// Unexpected `AuthFrontendStep` outcome variant.
-    AuthFrontendStepOutcome,
     /// Frontend `Password` (`'p'`).
     Password,
     /// Frontend `Query` (`'Q'`).
@@ -410,14 +394,6 @@ impl ProtocolEvent {
     #[must_use]
     pub const fn as_str(self) -> Option<&'static str> {
         match self {
-            Self::StartupPacket => Some("StartupPacket"),
-            Self::UpgradeTls => Some("UpgradeTls"),
-            Self::PipelinedBytesBeforeTls => Some("PipelinedBytesBeforeTls"),
-            Self::NestedTlsUpgrade => Some("NestedTlsUpgrade"),
-            Self::UnexpectedUpstreamBytesBeforeTls => Some("UnexpectedUpstreamBytesBeforeTls"),
-            Self::NestedUpstreamTlsUpgrade => Some("NestedUpstreamTlsUpgrade"),
-            Self::AuthStepOutcome => Some("AuthStepOutcome"),
-            Self::AuthFrontendStepOutcome => Some("AuthFrontendStepOutcome"),
             Self::Password => Some("Password"),
             Self::Query => Some("Query"),
             Self::FunctionCall => Some("FunctionCall"),

@@ -3219,12 +3219,12 @@ func TestProofCarryingDomainTypesAndSidecarModes(t *testing.T) {
 		ep := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db")
 		common := defaultCommonSidecarConfig(ep)
 		proxy := &proxyModeConfig{seed: Ptr(uint64(7)), faults: []FaultSpec{spec}}
-		proxyArgs := buildSidecarArgs(common, proxy)
+		proxyArgs := buildSidecarArgs(common, proxy, parsedTLSOptions{})
 		if proxyArgs[0] != "proxy" || !slices.Contains(proxyArgs, "w1:2:ambiguous_commit") {
 			t.Fatalf("unexpected proxy args: %v", proxyArgs)
 		}
 		replay := &replayModeConfig{tracePath: "/tmp/a.trace", divergence: DivergenceStrict}
-		replayArgs := buildSidecarArgs(common, replay)
+		replayArgs := buildSidecarArgs(common, replay, parsedTLSOptions{})
 		if replayArgs[0] != "replay" || replayArgs[1] != "/tmp/a.trace" || !slices.Contains(replayArgs, "strict") {
 			t.Fatalf("unexpected replay args: %v", replayArgs)
 		}
@@ -4304,7 +4304,7 @@ func TestAttributionModeArgsAndValidation(t *testing.T) {
 			t.Errorf("ReplaySidecar args missing --attribution auto_assign: %v", replayArgs)
 		}
 
-		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{}, parsedTLSOptions{})
 		if slices.Contains(defaultArgs, "--attribution") {
 			t.Errorf("default sidecar args should omit --attribution: %v", defaultArgs)
 		}
@@ -4678,7 +4678,7 @@ func TestVirtualClockSidecarAndRunnerArgs(t *testing.T) {
 		assertFlag(t, replayArgs, "--clock-initial-us", "253402300799999999")
 		assertFlag(t, replayArgs, "--clock-step-us", "18446744073709551615")
 
-		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{}, parsedTLSOptions{})
 		if slices.Contains(defaultArgs, "--clock-initial-us") || slices.Contains(defaultArgs, "--clock-step-us") {
 			t.Errorf("default sidecar args should omit clock flags: %v", defaultArgs)
 		}
@@ -4930,7 +4930,7 @@ func TestTLSSidecarAndRunnerArgs(t *testing.T) {
 		assertFlag(t, replayArgs, "--client-tls-cert", "/replay-cert.pem")
 		assertFlag(t, replayArgs, "--client-tls-key", "/replay-key.pem")
 
-		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{}, parsedTLSOptions{})
 		assertNoTLSFlags(t, defaultArgs)
 
 		badSidecarCases := []struct {
@@ -5400,9 +5400,32 @@ func TestExternalFaultSidecarAndRunnerArgs(t *testing.T) {
 			"w1:send_email:1:unavailable",
 		})
 
-		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{}, parsedTLSOptions{})
 		if slices.Contains(defaultArgs, "--external-fault") {
 			t.Errorf("expected --external-fault omitted by default, got %v", defaultArgs)
+		}
+
+		// Colon-in-label and unlabeled specs parse losslessly.
+		colonSpec, err := ParseExternalFaultSpec("w1:stripe:charge:0:timeout")
+		if err != nil {
+			t.Fatalf("ParseExternalFaultSpec colon label: %v", err)
+		}
+		if colonSpec.Worker != 1 || !colonSpec.HasLabel || colonSpec.Label.String() != "stripe:charge" || colonSpec.Occurrence != 0 || colonSpec.Fault != ExternalFaultTimeout || colonSpec.String() != "w1:stripe:charge:0:timeout" {
+			t.Fatalf("unexpected colonSpec: %+v", colonSpec)
+		}
+		unlabeledSpec, err := ParseExternalFaultSpec("1:0:unavailable")
+		if err != nil {
+			t.Fatalf("ParseExternalFaultSpec unlabeled: %v", err)
+		}
+		if unlabeledSpec.Worker != 1 || unlabeledSpec.HasLabel || unlabeledSpec.Occurrence != 0 || unlabeledSpec.Fault != ExternalFaultUnavailable || unlabeledSpec.String() != "1:0:unavailable" {
+			t.Fatalf("unexpected unlabeledSpec: %+v", unlabeledSpec)
+		}
+		labeledSpec, err := ParseExternalFaultSpec("w2:refund:3:ambiguous_outcome")
+		if err != nil {
+			t.Fatalf("ParseExternalFaultSpec labeled: %v", err)
+		}
+		if labeledSpec.Worker != 2 || !labeledSpec.HasLabel || labeledSpec.Label.String() != "refund" || labeledSpec.Occurrence != 3 || labeledSpec.Fault != ExternalFaultAmbiguousOutcome || labeledSpec.String() != "w2:refund:3:ambiguous_outcome" {
+			t.Fatalf("unexpected labeledSpec: %+v", labeledSpec)
 		}
 
 		// WithExternalFaults must validate all entries without partially mutating config.
@@ -5414,7 +5437,24 @@ func TestExternalFaultSidecarAndRunnerArgs(t *testing.T) {
 			t.Fatalf("expected externalFaults unchanged after failed WithExternalFaults, got %v", cfg.externalFaults)
 		}
 
-		for _, bad := range []string{"", "   ", "\t\n", "-timeout", "--external-fault"} {
+		malformed := []string{
+			"",
+			"   ",
+			"\t\n",
+			"-timeout",
+			"--external-fault",
+			"bogus",
+			"1:0:unknown",
+			"1:-1:timeout",
+			"w1::0:timeout",
+			"4294967296:0:timeout",
+			"1:4294967296:timeout",
+			"+1:0:timeout",
+		}
+		for _, bad := range malformed {
+			if _, err := ParseExternalFaultSpec(bad); err == nil {
+				t.Errorf("ParseExternalFaultSpec(%q): expected error", bad)
+			}
 			for _, opt := range []CommonOption{WithExternalFault(bad), WithExternalFaults(bad)} {
 				var se *SidecarError
 				if _, err := StartSidecar(ctx, upstream, opt); !errors.As(err, &se) || se.Op != "config" {
@@ -5481,14 +5521,30 @@ func TestExternalFaultSidecarAndRunnerArgs(t *testing.T) {
 					t.Errorf("expected --external-fault omitted when nil, got %v", unsetArgs)
 				}
 
-				specs := []string{"w1:0:timeout", "w2:charge_stripe:1:ambiguous_outcome"}
+				specs := []string{
+					"w1:stripe:charge:0:timeout",
+					"1:0:unavailable",
+					"w2:refund:3:ambiguous_outcome",
+				}
 				gotArgs, err := b.build(specs)
 				if err != nil {
 					t.Fatalf("unexpected error for valid ExternalFaults: %v", err)
 				}
 				assertRepeatedFlag(t, gotArgs, "--external-fault", specs)
 
-				for _, bad := range [][]string{{""}, {"   "}, {"-bad"}, {"w1:0:timeout", "--flag"}} {
+				for _, bad := range [][]string{
+					{""},
+					{"   "},
+					{"-bad"},
+					{"w1:0:timeout", "--flag"},
+					{"bogus"},
+					{"1:0:unknown"},
+					{"1:-1:timeout"},
+					{"w1::0:timeout"},
+					{"4294967296:0:timeout"},
+					{"1:4294967296:timeout"},
+					{"+1:0:timeout"},
+				} {
 					if _, err := b.build(bad); err == nil {
 						t.Errorf("expected error for invalid ExternalFaults %v", bad)
 					}

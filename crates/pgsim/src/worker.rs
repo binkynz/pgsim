@@ -257,7 +257,8 @@ impl WorkerHandle {
     /// `pgsim_clock`.
     ///
     /// Useful for external database drivers connecting via [`Self::url`] instead of
-    /// [`Self::connect`]. Note that SQL-standard `CURRENT_TIMESTAMP` bypasses `search_path`.
+    /// `WorkerHandle::connect` (available with the `tokio-postgres` feature). Note that
+    /// SQL-standard `CURRENT_TIMESTAMP` bypasses `search_path`.
     #[must_use]
     pub const fn virtual_clock_search_path_sql(&self) -> &'static str {
         proxy_config::VIRTUAL_CLOCK_SEARCH_PATH_SQL

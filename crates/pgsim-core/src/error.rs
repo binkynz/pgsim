@@ -226,6 +226,16 @@ pub enum CoreError {
         /// Advisory lock key encoding tag (`pg_locks.objsubid`).
         objsubid: i16,
     },
+    /// A serialized advisory lock map contained the same key more than once.
+    #[error("duplicate advisory lock entry adv:{classid}:{objid}:{objsubid}")]
+    DuplicateAdvisoryLockKey {
+        /// High 32-bit advisory lock key namespace (`pg_locks.classid`).
+        classid: u32,
+        /// Low 32-bit advisory lock key identifier (`pg_locks.objid`).
+        objid: u32,
+        /// Advisory lock key encoding tag (`pg_locks.objsubid`).
+        objsubid: i16,
+    },
     /// A virtual clock timestamp fell outside supported UTC bounds (`1970..=9999`).
     #[error("invalid virtual clock timestamp {micros}us")]
     InvalidTimestamp {

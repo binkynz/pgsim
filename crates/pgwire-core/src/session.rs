@@ -153,24 +153,6 @@ pub enum Exchange {
     Extended(Pipeline),
 }
 
-impl Exchange {
-    const fn phase(self) -> error::ProtocolPhase {
-        match self {
-            Self::Idle => error::ProtocolPhase::Idle,
-            Self::Simple(SimpleState::Running) => error::ProtocolPhase::SimpleQuery,
-            Self::Simple(SimpleState::CopyIn) => error::ProtocolPhase::SimpleCopyIn,
-            Self::Simple(SimpleState::CopyOut) => error::ProtocolPhase::SimpleCopyOut,
-            Self::Extended(p) => match p.state {
-                PipelineState::Active => error::ProtocolPhase::ExtendedPipeline,
-                PipelineState::PortalSuspended => error::ProtocolPhase::PortalSuspended,
-                PipelineState::CopyIn => error::ProtocolPhase::ExtendedCopyIn,
-                PipelineState::CopyInAborted => error::ProtocolPhase::ExtendedCopyInAborted,
-                PipelineState::CopyOut => error::ProtocolPhase::ExtendedCopyOut,
-            },
-        }
-    }
-}
-
 /// Whether a `ReadyForQuery` completed all in-flight work on the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -317,6 +299,39 @@ impl UnsyncedExtended {
     const fn is_empty(self) -> bool {
         matches!(self, Self::Empty)
     }
+}
+
+/// Active head exchange sub-state derived from `queued.front()` or `unsynced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadState {
+    Idle,
+    Simple(SimpleState),
+    Extended(PipelineState),
+}
+
+impl HeadState {
+    const fn phase(self) -> error::ProtocolPhase {
+        match self {
+            Self::Idle => error::ProtocolPhase::Idle,
+            Self::Simple(SimpleState::Running) => error::ProtocolPhase::SimpleQuery,
+            Self::Simple(SimpleState::CopyIn) => error::ProtocolPhase::SimpleCopyIn,
+            Self::Simple(SimpleState::CopyOut) => error::ProtocolPhase::SimpleCopyOut,
+            Self::Extended(PipelineState::Active) => error::ProtocolPhase::ExtendedPipeline,
+            Self::Extended(PipelineState::PortalSuspended) => error::ProtocolPhase::PortalSuspended,
+            Self::Extended(PipelineState::CopyIn) => error::ProtocolPhase::ExtendedCopyIn,
+            Self::Extended(PipelineState::CopyInAborted) => {
+                error::ProtocolPhase::ExtendedCopyInAborted
+            }
+            Self::Extended(PipelineState::CopyOut) => error::ProtocolPhase::ExtendedCopyOut,
+        }
+    }
+}
+
+/// Mutable handle to the active head exchange sub-state.
+enum HeadStateMut<'a> {
+    Idle,
+    Simple(&'a mut SimpleState),
+    Extended(&'a mut PipelineState),
 }
 
 /// Live post-authentication exchange state cleared on terminal transitions.
@@ -497,8 +512,30 @@ impl Session {
 }
 
 impl ActiveExchange {
+    fn head_state(&self) -> HeadState {
+        match self.queued.front().copied() {
+            Some(QueuedExchange::Simple(state)) => HeadState::Simple(state),
+            Some(QueuedExchange::Extended(state)) => HeadState::Extended(state),
+            None => match self.unsynced {
+                UnsyncedExtended::Empty => HeadState::Idle,
+                UnsyncedExtended::Pending { state, .. } => HeadState::Extended(state),
+            },
+        }
+    }
+
+    fn head_state_mut(&mut self) -> HeadStateMut<'_> {
+        match self.queued.front_mut() {
+            Some(QueuedExchange::Simple(state)) => HeadStateMut::Simple(state),
+            Some(QueuedExchange::Extended(state)) => HeadStateMut::Extended(state),
+            None => match &mut self.unsynced {
+                UnsyncedExtended::Empty => HeadStateMut::Idle,
+                UnsyncedExtended::Pending { state, .. } => HeadStateMut::Extended(state),
+            },
+        }
+    }
+
     fn head_phase(&self) -> error::ProtocolPhase {
-        self.exchange().phase()
+        self.head_state().phase()
     }
 
     fn exchange(&self) -> Exchange {
@@ -653,6 +690,19 @@ impl ActiveExchange {
         event: error::ProtocolEvent,
         max_depth: usize,
     ) -> Result<FrontendEvent, error::WireError> {
+        let allowed = matches!(
+            self.head_state(),
+            HeadState::Idle
+                | HeadState::Simple(SimpleState::Running)
+                | HeadState::Extended(PipelineState::Active | PipelineState::PortalSuspended)
+        );
+        if !allowed {
+            return Err(error::WireError::InvalidProtocolState {
+                phase: self.head_phase(),
+                event,
+            });
+        }
+
         let current_depth = self.unsynced.depth();
         if current_depth >= max_depth {
             return Err(error::WireError::PipelineTooDeep {
@@ -667,43 +717,14 @@ impl ActiveExchange {
 
         // Keep an in-flight Simple(Running) head intact while buffering trailing extended messages
         // behind it; once its ReadyForQuery arrives, the head transitions to Extended.
-        match self.queued.front_mut() {
-            Some(QueuedExchange::Simple(SimpleState::Running)) => {
-                self.unsynced = UnsyncedExtended::Pending {
-                    depth: next_depth,
-                    state: PipelineState::Active,
-                };
-            }
-            Some(QueuedExchange::Extended(
-                state @ (PipelineState::Active | PipelineState::PortalSuspended),
-            )) => {
-                *state = PipelineState::Active;
-                self.unsynced = UnsyncedExtended::Pending {
-                    depth: next_depth,
-                    state: PipelineState::Active,
-                };
-            }
-            None if matches!(
-                self.unsynced,
-                UnsyncedExtended::Empty
-                    | UnsyncedExtended::Pending {
-                        state: PipelineState::Active | PipelineState::PortalSuspended,
-                        ..
-                    }
-            ) =>
-            {
-                self.unsynced = UnsyncedExtended::Pending {
-                    depth: next_depth,
-                    state: PipelineState::Active,
-                };
-            }
-            _ => {
-                return Err(error::WireError::InvalidProtocolState {
-                    phase: self.head_phase(),
-                    event,
-                });
-            }
+        if let Some(QueuedExchange::Extended(state)) = self.queued.front_mut() {
+            *state = PipelineState::Active;
         }
+
+        self.unsynced = UnsyncedExtended::Pending {
+            depth: next_depth,
+            state: PipelineState::Active,
+        };
 
         Ok(FrontendEvent::Extended {
             op,
@@ -712,26 +733,16 @@ impl ActiveExchange {
     }
 
     fn on_sync(&mut self, max_depth: usize) -> Result<FrontendEvent, error::WireError> {
-        let allowed = match self.queued.front().copied() {
-            Some(QueuedExchange::Simple(SimpleState::Running)) => true,
-            Some(QueuedExchange::Extended(
-                PipelineState::Active
-                | PipelineState::PortalSuspended
-                | PipelineState::CopyInAborted,
-            )) => true,
-            None => matches!(
-                self.unsynced,
-                UnsyncedExtended::Empty
-                    | UnsyncedExtended::Pending {
-                        state: PipelineState::Active
-                            | PipelineState::PortalSuspended
-                            | PipelineState::CopyInAborted,
-                        ..
-                    }
-            ),
-            _ => false,
-        };
-
+        let allowed = matches!(
+            self.head_state(),
+            HeadState::Idle
+                | HeadState::Simple(SimpleState::Running)
+                | HeadState::Extended(
+                    PipelineState::Active
+                        | PipelineState::PortalSuspended
+                        | PipelineState::CopyInAborted
+                )
+        );
         if !allowed {
             return Err(error::WireError::InvalidProtocolState {
                 phase: self.head_phase(),
@@ -761,21 +772,11 @@ impl ActiveExchange {
     }
 
     fn on_frontend_copy_data(&self) -> Result<FrontendEvent, error::WireError> {
-        let allowed = match self.queued.front().copied() {
-            Some(QueuedExchange::Simple(SimpleState::CopyIn)) => true,
-            Some(QueuedExchange::Extended(
-                PipelineState::CopyIn | PipelineState::CopyInAborted,
-            )) => true,
-            None => matches!(
-                self.unsynced,
-                UnsyncedExtended::Pending {
-                    state: PipelineState::CopyIn | PipelineState::CopyInAborted,
-                    ..
-                }
-            ),
-            _ => false,
-        };
-
+        let allowed = matches!(
+            self.head_state(),
+            HeadState::Simple(SimpleState::CopyIn)
+                | HeadState::Extended(PipelineState::CopyIn | PipelineState::CopyInAborted)
+        );
         if allowed {
             return Ok(FrontendEvent::CopyData);
         }
@@ -790,29 +791,15 @@ impl ActiveExchange {
         &mut self,
         event: error::ProtocolEvent,
     ) -> Result<FrontendEvent, error::WireError> {
-        match self.queued.front_mut() {
-            Some(QueuedExchange::Simple(state @ SimpleState::CopyIn)) => {
+        match self.head_state_mut() {
+            HeadStateMut::Simple(state @ SimpleState::CopyIn) => {
                 *state = SimpleState::Running;
             }
-            Some(QueuedExchange::Extended(
+            HeadStateMut::Extended(
                 state @ (PipelineState::CopyIn | PipelineState::CopyInAborted),
-            )) => {
+            ) => {
                 *state = PipelineState::Active;
             }
-            None => match &mut self.unsynced {
-                UnsyncedExtended::Pending {
-                    state: state @ (PipelineState::CopyIn | PipelineState::CopyInAborted),
-                    ..
-                } => {
-                    *state = PipelineState::Active;
-                }
-                _ => {
-                    return Err(error::WireError::InvalidProtocolState {
-                        phase: self.head_phase(),
-                        event,
-                    });
-                }
-            },
             _ => {
                 return Err(error::WireError::InvalidProtocolState {
                     phase: self.head_phase(),
@@ -846,27 +833,16 @@ impl ActiveExchange {
     }
 
     fn on_error_response(&mut self, fields: &backend::ErrorFields<'_>) -> BackendEvent {
-        match self.queued.front_mut() {
-            Some(QueuedExchange::Extended(state @ PipelineState::CopyIn)) => {
+        match self.head_state_mut() {
+            HeadStateMut::Extended(state @ PipelineState::CopyIn) => {
                 *state = PipelineState::CopyInAborted;
             }
-            Some(QueuedExchange::Extended(state @ PipelineState::CopyOut)) => {
+            HeadStateMut::Extended(state @ PipelineState::CopyOut) => {
                 *state = PipelineState::Active;
             }
-            Some(QueuedExchange::Simple(state @ SimpleState::CopyOut)) => {
+            HeadStateMut::Simple(state @ SimpleState::CopyOut) => {
                 *state = SimpleState::Running;
             }
-            None => match &mut self.unsynced {
-                UnsyncedExtended::Pending {
-                    state: state @ PipelineState::CopyIn,
-                    ..
-                } => *state = PipelineState::CopyInAborted,
-                UnsyncedExtended::Pending {
-                    state: state @ PipelineState::CopyOut,
-                    ..
-                } => *state = PipelineState::Active,
-                _ => {}
-            },
             _ => {}
         }
 
@@ -876,22 +852,9 @@ impl ActiveExchange {
     }
 
     fn on_portal_suspended(&mut self) -> Result<BackendEvent, error::WireError> {
-        match self.queued.front_mut() {
-            Some(QueuedExchange::Extended(state @ PipelineState::Active)) => {
-                *state = PipelineState::PortalSuspended;
-                return Ok(BackendEvent::PortalSuspended);
-            }
-            None => {
-                if let UnsyncedExtended::Pending {
-                    state: state @ PipelineState::Active,
-                    ..
-                } = &mut self.unsynced
-                {
-                    *state = PipelineState::PortalSuspended;
-                    return Ok(BackendEvent::PortalSuspended);
-                }
-            }
-            _ => {}
+        if let HeadStateMut::Extended(state @ PipelineState::Active) = self.head_state_mut() {
+            *state = PipelineState::PortalSuspended;
+            return Ok(BackendEvent::PortalSuspended);
         }
 
         Err(error::WireError::InvalidProtocolState {
@@ -922,19 +885,11 @@ impl ActiveExchange {
                 Ok(Some(BackendEvent::CopyOutStarted))
             }
             backend::BackendView::CopyBothResponse(_) => {
-                let allowed = match self.queued.front().copied() {
-                    Some(QueuedExchange::Simple(SimpleState::Running)) => true,
-                    Some(QueuedExchange::Extended(PipelineState::Active)) => true,
-                    None => matches!(
-                        self.unsynced,
-                        UnsyncedExtended::Pending {
-                            state: PipelineState::Active,
-                            ..
-                        }
-                    ),
-                    _ => false,
-                };
-
+                let allowed = matches!(
+                    self.head_state(),
+                    HeadState::Simple(SimpleState::Running)
+                        | HeadState::Extended(PipelineState::Active)
+                );
                 if allowed {
                     return Ok(None);
                 }
@@ -945,19 +900,11 @@ impl ActiveExchange {
                 })
             }
             backend::BackendView::CopyData { .. } => {
-                let allowed = match self.queued.front().copied() {
-                    Some(QueuedExchange::Simple(SimpleState::CopyOut)) => true,
-                    Some(QueuedExchange::Extended(PipelineState::CopyOut)) => true,
-                    None => matches!(
-                        self.unsynced,
-                        UnsyncedExtended::Pending {
-                            state: PipelineState::CopyOut,
-                            ..
-                        }
-                    ),
-                    _ => false,
-                };
-
+                let allowed = matches!(
+                    self.head_state(),
+                    HeadState::Simple(SimpleState::CopyOut)
+                        | HeadState::Extended(PipelineState::CopyOut)
+                );
                 if allowed {
                     return Ok(Some(BackendEvent::Progress));
                 }
@@ -968,25 +915,13 @@ impl ActiveExchange {
                 })
             }
             backend::BackendView::CopyDone => {
-                match self.queued.front_mut() {
-                    Some(QueuedExchange::Simple(state @ SimpleState::CopyOut)) => {
+                match self.head_state_mut() {
+                    HeadStateMut::Simple(state @ SimpleState::CopyOut) => {
                         *state = SimpleState::Running;
                     }
-                    Some(QueuedExchange::Extended(state @ PipelineState::CopyOut)) => {
+                    HeadStateMut::Extended(state @ PipelineState::CopyOut) => {
                         *state = PipelineState::Active;
                     }
-                    None => match &mut self.unsynced {
-                        UnsyncedExtended::Pending {
-                            state: state @ PipelineState::CopyOut,
-                            ..
-                        } => *state = PipelineState::Active,
-                        _ => {
-                            return Err(error::WireError::InvalidProtocolState {
-                                phase: self.head_phase(),
-                                event: error::ProtocolEvent::CopyDone,
-                            });
-                        }
-                    },
                     _ => {
                         return Err(error::WireError::InvalidProtocolState {
                             phase: self.head_phase(),
@@ -1010,25 +945,13 @@ impl ActiveExchange {
         extended: PipelineState,
         event: error::ProtocolEvent,
     ) -> Result<(), error::WireError> {
-        match self.queued.front_mut() {
-            Some(QueuedExchange::Simple(state @ SimpleState::Running)) => {
+        match self.head_state_mut() {
+            HeadStateMut::Simple(state @ SimpleState::Running) => {
                 *state = simple;
             }
-            Some(QueuedExchange::Extended(state @ PipelineState::Active)) => {
+            HeadStateMut::Extended(state @ PipelineState::Active) => {
                 *state = extended;
             }
-            None => match &mut self.unsynced {
-                UnsyncedExtended::Pending {
-                    state: state @ PipelineState::Active,
-                    ..
-                } => *state = extended,
-                _ => {
-                    return Err(error::WireError::InvalidProtocolState {
-                        phase: self.head_phase(),
-                        event,
-                    });
-                }
-            },
             _ => {
                 return Err(error::WireError::InvalidProtocolState {
                     phase: self.head_phase(),

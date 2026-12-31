@@ -43,6 +43,7 @@ export const VIRTUAL_CLOCK_SEARCH_PATH_SQL =
   'SET search_path = pgsim_clock, "$user", public, pg_catalog;';
 
 const ASCII_WHITESPACE_EDGE = /^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g;
+const ASCII_DIGITS = /^[0-9]+$/;
 const SQL_FINGERPRINT_HEX = /^[0-9a-f]{16}$/;
 const ASCII_HEX = /^[0-9a-fA-F]+$/;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
@@ -63,6 +64,13 @@ declare const effectLabelBrand: unique symbol;
  * with no ASCII control characters (`0x00..=0x1f` or `0x7f`).
  */
 export type EffectLabel = string & { readonly [effectLabelBrand]: true };
+
+declare const externalFaultSpecBrand: unique symbol;
+/**
+ * Validated `--external-fault` specification in `<worker>:<occurrence>:<fault>` or
+ * `<worker>:<label>:<occurrence>:<fault>` format.
+ */
+export type ExternalFaultSpec = string & { readonly [externalFaultSpecBrand]: true };
 
 declare const stepIndexBrand: unique symbol;
 export type StepIndex = number & { readonly [stepIndexBrand]: true };
@@ -536,29 +544,101 @@ export function parseExternalFault(raw: unknown, field = "fault"): ExternalFault
   return raw as ExternalFault;
 }
 
+function parseU32Digits(
+  raw: string,
+  context: string,
+  fieldName: string,
+  field: string,
+): number {
+  if (!ASCII_DIGITS.test(raw)) {
+    throw new ParseError(
+      `invalid external fault spec '${context}': ${fieldName} must be an unsigned integer`,
+      field,
+    );
+  }
+
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed > MAX_WORKER_ID) {
+    throw new ParseError(
+      `invalid external fault spec '${context}': ${fieldName} overflows u32`,
+      field,
+    );
+  }
+
+  return parsed;
+}
+
 /**
- * Validate an `externalFaults` array of `--external-fault` specifications,
- * rejecting non-arrays, non-string entries, empty or whitespace-only entries,
- * and leading-dash values.
+ * Parse and validate a single `--external-fault` specification matching
+ * `<worker>:<occurrence>:<fault>` or `<worker>:<label>:<occurrence>:<fault>`.
+ *
+ * Colons inside `<label>` are preserved losslessly by splitting off `<worker>` at the
+ * first `:`, `<fault>` at the last `:`, and `<occurrence>` at the last `:` of the remainder.
+ */
+export function parseExternalFaultSpec(
+  raw: unknown,
+  field = "externalFaults",
+): ExternalFaultSpec {
+  if (typeof raw !== "string") {
+    throw new ParseError(`${field} entries must be strings`, field);
+  }
+
+  const workerSep = raw.indexOf(":");
+  if (workerSep === -1) {
+    throw new ParseError(
+      `invalid external fault spec '${raw}': expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>`,
+      field,
+    );
+  }
+
+  const workerRaw = raw.slice(0, workerSep);
+  const rest = raw.slice(workerSep + 1);
+  const faultSep = rest.lastIndexOf(":");
+  if (faultSep === -1) {
+    throw new ParseError(
+      `invalid external fault spec '${raw}': expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>`,
+      field,
+    );
+  }
+
+  const beforeFault = rest.slice(0, faultSep);
+  const faultRaw = rest.slice(faultSep + 1);
+  const labelSep = beforeFault.lastIndexOf(":");
+  let occurrenceRaw: string;
+  if (labelSep !== -1) {
+    const labelRaw = beforeFault.slice(0, labelSep);
+    occurrenceRaw = beforeFault.slice(labelSep + 1);
+    try {
+      parseEffectLabel(labelRaw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ParseError(`invalid external fault spec '${raw}': ${msg}`, field);
+    }
+  } else {
+    occurrenceRaw = beforeFault;
+  }
+
+  const workerDigits = workerRaw.startsWith("w") ? workerRaw.slice(1) : workerRaw;
+  parseU32Digits(workerDigits, raw, "worker id", field);
+  parseU32Digits(occurrenceRaw, raw, "occurrence index", field);
+  parseExternalFault(faultRaw, field);
+
+  return raw as ExternalFaultSpec;
+}
+
+/**
+ * Parse and validate an `externalFaults` array of `--external-fault` specifications,
+ * rejecting non-arrays, non-string entries, and malformed specs.
  */
 export function parseExternalFaultSpecs(
   raw: unknown,
   field = "externalFaults",
-): readonly string[] {
+): readonly ExternalFaultSpec[] {
   if (!Array.isArray(raw)) {
     throw new ParseError(`${field} must be an array of strings`, field);
   }
 
-  for (const entry of raw) {
-    if (typeof entry !== "string" || entry.trim().length === 0) {
-      throw new ParseError(`${field} entries must be non-empty strings`, field);
-    }
-    if (entry.startsWith("-")) {
-      throw new ParseError(`${field} entries must not start with '-'`, field);
-    }
-  }
-
-  return raw;
+  return raw.map((entry) => parseExternalFaultSpec(entry, field));
 }
 
 /**
@@ -731,6 +811,24 @@ export function parseTlsConfig(input: TlsConfigInput): ParsedTlsConfig {
     ...(clientTlsCert !== undefined ? { clientTlsCert } : {}),
     ...(clientTlsKey !== undefined ? { clientTlsKey } : {}),
   };
+}
+
+/**
+ * Append validated TLS CLI flags from a {@link ParsedTlsConfig} to `args`.
+ */
+export function appendTlsArgs(args: string[], tls: ParsedTlsConfig): void {
+  if (tls.upstreamTls !== undefined) {
+    args.push("--upstream-tls", tls.upstreamTls);
+  }
+  if (tls.upstreamCaCert !== undefined) {
+    args.push("--upstream-ca-cert", tls.upstreamCaCert);
+  }
+  if (tls.clientTlsCert !== undefined) {
+    args.push("--client-tls-cert", tls.clientTlsCert);
+  }
+  if (tls.clientTlsKey !== undefined) {
+    args.push("--client-tls-key", tls.clientTlsKey);
+  }
 }
 
 /**

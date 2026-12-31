@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use pgsim_core::ids;
-use pgwire_core::{backend, error as wire_error, frame, frontend, handshake, session};
+use pgwire_core::{backend, frame, frontend, handshake, session};
 use tokio::{io::copy_bidirectional, net::TcpStream, sync::watch};
 
 use crate::{broker, config, connection, error, tls, transport};
@@ -150,11 +150,8 @@ impl HandshakeHandler {
                     return Ok(Some((client, packet, auth)));
                 }
                 _ => {
-                    return Err(error::ProxyError::Wire(
-                        wire_error::WireError::InvalidProtocolState {
-                            phase: wire_error::ProtocolPhase::Handshake,
-                            event: wire_error::ProtocolEvent::StartupPacket,
-                        },
+                    return Err(error::ProxyError::HandshakeViolation(
+                        error::HandshakeViolation::UnexpectedStartupStep,
                     ));
                 }
             }
@@ -167,11 +164,8 @@ impl HandshakeHandler {
         mut client: transport::FramedStream,
     ) -> Result<transport::FramedStream, error::ProxyError> {
         let tls::ClientTls::Terminate(server_tls) = &self.config.tls.client else {
-            return Err(error::ProxyError::Wire(
-                wire_error::WireError::InvalidProtocolState {
-                    phase: wire_error::ProtocolPhase::Handshake,
-                    event: wire_error::ProtocolEvent::UpgradeTls,
-                },
+            return Err(error::ProxyError::HandshakeViolation(
+                error::HandshakeViolation::UpgradeTls,
             ));
         };
 
@@ -179,20 +173,14 @@ impl HandshakeHandler {
 
         let (stream, leftover) = client.into_parts();
         if !leftover.is_empty() {
-            return Err(error::ProxyError::Wire(
-                wire_error::WireError::InvalidProtocolState {
-                    phase: wire_error::ProtocolPhase::Handshake,
-                    event: wire_error::ProtocolEvent::PipelinedBytesBeforeTls,
-                },
+            return Err(error::ProxyError::HandshakeViolation(
+                error::HandshakeViolation::PipelinedBytesBeforeTls,
             ));
         }
 
         let transport::TransportStream::Plain(tcp) = stream else {
-            return Err(error::ProxyError::Wire(
-                wire_error::WireError::InvalidProtocolState {
-                    phase: wire_error::ProtocolPhase::Handshake,
-                    event: wire_error::ProtocolEvent::NestedTlsUpgrade,
-                },
+            return Err(error::ProxyError::HandshakeViolation(
+                error::HandshakeViolation::NestedTlsUpgrade,
             ));
         };
 
@@ -230,20 +218,14 @@ impl HandshakeHandler {
 
             let (stream, leftover) = backend.into_parts();
             if !leftover.is_empty() {
-                return Err(error::ProxyError::Wire(
-                    wire_error::WireError::InvalidProtocolState {
-                        phase: wire_error::ProtocolPhase::Handshake,
-                        event: wire_error::ProtocolEvent::UnexpectedUpstreamBytesBeforeTls,
-                    },
+                return Err(error::ProxyError::HandshakeViolation(
+                    error::HandshakeViolation::UnexpectedUpstreamBytesBeforeTls,
                 ));
             }
 
             let transport::TransportStream::Plain(tcp) = stream else {
-                return Err(error::ProxyError::Wire(
-                    wire_error::WireError::InvalidProtocolState {
-                        phase: wire_error::ProtocolPhase::Handshake,
-                        event: wire_error::ProtocolEvent::NestedUpstreamTlsUpgrade,
-                    },
+                return Err(error::ProxyError::HandshakeViolation(
+                    error::HandshakeViolation::NestedUpstreamTlsUpgrade,
                 ));
             };
 
@@ -357,11 +339,8 @@ impl HandshakeHandler {
                         handshake::AuthStep::Ready(session) => break session,
                         handshake::AuthStep::Failed { .. } => return Ok(HandshakeOutcome::Done),
                         _ => {
-                            return Err(error::ProxyError::Wire(
-                                wire_error::WireError::InvalidProtocolState {
-                                    phase: wire_error::ProtocolPhase::Authenticating,
-                                    event: wire_error::ProtocolEvent::AuthStepOutcome,
-                                },
+                            return Err(error::ProxyError::HandshakeViolation(
+                                error::HandshakeViolation::AuthStepOutcome,
                             ));
                         }
                     }
@@ -388,11 +367,8 @@ impl HandshakeHandler {
                             return Ok(HandshakeOutcome::Done);
                         }
                         _ => {
-                            return Err(error::ProxyError::Wire(
-                                wire_error::WireError::InvalidProtocolState {
-                                    phase: wire_error::ProtocolPhase::Authenticating,
-                                    event: wire_error::ProtocolEvent::AuthFrontendStepOutcome,
-                                },
+                            return Err(error::ProxyError::HandshakeViolation(
+                                error::HandshakeViolation::AuthFrontendStepOutcome,
                             ));
                         }
                     }

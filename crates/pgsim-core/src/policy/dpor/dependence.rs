@@ -451,7 +451,16 @@ impl TryFrom<RawAccessFootprint> for AccessFootprint {
                     }
                 }
 
-                // Advisory lock mode non-emptiness is enforced by `advisory_map_serde::deserialize`.
+                for (&key, modes) in &advisory {
+                    if modes.is_empty() {
+                        return Err(error::CoreError::EmptyAdvisoryLockModes {
+                            classid: key.classid(),
+                            objid: key.objid(),
+                            objsubid: key.objsubid(),
+                        });
+                    }
+                }
+
                 Ok(Self(AccessFootprintInner::Observed {
                     relations,
                     advisory,
@@ -701,16 +710,14 @@ mod advisory_map_serde {
         let mut map = BTreeMap::new();
 
         for (key, modes) in entries {
-            if modes.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "advisory lock entry {key} must have a non-empty mode set"
-                )));
-            }
-
             if map.insert(key, modes).is_some() {
-                return Err(serde::de::Error::custom(format!(
-                    "duplicate advisory lock entry {key}"
-                )));
+                return Err(serde::de::Error::custom(
+                    super::error::CoreError::DuplicateAdvisoryLockKey {
+                        classid: key.classid(),
+                        objid: key.objid(),
+                        objsubid: key.objsubid(),
+                    },
+                ));
             }
         }
 
@@ -774,5 +781,38 @@ mod tests {
         let json = serde_json::to_string(&merged).unwrap();
         let decoded: AccessFootprint = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, merged);
+    }
+
+    #[test]
+    fn deserialize_rejects_empty_advisory_lock_modes() {
+        let key = AdvisoryLockKey::from_pg_locks(7, 42, 2).unwrap();
+        let json = r#"{"observed":{"relations":{},"advisory":[[{"classid":7,"objid":42,"objsubid":2},[]]]}}"#;
+
+        let err = serde_json::from_str::<AccessFootprint>(json).unwrap_err();
+        let expected = error::CoreError::EmptyAdvisoryLockModes {
+            classid: key.classid(),
+            objid: key.objid(),
+            objsubid: key.objsubid(),
+        };
+
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn deserialize_rejects_duplicate_advisory_lock_key() {
+        let key = AdvisoryLockKey::from_pg_locks(7, 42, 2).unwrap();
+        let json = r#"{"observed":{"relations":{},"advisory":[[{"classid":7,"objid":42,"objsubid":2},["share"]],[{"classid":7,"objid":42,"objsubid":2},["exclusive"]]]}}"#;
+
+        let err = serde_json::from_str::<AccessFootprint>(json).unwrap_err();
+        let expected = error::CoreError::DuplicateAdvisoryLockKey {
+            classid: key.classid(),
+            objid: key.objid(),
+            objsubid: key.objsubid(),
+        };
+
+        assert!(
+            err.to_string().starts_with(&expected.to_string()),
+            "unexpected error: {err}"
+        );
     }
 }

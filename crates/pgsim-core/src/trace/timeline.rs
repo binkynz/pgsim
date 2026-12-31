@@ -195,7 +195,7 @@ impl trace::Trace {
     /// this trace, ending with a trailing newline.
     ///
     /// Unsafe terminal characters and HTML/Markdown metacharacters in `title` are escaped; blank
-    /// or whitespace-only titles fall back to [`DEFAULT_MARKDOWN_TITLE`]. The fenced block length
+    /// or whitespace-only titles fall back to "Trace Summary". The fenced block length
     /// expands when needed so trace contents cannot close the code fence prematurely.
     #[must_use]
     pub fn render_markdown_summary_with_options(

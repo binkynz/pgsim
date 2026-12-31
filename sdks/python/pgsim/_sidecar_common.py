@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
 from ._protocol import (
@@ -22,15 +22,15 @@ from ._protocol import (
     _validate_timeout,
 )
 from ._runner_exec import (
+    _ParsedClockConfig,
+    _ParsedExternalFaultSpec,
+    _ParsedTlsConfig,
     _append_external_fault_args,
-    _append_tls_args,
-    _validate_external_fault_spec,
-    _validate_external_fault_specs,
+    _parse_external_fault_specs,
     _validate_extra_args,
     _validate_fault_spec,
     _validate_fault_specs,
     _validate_optional_trace_out,
-    _validate_tls_args,
 )
 from .binary import resolve_binary
 from .errors import SidecarError, SidecarProtocolError, SidecarStartupError
@@ -44,9 +44,7 @@ from .types import (
     FaultPolicyInput,
     HostPort,
     ListenAddress,
-    MAX_SIM_TIMESTAMP_MICROS,
     MAX_WORKER_ID,
-    MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
     UpstreamTlsMode,
     UpstreamTlsModeInput,
@@ -159,6 +157,11 @@ class SidecarConfig:
     extra_args: tuple[str, ...] = ()
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
     shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
+    _parsed_clock: _ParsedClockConfig = field(init=False, repr=False, compare=False)
+    _parsed_tls: _ParsedTlsConfig = field(init=False, repr=False, compare=False)
+    _parsed_external_faults: tuple[_ParsedExternalFaultSpec, ...] = field(
+        init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.upstream, PostgresEndpoint):
@@ -177,36 +180,29 @@ class SidecarConfig:
             object.__setattr__(
                 self, "attribution", AttributionMode.coerce(self.attribution)
             )
-        if self.clock_initial_us is not None:
-            _validate_non_bool_int_range(
-                self.clock_initial_us,
-                "clock_initial_us",
-                minimum=MIN_SIM_TIMESTAMP_MICROS,
-                maximum=MAX_SIM_TIMESTAMP_MICROS,
-            )
-        if self.clock_step_us is not None:
-            _validate_non_bool_int_range(
-                self.clock_step_us,
-                "clock_step_us",
-                minimum=0,
-                maximum=_MAX_U64,
-            )
-        parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        parsed_clock = _ParsedClockConfig.parse(
+            self.clock_initial_us,
+            self.clock_step_us,
+            type_error=ValueError,
+        )
+        object.__setattr__(self, "_parsed_clock", parsed_clock)
+        parsed_tls = _ParsedTlsConfig.parse(
             upstream_tls=self.upstream_tls,
             upstream_ca_cert=self.upstream_ca_cert,
             client_tls_cert=self.client_tls_cert,
             client_tls_key=self.client_tls_key,
         )
-        object.__setattr__(self, "upstream_tls", parsed_tls)
-        object.__setattr__(self, "upstream_ca_cert", ca_cert)
-        object.__setattr__(self, "client_tls_cert", client_cert)
-        object.__setattr__(self, "client_tls_key", client_key)
+        object.__setattr__(self, "upstream_tls", parsed_tls.upstream_tls)
+        object.__setattr__(self, "upstream_ca_cert", parsed_tls.upstream_ca_cert)
+        object.__setattr__(self, "client_tls_cert", parsed_tls.client_tls_cert)
+        object.__setattr__(self, "client_tls_key", parsed_tls.client_tls_key)
+        object.__setattr__(self, "_parsed_tls", parsed_tls)
         if not isinstance(self.external_faults, tuple) or not all(
             isinstance(spec, str) for spec in self.external_faults
         ):
             raise ValueError("external_faults must be a tuple of strings")
-        for spec in self.external_faults:
-            _validate_external_fault_spec(spec)
+        parsed_external_faults = _parse_external_fault_specs(self.external_faults)
+        object.__setattr__(self, "_parsed_external_faults", parsed_external_faults)
         if self.trace_out is not None and (
             not isinstance(self.trace_out, str) or not self.trace_out.strip()
         ):
@@ -219,6 +215,58 @@ class SidecarConfig:
             raise ValueError("extra_args must not contain '--'")
         _validate_timeout(self.startup_timeout, "startup_timeout")
         _validate_timeout(self.shutdown_timeout, "shutdown_timeout")
+
+    @classmethod
+    def _from_parsed(
+        cls,
+        *,
+        upstream: PostgresEndpoint,
+        binary: str,
+        mode: SidecarMode,
+        listen: ListenAddress,
+        rpc_listen: ListenAddress,
+        fault_policy: FaultPolicy | None,
+        attribution: AttributionMode | None,
+        parsed_clock: _ParsedClockConfig,
+        parsed_tls: _ParsedTlsConfig,
+        parsed_external_faults: tuple[_ParsedExternalFaultSpec, ...],
+        setup_sql: str | None,
+        reset_sql: str | None,
+        trace_out: str | None,
+        extra_args: tuple[str, ...],
+        startup_timeout: float,
+        shutdown_timeout: float,
+    ) -> SidecarConfig:
+        """Construct a :class:`SidecarConfig` from pre-validated components without re-parsing."""
+        cfg = object.__new__(cls)
+        object.__setattr__(cfg, "upstream", upstream)
+        object.__setattr__(cfg, "binary", binary)
+        object.__setattr__(cfg, "mode", mode)
+        object.__setattr__(cfg, "listen", listen)
+        object.__setattr__(cfg, "rpc_listen", rpc_listen)
+        object.__setattr__(cfg, "fault_policy", fault_policy)
+        object.__setattr__(cfg, "attribution", attribution)
+        object.__setattr__(cfg, "clock_initial_us", parsed_clock.clock_initial_us)
+        object.__setattr__(cfg, "clock_step_us", parsed_clock.clock_step_us)
+        object.__setattr__(cfg, "upstream_tls", parsed_tls.upstream_tls)
+        object.__setattr__(cfg, "upstream_ca_cert", parsed_tls.upstream_ca_cert)
+        object.__setattr__(cfg, "client_tls_cert", parsed_tls.client_tls_cert)
+        object.__setattr__(cfg, "client_tls_key", parsed_tls.client_tls_key)
+        object.__setattr__(
+            cfg,
+            "external_faults",
+            tuple(spec.to_cli_arg() for spec in parsed_external_faults),
+        )
+        object.__setattr__(cfg, "setup_sql", setup_sql)
+        object.__setattr__(cfg, "reset_sql", reset_sql)
+        object.__setattr__(cfg, "trace_out", trace_out)
+        object.__setattr__(cfg, "extra_args", extra_args)
+        object.__setattr__(cfg, "startup_timeout", startup_timeout)
+        object.__setattr__(cfg, "shutdown_timeout", shutdown_timeout)
+        object.__setattr__(cfg, "_parsed_clock", parsed_clock)
+        object.__setattr__(cfg, "_parsed_tls", parsed_tls)
+        object.__setattr__(cfg, "_parsed_external_faults", parsed_external_faults)
+        return cfg
 
     @classmethod
     def create(
@@ -253,10 +301,15 @@ class SidecarConfig:
         """Build a validated :class:`SidecarConfig`, rejecting illegal cross-mode options."""
         resolved_binary = resolve_binary(binary)
         faults_tuple = tuple(_validate_fault_specs(faults))
-        external_faults_tuple = tuple(_validate_external_fault_specs(external_faults))
+        parsed_external_faults = _parse_external_fault_specs(external_faults)
         extra_args_tuple = tuple(_validate_extra_args(extra_args))
         validated_trace_out = _validate_optional_trace_out(trace_out)
-        parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        parsed_clock = _ParsedClockConfig.parse(
+            clock_initial_us,
+            clock_step_us,
+            type_error=ValueError,
+        )
+        parsed_tls = _ParsedTlsConfig.parse(
             upstream_tls=upstream_tls,
             upstream_ca_cert=upstream_ca_cert,
             client_tls_cert=client_tls_cert,
@@ -266,6 +319,8 @@ class SidecarConfig:
             raise TypeError(f"setup_sql must be a str or None, got {type(setup_sql).__name__}")
         if reset_sql is not None and not isinstance(reset_sql, str):
             raise TypeError(f"reset_sql must be a str or None, got {type(reset_sql).__name__}")
+        _validate_timeout(startup_timeout, "startup_timeout")
+        _validate_timeout(shutdown_timeout, "shutdown_timeout")
         mode: SidecarMode
         if replay_trace is not None:
             if (
@@ -293,7 +348,7 @@ class SidecarConfig:
                 faults=faults_tuple,
             )
 
-        return cls(
+        return cls._from_parsed(
             upstream=PostgresEndpoint.coerce(upstream),
             binary=resolved_binary,
             mode=mode,
@@ -303,13 +358,9 @@ class SidecarConfig:
             attribution=(
                 AttributionMode.coerce(attribution) if attribution is not None else None
             ),
-            clock_initial_us=clock_initial_us,
-            clock_step_us=clock_step_us,
-            upstream_tls=parsed_tls,
-            upstream_ca_cert=ca_cert,
-            client_tls_cert=client_cert,
-            client_tls_key=client_key,
-            external_faults=external_faults_tuple,
+            parsed_clock=parsed_clock,
+            parsed_tls=parsed_tls,
+            parsed_external_faults=parsed_external_faults,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
@@ -368,18 +419,9 @@ class SidecarConfig:
             cmd.extend(["--fault-policy", self.fault_policy.value])
         if self.attribution is not None:
             cmd.extend(["--attribution", self.attribution.value])
-        if self.clock_initial_us is not None:
-            cmd.extend(["--clock-initial-us", str(self.clock_initial_us)])
-        if self.clock_step_us is not None:
-            cmd.extend(["--clock-step-us", str(self.clock_step_us)])
-        _append_tls_args(
-            cmd,
-            upstream_tls=self.upstream_tls,
-            upstream_ca_cert=self.upstream_ca_cert,
-            client_tls_cert=self.client_tls_cert,
-            client_tls_key=self.client_tls_key,
-        )
-        _append_external_fault_args(cmd, self.external_faults)
+        self._parsed_clock.append_args(cmd)
+        self._parsed_tls.append_args(cmd)
+        _append_external_fault_args(cmd, self._parsed_external_faults)
         if self.setup_sql is not None:
             cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:

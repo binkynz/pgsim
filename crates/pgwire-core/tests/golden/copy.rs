@@ -323,3 +323,45 @@ fn simple_copy_in_error_keeps_copy_controls_and_rejects_sync_and_execute() {
         session::Exchange::Simple(session::SimpleState::Running)
     );
 }
+
+#[test]
+fn extended_message_during_copy_at_max_depth_returns_invalid_protocol_state() {
+    let lim = common::make_limits(256, 1);
+    let empty = wire::WireStr::new("").unwrap();
+    let execute = frontend::FrontendView::Execute {
+        portal: empty,
+        max_rows: 0,
+    };
+
+    // Extended(CopyIn) at unsynced depth == max_pipeline_depth (1).
+    let mut copy_in_sess = common::TestSession::begin(lim, version::ProtocolVersion::V3_0, &[]);
+    copy_in_sess.step_fe(&execute);
+    assert_eq!(copy_in_sess.unsynced_depth(), 1);
+    let copy_in = backend::BackendView::CopyInResponse(
+        backend::CopyResponse::new(backend::CopyFormat::Text, &[0, 0]).unwrap(),
+    );
+    copy_in_sess.step_be(&copy_in);
+    assert_eq!(
+        copy_in_sess.on_frontend(&execute),
+        Err(error::WireError::InvalidProtocolState {
+            phase: error::ProtocolPhase::ExtendedCopyIn,
+            event: error::ProtocolEvent::Execute,
+        })
+    );
+
+    // Extended(CopyOut) at unsynced depth == max_pipeline_depth (1).
+    let mut copy_out_sess = common::TestSession::begin(lim, version::ProtocolVersion::V3_0, &[]);
+    copy_out_sess.step_fe(&execute);
+    assert_eq!(copy_out_sess.unsynced_depth(), 1);
+    let copy_out = backend::BackendView::CopyOutResponse(
+        backend::CopyResponse::new(backend::CopyFormat::Text, &[]).unwrap(),
+    );
+    copy_out_sess.step_be(&copy_out);
+    assert_eq!(
+        copy_out_sess.on_frontend(&execute),
+        Err(error::WireError::InvalidProtocolState {
+            phase: error::ProtocolPhase::ExtendedCopyOut,
+            event: error::ProtocolEvent::Execute,
+        })
+    );
+}

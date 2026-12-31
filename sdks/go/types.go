@@ -461,6 +461,96 @@ func (f ExternalFault) Validate() error {
 // String returns the wire string representation of f.
 func (f ExternalFault) String() string { return string(f) }
 
+func parseU32Digits(raw, context, fieldName string) (uint32, error) {
+	if len(raw) == 0 {
+		return 0, fmt.Errorf("invalid external fault spec %q: %s must be an unsigned integer", context, fieldName)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("invalid external fault spec %q: %s must be an unsigned integer", context, fieldName)
+		}
+	}
+	parsed, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid external fault spec %q: %s overflows u32", context, fieldName)
+	}
+	return uint32(parsed), nil
+}
+
+// ExternalFaultSpec is a parsed --external-fault specification matching
+// <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>.
+type ExternalFaultSpec struct {
+	Worker     WorkerID
+	Label      EffectLabel
+	HasLabel   bool
+	Occurrence uint32
+	Fault      ExternalFault
+	raw        string
+}
+
+// ParseExternalFaultSpec parses <worker>:<occurrence>:<fault> or
+// <worker>:<label>:<occurrence>:<fault>, preserving colons inside label losslessly.
+func ParseExternalFaultSpec(raw string) (ExternalFaultSpec, error) {
+	workerRaw, rest, ok := strings.Cut(raw, ":")
+	if !ok {
+		return ExternalFaultSpec{}, fmt.Errorf("invalid external fault spec %q: expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>", raw)
+	}
+
+	faultSep := strings.LastIndexByte(rest, ':')
+	if faultSep == -1 {
+		return ExternalFaultSpec{}, fmt.Errorf("invalid external fault spec %q: expected <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>", raw)
+	}
+	beforeFault := rest[:faultSep]
+	faultRaw := rest[faultSep+1:]
+
+	var label EffectLabel
+	var hasLabel bool
+	occRaw := beforeFault
+	if labelSep := strings.LastIndexByte(beforeFault, ':'); labelSep != -1 {
+		parsedLabel, err := ParseEffectLabel(beforeFault[:labelSep])
+		if err != nil {
+			return ExternalFaultSpec{}, fmt.Errorf("invalid external fault spec %q: %w", raw, err)
+		}
+		label = parsedLabel
+		hasLabel = true
+		occRaw = beforeFault[labelSep+1:]
+	}
+
+	workerDigits := strings.TrimPrefix(workerRaw, "w")
+	workerVal, err := parseU32Digits(workerDigits, raw, "worker id")
+	if err != nil {
+		return ExternalFaultSpec{}, err
+	}
+	occurrence, err := parseU32Digits(occRaw, raw, "occurrence index")
+	if err != nil {
+		return ExternalFaultSpec{}, err
+	}
+	fault, err := ParseExternalFault(faultRaw)
+	if err != nil {
+		return ExternalFaultSpec{}, fmt.Errorf("invalid external fault spec %q: %w", raw, err)
+	}
+
+	return ExternalFaultSpec{
+		Worker:     WorkerID(workerVal),
+		Label:      label,
+		HasLabel:   hasLabel,
+		Occurrence: occurrence,
+		Fault:      fault,
+		raw:        raw,
+	}, nil
+}
+
+// String returns the CLI flag string representation of s.
+func (s ExternalFaultSpec) String() string {
+	if s.raw != "" {
+		return s.raw
+	}
+	if s.HasLabel {
+		return fmt.Sprintf("w%d:%s:%d:%s", s.Worker, s.Label, s.Occurrence, s.Fault)
+	}
+	return fmt.Sprintf("w%d:%d:%s", s.Worker, s.Occurrence, s.Fault)
+}
+
 // ChoiceDomain is a validated positive choice domain size (n >= 1).
 type ChoiceDomain struct {
 	n int
@@ -809,53 +899,70 @@ type TLSOptions struct {
 	ClientTLSKey   string
 }
 
-// Validate checks TLS mode, flag pairing, and path constraints without reading the filesystem.
-func (t TLSOptions) Validate() error {
+type parsedTLSOptions struct {
+	upstreamTLS    UpstreamTlsMode
+	upstreamCACert string
+	clientTLSCert  string
+	clientTLSKey   string
+}
+
+func (t TLSOptions) parse() (parsedTLSOptions, error) {
 	if t.UpstreamTLS != "" && !t.UpstreamTLS.Valid() {
-		return fmt.Errorf("invalid upstream TLS mode %q: expected %q, %q, %q, or %q", t.UpstreamTLS, UpstreamTLSDisabled, UpstreamTLSRequire, UpstreamTLSVerifyCA, UpstreamTLSVerifyFull)
+		return parsedTLSOptions{}, fmt.Errorf("invalid upstream TLS mode %q: expected %q, %q, %q, or %q", t.UpstreamTLS, UpstreamTLSDisabled, UpstreamTLSRequire, UpstreamTLSVerifyCA, UpstreamTLSVerifyFull)
 	}
 	if t.UpstreamCACert != "" {
 		if err := validateTLSPath("upstream_ca_cert", t.UpstreamCACert); err != nil {
-			return err
+			return parsedTLSOptions{}, err
 		}
 		if t.UpstreamTLS == "" || t.UpstreamTLS == UpstreamTLSDisabled {
-			return fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSDisabled)
+			return parsedTLSOptions{}, fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSDisabled)
 		}
 		if t.UpstreamTLS == UpstreamTLSRequire {
-			return fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSRequire)
+			return parsedTLSOptions{}, fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSRequire)
 		}
 	}
 	if t.ClientTLSCert != "" {
 		if err := validateTLSPath("client_tls_cert", t.ClientTLSCert); err != nil {
-			return err
+			return parsedTLSOptions{}, err
 		}
 	}
 	if t.ClientTLSKey != "" {
 		if err := validateTLSPath("client_tls_key", t.ClientTLSKey); err != nil {
-			return err
+			return parsedTLSOptions{}, err
 		}
 	}
 	if (t.ClientTLSCert == "") != (t.ClientTLSKey == "") {
 		if t.ClientTLSCert != "" {
-			return fmt.Errorf("client_tls_cert requires client_tls_key")
+			return parsedTLSOptions{}, fmt.Errorf("client_tls_cert requires client_tls_key")
 		}
-		return fmt.Errorf("client_tls_key requires client_tls_cert")
+		return parsedTLSOptions{}, fmt.Errorf("client_tls_key requires client_tls_cert")
 	}
-	return nil
+	return parsedTLSOptions{
+		upstreamTLS:    t.UpstreamTLS,
+		upstreamCACert: t.UpstreamCACert,
+		clientTLSCert:  t.ClientTLSCert,
+		clientTLSKey:   t.ClientTLSKey,
+	}, nil
 }
 
-func (t TLSOptions) appendArgs(args []string) []string {
-	if t.UpstreamTLS != "" {
-		args = append(args, "--upstream-tls", t.UpstreamTLS.String())
+// Validate checks TLS mode, flag pairing, and path constraints without reading the filesystem.
+func (t TLSOptions) Validate() error {
+	_, err := t.parse()
+	return err
+}
+
+func (t parsedTLSOptions) appendArgs(args []string) []string {
+	if t.upstreamTLS != "" {
+		args = append(args, "--upstream-tls", t.upstreamTLS.String())
 	}
-	if t.UpstreamCACert != "" {
-		args = append(args, "--upstream-ca-cert", t.UpstreamCACert)
+	if t.upstreamCACert != "" {
+		args = append(args, "--upstream-ca-cert", t.upstreamCACert)
 	}
-	if t.ClientTLSCert != "" {
-		args = append(args, "--client-tls-cert", t.ClientTLSCert)
+	if t.clientTLSCert != "" {
+		args = append(args, "--client-tls-cert", t.clientTLSCert)
 	}
-	if t.ClientTLSKey != "" {
-		args = append(args, "--client-tls-key", t.ClientTLSKey)
+	if t.clientTLSKey != "" {
+		args = append(args, "--client-tls-key", t.clientTLSKey)
 	}
 	return args
 }

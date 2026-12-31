@@ -152,7 +152,7 @@ impl SimConfig {
     /// Explicitly overrides the isolation level reported to fault-gating policies.
     ///
     /// This field is the single authority for isolation overrides and is applied exclusively when
-    /// building the proxy configuration via [`Self::to_proxy_config`].
+    /// building the proxy configuration.
     #[must_use]
     pub const fn with_isolation_override(mut self, level: fault::IsolationLevel) -> Self {
         self.isolation_override = Some(level);

@@ -83,7 +83,8 @@ func launchSidecar(ctx context.Context, common commonSidecarConfig, mode sidecar
 	if common.upstream.IsZero() {
 		return nil, newSidecarError("config", "upstream endpoint must not be empty", "", ErrInvalidEndpoint)
 	}
-	if err := common.tls.Validate(); err != nil {
+	parsedTLS, err := common.tls.parse()
+	if err != nil {
 		return nil, newSidecarError("config", err.Error(), "", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -102,7 +103,7 @@ func launchSidecar(ctx context.Context, common commonSidecarConfig, mode sidecar
 		return nil, newSidecarError("config", err.Error(), "", err)
 	}
 
-	args := buildSidecarArgs(common, mode)
+	args := buildSidecarArgs(common, mode, parsedTLS)
 
 	s := &ProxySidecar{
 		upstream:        common.upstream,

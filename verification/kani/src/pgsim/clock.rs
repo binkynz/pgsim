@@ -4,15 +4,17 @@ use pgsim_core::{clock, error};
 
 fn check_timestamp_range_and_monotonicity(initial_raw: i64, delta_a: u64, delta_b: u64) {
     let parsed = clock::SimTimestamp::from_epoch_micros(initial_raw);
-    let in_range = (clock::MIN_SIM_TIMESTAMP_MICROS..=clock::MAX_SIM_TIMESTAMP_MICROS)
-        .contains(&initial_raw);
+    let in_range =
+        (clock::MIN_SIM_TIMESTAMP_MICROS..=clock::MAX_SIM_TIMESTAMP_MICROS).contains(&initial_raw);
 
     assert_eq!(parsed.is_ok(), in_range);
 
     let Ok(initial) = parsed else {
         assert_eq!(
             parsed,
-            Err(error::CoreError::InvalidTimestamp { micros: initial_raw })
+            Err(error::CoreError::InvalidTimestamp {
+                micros: initial_raw
+            })
         );
         return;
     };
@@ -36,10 +38,7 @@ fn check_timestamp_range_and_monotonicity(initial_raw: i64, delta_a: u64, delta_
             assert_eq!(sim_clock.now(), Some(after_d1));
 
             let cfg = sim_clock.config();
-            assert_eq!(
-                cfg,
-                Some(clock::VirtualClockConfig::new(initial, d2))
-            );
+            assert_eq!(cfg, Some(clock::VirtualClockConfig::new(initial, d2)));
 
             match sim_clock.on_step_completed() {
                 Ok(Some((step_delta, after_d2))) => {

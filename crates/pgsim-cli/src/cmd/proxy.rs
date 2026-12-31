@@ -44,26 +44,23 @@ impl ProxyCmd {
         let fault_policy = self.server.fault_policy.to_fault_policy();
         let scheduled = self.faults.into_iter().map(|spec| spec.0).collect();
         let fault_plan = fault::FaultPlan::new(scheduled, fault_policy);
-        let clock = self.server.proxy.clock.resolve()?;
-        let tls = self.server.proxy.tls_resolved()?;
-        let external_faults =
-            args::resolve_external_fault_plan(&self.server.proxy.external_faults, None)?;
+        let resolved = self.server.proxy.resolve_base()?.resolve(None)?;
 
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
                 listen: self.server.listen,
                 rpc_listen: self.server.rpc_listen,
-                upstream: self.server.proxy.target.upstream,
+                upstream: resolved.upstream,
                 seed: pct_args.seed,
                 mode: policy::ExplorationMode::Pct,
-                reset_sql: self.server.proxy.reset_sql,
+                reset_sql: resolved.reset_sql,
                 lock_observation: proxy_config::LockObservationMode::WaitOnly,
-                attribution: self.server.proxy.attribution.to_attribution_mode(),
-                clock,
-                tls,
-                external_faults,
+                attribution: resolved.attribution,
+                clock: resolved.clock,
+                tls: resolved.tls,
+                external_faults: resolved.external_faults,
             },
-            setup_sql: self.server.proxy.setup_sql,
+            setup_sql: resolved.setup_sql,
             trace_out: self.server.trace_out,
         };
 

@@ -251,18 +251,32 @@ func appendClockArgs(subcommand string, args []string, clockInitialUs *int64, cl
 }
 
 func appendTLSArgs(subcommand string, args []string, opts TLSOptions) ([]string, error) {
-	if err := opts.Validate(); err != nil {
+	parsed, err := opts.parse()
+	if err != nil {
 		return nil, fmt.Errorf("pgsim %s: %w", subcommand, err)
 	}
-	return opts.appendArgs(args), nil
+	return parsed.appendArgs(args), nil
+}
+
+func parseExternalFaultSpecs(subcommand string, faults []string) ([]ExternalFaultSpec, error) {
+	parsed := make([]ExternalFaultSpec, 0, len(faults))
+	for _, raw := range faults {
+		spec, err := ParseExternalFaultSpec(raw)
+		if err != nil {
+			return nil, fmt.Errorf("pgsim %s: %w", subcommand, err)
+		}
+		parsed = append(parsed, spec)
+	}
+	return parsed, nil
 }
 
 func appendExternalFaultArgs(subcommand string, args []string, faults []string) ([]string, error) {
-	for _, spec := range faults {
-		if err := validateExternalFaultSpec(spec); err != nil {
-			return nil, fmt.Errorf("pgsim %s: %w", subcommand, err)
-		}
-		args = append(args, "--external-fault", spec)
+	parsed, err := parseExternalFaultSpecs(subcommand, faults)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range parsed {
+		args = append(args, "--external-fault", spec.String())
 	}
 	return args, nil
 }

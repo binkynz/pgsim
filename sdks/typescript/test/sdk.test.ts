@@ -69,6 +69,7 @@ import {
   parseVerifyResult,
 } from "../src/runner-decode.ts";
 import { assertTracesPass, formatVerifyFailure, replayTraces } from "../src/test-helpers.ts";
+import { parseExternalFaultSpec } from "../src/types.ts";
 import { redactUrlCredentials } from "../src/url.ts";
 import {
   CLI_SCHEMA_VERSION,
@@ -4980,6 +4981,15 @@ test("ControlRpcClient and Worker support externalStep", async () => {
 
 test("externalFaults flag emission and validation across sidecar and all 6 runners", () => {
   assert.deepEqual(parseExternalFaultSpecs([]), []);
+  const validSpecs = [
+    "w1:stripe:charge:0:timeout",
+    "1:0:unavailable",
+    "w2:refund:3:ambiguous_outcome",
+  ];
+  for (const spec of validSpecs) {
+    assert.equal(parseExternalFaultSpec(spec), spec);
+  }
+  assert.deepEqual(parseExternalFaultSpecs(validSpecs), validSpecs);
   assert.deepEqual(parseExternalFaultSpecs(["1:0:timeout", "w2:charge:1:unavailable"]), [
     "1:0:timeout",
     "w2:charge:1:unavailable",
@@ -4988,7 +4998,20 @@ test("externalFaults flag emission and validation across sidecar and all 6 runne
     () => parseExternalFaultSpecs("1:0:timeout"),
     (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
   );
-  for (const bad of ["", "   ", "-1:0:timeout", "--fault", 42 as unknown as string]) {
+  const malformedSpecs = [
+    "",
+    "   ",
+    "-1:0:timeout",
+    "--fault",
+    "bogus",
+    "1:0:unknown",
+    "1:-1:timeout",
+    "w1::0:timeout",
+    "4294967296:0:timeout",
+    "1:4294967296:timeout",
+    "+1:0:timeout",
+  ];
+  for (const bad of [...malformedSpecs, 42 as unknown as string]) {
     assert.throws(
       () => parseExternalFaultSpecs([bad]),
       (err: unknown) => err instanceof ParseError && err.field === "externalFaults",
@@ -5071,7 +5094,19 @@ test("externalFaults flag emission and validation across sidecar and all 6 runne
       `${builder.name} emits repeated --external-fault flags in order`,
     );
 
-    for (const bad of ["", "   ", "-1:0:timeout", "--foo"]) {
+    for (const bad of [
+      "",
+      "   ",
+      "-1:0:timeout",
+      "--foo",
+      "bogus",
+      "1:0:unknown",
+      "1:-1:timeout",
+      "w1::0:timeout",
+      "4294967296:0:timeout",
+      "1:4294967296:timeout",
+      "+1:0:timeout",
+    ]) {
       assert.throws(
         () => builder.build({ externalFaults: ["1:0:timeout", bad] }),
         (err: unknown) => err instanceof ParseError && err.field === "externalFaults",

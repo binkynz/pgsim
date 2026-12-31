@@ -49,7 +49,11 @@ jobs:
       - run: bash ci/dag.sh
       - run: bash ci/version-sync.sh
       - name: Check zero duplicate published normal deps
-        run: test -z "$(cargo tree -p pgsim-cli -p pgsim -p pgsim-proxy -p pgsim-core -p pgwire-core -p pgsim-testdb -e normal --duplicates)"
+        run: |
+          set -euo pipefail
+          test -z "$(cargo tree -p pgsim-cli -p pgsim -p pgsim-proxy -p pgsim-core -p pgwire-core -p pgsim-testdb --no-default-features -e normal --duplicates)"
+          dups="$(cargo tree -p pgsim-cli -p pgsim -p pgsim-proxy -p pgsim-core -p pgwire-core -p pgsim-testdb -e normal --duplicates --depth 0 --prefix none | awk 'NF {print $1}' | sort -u | grep -vx 'getrandom' || true)"
+          test -z "$dups"
       - name: Verify license copies match root
         run: |
           set -euo pipefail

@@ -22,7 +22,7 @@ pub use fingerprint::{
     CheckpointLabel, EffectLabel, ExternalStepMeta, MAX_CHECKPOINT_LABEL_BYTES,
     MAX_EFFECT_LABEL_BYTES, SqlFingerprint, StepMetadata,
 };
-pub use timeline::{TraceSummary, is_unsafe_terminal_char};
+pub use timeline::{DEFAULT_MARKDOWN_PREVIEW_EVENTS, TraceSummary, is_unsafe_terminal_char};
 
 /// Format version written and accepted by [`Trace`].
 pub const TRACE_FORMAT_VERSION: u32 = 1;
