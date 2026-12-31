@@ -37,6 +37,7 @@ export type {
   ReplayDivergence,
   ReplaySidecarOptions,
   SidecarMode,
+  UpstreamTlsMode,
 } from "./sidecar-args.ts";
 
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -180,6 +181,10 @@ export class ProxySidecar {
       ...(options.attribution !== undefined ? { attribution: options.attribution } : {}),
       ...(options.clockInitialUs !== undefined ? { clockInitialUs: options.clockInitialUs } : {}),
       ...(options.clockStepUs !== undefined ? { clockStepUs: options.clockStepUs } : {}),
+      ...(options.upstreamTls !== undefined ? { upstreamTls: options.upstreamTls } : {}),
+      ...(options.upstreamCaCert !== undefined ? { upstreamCaCert: options.upstreamCaCert } : {}),
+      ...(options.clientTlsCert !== undefined ? { clientTlsCert: options.clientTlsCert } : {}),
+      ...(options.clientTlsKey !== undefined ? { clientTlsKey: options.clientTlsKey } : {}),
       ...(options.setupSql !== undefined ? { setupSql: options.setupSql } : {}),
       ...(options.resetSql !== undefined ? { resetSql: options.resetSql } : {}),
       ...(options.traceOut !== undefined ? { traceOut: options.traceOut } : {}),
@@ -217,6 +222,10 @@ export class ProxySidecar {
       ...(options.attribution !== undefined ? { attribution: options.attribution } : {}),
       ...(options.clockInitialUs !== undefined ? { clockInitialUs: options.clockInitialUs } : {}),
       ...(options.clockStepUs !== undefined ? { clockStepUs: options.clockStepUs } : {}),
+      ...(options.upstreamTls !== undefined ? { upstreamTls: options.upstreamTls } : {}),
+      ...(options.upstreamCaCert !== undefined ? { upstreamCaCert: options.upstreamCaCert } : {}),
+      ...(options.clientTlsCert !== undefined ? { clientTlsCert: options.clientTlsCert } : {}),
+      ...(options.clientTlsKey !== undefined ? { clientTlsKey: options.clientTlsKey } : {}),
       ...(options.setupSql !== undefined ? { setupSql: options.setupSql } : {}),
       ...(options.resetSql !== undefined ? { resetSql: options.resetSql } : {}),
       ...(options.divergence !== undefined ? { divergence: options.divergence } : {}),

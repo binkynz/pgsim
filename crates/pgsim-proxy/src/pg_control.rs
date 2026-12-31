@@ -7,7 +7,7 @@ use pgsim_core::{clock, fault, policy::dpor::dependence};
 use pgwire_core::cancel;
 use tokio::time::{Instant, sleep};
 
-use crate::{config, error};
+use crate::{config, error, tls};
 
 /// Boxed `Send` future alias keeping [`ControlBackend`] object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -153,22 +153,61 @@ impl fmt::Debug for ControlPg {
     }
 }
 
+/// Opens a direct PostgreSQL `tokio_postgres::Client` honoring `upstream_tls` without forcing
+/// `application_name=pgsim-control`, spawning a detached driver task for the connection.
+///
+/// # Errors
+///
+/// Returns [`error::ProxyError::Postgres`] if connecting fails.
+pub async fn connect_pg_client(
+    upstream: &config::UpstreamEndpoint,
+    upstream_tls: &tls::UpstreamTls,
+) -> Result<tokio_postgres::Client, error::ProxyError> {
+    match upstream_tls {
+        tls::UpstreamTls::Disabled => {
+            let url = upstream.to_string();
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            Ok(client)
+        }
+        #[cfg(feature = "tls")]
+        tls::UpstreamTls::Enabled(cfg) => {
+            let url = upstream.with_query_param("sslmode", "require").to_string();
+            let (client, connection) = tokio_postgres::connect(&url, cfg.pg_connector()).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            Ok(client)
+        }
+    }
+}
+
 impl ControlPg {
-    /// Connects to `upstream` with `application_name=pgsim-control` in autocommit mode.
+    /// Connects to `upstream` with `application_name=pgsim-control` in plaintext autocommit mode.
     ///
     /// # Errors
     ///
     /// Returns [`error::ProxyError::Postgres`] if connecting fails.
     pub async fn connect(upstream: &config::UpstreamEndpoint) -> Result<Self, error::ProxyError> {
-        let control_url = upstream
-            .with_application_name(config::CONTROL_APPLICATION_NAME)
-            .to_string();
+        Self::connect_with_tls(upstream, &tls::UpstreamTls::Disabled).await
+    }
 
-        let (client, connection) =
-            tokio_postgres::connect(&control_url, tokio_postgres::NoTls).await?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+    /// Connects to `upstream` with `application_name=pgsim-control` in autocommit mode using the
+    /// configured [`tls::UpstreamTls`] policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::Postgres`] if connecting or TLS negotiation fails.
+    pub async fn connect_with_tls(
+        upstream: &config::UpstreamEndpoint,
+        upstream_tls: &tls::UpstreamTls,
+    ) -> Result<Self, error::ProxyError> {
+        let control_ep = upstream.with_application_name(config::CONTROL_APPLICATION_NAME);
+        let client = connect_pg_client(&control_ep, upstream_tls).await?;
 
         Ok(Self { client })
     }

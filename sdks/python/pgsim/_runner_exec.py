@@ -30,6 +30,8 @@ from .types import (
     MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
     SqlFingerprint,
+    UpstreamTlsMode,
+    UpstreamTlsModeInput,
     WorkerId,
     _CANONICAL_UINT_RE,
     _MAX_U64,
@@ -126,6 +128,68 @@ def _append_clock_args(
         cmd.extend(["--clock-initial-us", str(clock_initial_us)])
     if clock_step_us is not None:
         cmd.extend(["--clock-step-us", str(clock_step_us)])
+
+
+def _validate_optional_tls_path(
+    value: str | os.PathLike[str] | None,
+    *,
+    name: str,
+) -> str | None:
+    if value is None:
+        return None
+    raw = _validate_trace_path(value, name=name)
+    if raw.startswith("-"):
+        raise ValueError(f"{name} must not start with '-', got {raw!r}")
+    return raw
+
+
+def _validate_tls_args(
+    *,
+    upstream_tls: UpstreamTlsModeInput | None,
+    upstream_ca_cert: str | os.PathLike[str] | None,
+    client_tls_cert: str | os.PathLike[str] | None,
+    client_tls_key: str | os.PathLike[str] | None,
+) -> tuple[UpstreamTlsMode | None, str | None, str | None, str | None]:
+    parsed_mode = (
+        UpstreamTlsMode.coerce(upstream_tls) if upstream_tls is not None else None
+    )
+    ca_path = _validate_optional_tls_path(upstream_ca_cert, name="upstream_ca_cert")
+    cert_path = _validate_optional_tls_path(client_tls_cert, name="client_tls_cert")
+    key_path = _validate_optional_tls_path(client_tls_key, name="client_tls_key")
+
+    if (cert_path is None) != (key_path is None):
+        if cert_path is not None:
+            raise ValueError("client_tls_cert requires client_tls_key")
+        raise ValueError("client_tls_key requires client_tls_cert")
+
+    if ca_path is not None and parsed_mode not in (
+        UpstreamTlsMode.VERIFY_CA,
+        UpstreamTlsMode.VERIFY_FULL,
+    ):
+        mode_label = parsed_mode.value if parsed_mode is not None else "unset"
+        raise ValueError(
+            f"upstream_ca_cert cannot be used when upstream_tls is {mode_label}"
+        )
+
+    return parsed_mode, ca_path, cert_path, key_path
+
+
+def _append_tls_args(
+    cmd: list[str],
+    *,
+    upstream_tls: UpstreamTlsMode | None,
+    upstream_ca_cert: str | None,
+    client_tls_cert: str | None,
+    client_tls_key: str | None,
+) -> None:
+    if upstream_tls is not None:
+        cmd.extend(["--upstream-tls", upstream_tls.value])
+    if upstream_ca_cert is not None:
+        cmd.extend(["--upstream-ca-cert", upstream_ca_cert])
+    if client_tls_cert is not None:
+        cmd.extend(["--client-tls-cert", client_tls_cert])
+    if client_tls_key is not None:
+        cmd.extend(["--client-tls-key", client_tls_key])
 
 
 def _parse_enum_sequence(name: str, items: Sequence[Any], cls: Any) -> list[str]:

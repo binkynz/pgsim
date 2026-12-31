@@ -11,9 +11,14 @@ pub use pgsim_core::{
     policy::{coverage::FuzzFaults, pct::PctOptions},
     trace::Trace,
 };
-pub use pgsim_proxy::config::{
-    AttributionMode, AutoAssignConfig, DisconnectPolicy, ProxyTimings,
-    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+#[cfg(feature = "tls")]
+pub use pgsim_proxy::tls::{VerifiedClientTls, VerifiedServerTls};
+pub use pgsim_proxy::{
+    config::{
+        AttributionMode, AutoAssignConfig, DisconnectPolicy, ProxyTimings,
+        VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+    },
+    tls::{ClientTls, TlsPolicy, UpstreamTls},
 };
 
 pub use crate::{

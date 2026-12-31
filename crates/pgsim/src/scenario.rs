@@ -18,6 +18,7 @@ use pgsim_core::{clock, error as core_error, fault, ids, policy::pct, trace};
 use pgsim_proxy::{
     config as proxy_config,
     pg_control::{self, ControlBackend as _},
+    tls,
 };
 use pgwire_core::limits;
 
@@ -218,6 +219,13 @@ impl<S> Scenario<S> {
     #[must_use]
     pub const fn virtual_clock(mut self, config: clock::VirtualClockConfig) -> Self {
         self.config.proxy.clock = clock::ClockPolicy::Virtual(config);
+        self
+    }
+
+    /// Configures upstream and client TLS policies for proxied and control connections.
+    #[must_use]
+    pub fn tls(mut self, policy: tls::TlsPolicy) -> Self {
+        self.config.proxy.tls = policy;
         self
     }
 
@@ -440,7 +448,11 @@ impl Scenario<Ready> {
             return Ok(());
         };
 
-        let control = pg_control::ControlPg::connect(&self.config.proxy.upstream).await?;
+        let control = pg_control::ControlPg::connect_with_tls(
+            &self.config.proxy.upstream,
+            &self.config.proxy.tls.upstream,
+        )
+        .await?;
         control.reset_sql(sql).await?;
 
         Ok(())
@@ -595,6 +607,7 @@ pub(super) struct ShrinkContext {
 /// short-circuits.
 pub(super) struct CheckEvaluator<Inv> {
     upstream: proxy_config::UpstreamEndpoint,
+    upstream_tls: tls::UpstreamTls,
     worker_errors: check::WorkerErrors,
     invariant: std::sync::Arc<Inv>,
 }
@@ -611,6 +624,7 @@ where
         check::evaluate_check(
             outcome,
             self.upstream.clone(),
+            self.upstream_tls.clone(),
             self.worker_errors,
             &*self.invariant,
         )
@@ -626,6 +640,7 @@ where
         let short_circuit = check::check_worker_errors(outcome, self.worker_errors);
         let owned = short_circuit.is_none().then(|| outcome.clone());
         let upstream = self.upstream.clone();
+        let upstream_tls = self.upstream_tls.clone();
         let invariant = std::sync::Arc::clone(&self.invariant);
 
         async move {
@@ -637,7 +652,7 @@ where
                 return Ok(crate::sweep::InvariantStatus::Held);
             };
 
-            check::invoke_check(outcome, upstream, &*invariant).await
+            check::invoke_check(outcome, upstream, upstream_tls, &*invariant).await
         }
     }
 }
@@ -652,6 +667,7 @@ impl Scenario<Ready> {
     ) -> CheckEvaluator<Inv> {
         CheckEvaluator {
             upstream: self.config.proxy.upstream.clone(),
+            upstream_tls: self.config.proxy.tls.upstream.clone(),
             worker_errors,
             invariant: std::sync::Arc::new(invariant),
         }

@@ -120,6 +120,9 @@ pub(crate) struct VerifyCmd {
     /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
     #[command(flatten)]
     pub(crate) clock: args::ClockArgs,
+    /// Upstream and client TLS flags.
+    #[command(flatten)]
+    pub(crate) tls: args::TlsArgs,
     /// Divergence handling mode when scheduling steps or choices no longer match a trace.
     #[arg(long, value_enum, default_value_t = replay::DivergenceMode::Strict)]
     pub(crate) divergence: replay::DivergenceMode,
@@ -148,9 +151,11 @@ impl VerifyCmd {
             .map(|entry| self.clock.resolve_or_inherit(entry.trace().clock()))
             .collect::<Result<_, _>>()?;
 
+        let tls = self.tls.resolve(&self.upstream)?;
         let ext_harness = harness::ExternalHarness::new(command, self.upstream)
             .with_reset_sql(self.reset_sql)
-            .with_attribution(self.attribution.to_attribution_mode());
+            .with_attribution(self.attribution.to_attribution_mode())
+            .with_tls(tls);
         ext_harness.run_setup_sql(self.setup_sql.as_deref()).await?;
 
         let session = harness::HarnessSession::new(ext_harness);

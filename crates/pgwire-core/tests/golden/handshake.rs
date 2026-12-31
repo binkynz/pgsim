@@ -301,6 +301,16 @@ fn scram_sha_256_plus_detection() {
         handshake::ChannelBindingNotice::None
     );
 
+    let plus_msg = frontend::FrontendView::Password {
+        data: b"SCRAM-SHA-256-PLUS\0\x00\x00\x00\x05p=tls",
+    };
+    let plain_msg = frontend::FrontendView::Password {
+        data: b"SCRAM-SHA-256\0\x00\x00\x00\x03n,,",
+    };
+    assert!(plus_msg.selects_scram_sha_256_plus());
+    assert!(!plain_msg.selects_scram_sha_256_plus());
+    assert!(!auth.selects_channel_binding(&plus_msg));
+
     let sasl_raw = fb.sasl(&["SCRAM-SHA-256", backend::SASL_SCRAM_SHA_256_PLUS]);
     let sasl_view = backend::BackendView::decode(&sasl_raw, auth.protocol_version()).unwrap();
     let auth = match auth.on_backend(&sasl_view).unwrap() {
@@ -311,6 +321,55 @@ fn scram_sha_256_plus_detection() {
         auth.channel_binding(),
         handshake::ChannelBindingNotice::ScramSha256Plus
     );
+    assert!(auth.selects_channel_binding(&plus_msg));
+    assert!(!auth.selects_channel_binding(&plain_msg));
+    assert!(!auth.selects_channel_binding(&frontend::FrontendView::Terminate));
+}
+
+#[test]
+fn ssl_policy_accept_upgrades_once_and_declines_repeat_ssl_and_gss() {
+    let lim = limits::FrameLimits::default();
+    let ssl_bytes = wire::Encode::encode_to_bytes(&frame::SslRequest, lim).unwrap();
+    let gss_bytes = wire::Encode::encode_to_bytes(&frame::GssEncRequest, lim).unwrap();
+
+    let hs = handshake::Handshake::with_ssl_policy(lim, handshake::SslPolicy::Accept);
+    assert_eq!(hs.ssl_policy(), handshake::SslPolicy::Accept);
+
+    // GSSENCRequest is still declined even when SSL is accepted.
+    let mut gss_buf = BytesMut::from(gss_bytes.as_ref());
+    let gss_pkt = hs.decode(&mut gss_buf).unwrap().unwrap();
+    let hs = match hs.step(&gss_pkt).unwrap() {
+        handshake::HandshakeStep::DeclineNegotiation { response, next } => {
+            assert_eq!(response, frame::SslResponse::Decline);
+            assert_eq!(next.ssl_policy(), handshake::SslPolicy::Accept);
+            next
+        }
+        other => panic!("expected DeclineNegotiation for GSS, got {other:?}"),
+    };
+
+    // First SSLRequest upgrades to TLS and yields a Decline post-upgrade Handshake.
+    let mut ssl_buf = BytesMut::from(ssl_bytes.as_ref());
+    let ssl_pkt = hs.decode(&mut ssl_buf).unwrap().unwrap();
+    let post_upgrade = match hs.step(&ssl_pkt).unwrap() {
+        handshake::HandshakeStep::UpgradeTls { response, next } => {
+            assert_eq!(response, frame::SslResponse::Accept);
+            assert_eq!(response.to_byte(), b'S');
+            assert_eq!(next.ssl_policy(), handshake::SslPolicy::Decline);
+            next
+        }
+        other => panic!("expected UpgradeTls, got {other:?}"),
+    };
+
+    // Second SSLRequest inside the TLS tunnel is declined (no double-TLS loop).
+    let mut ssl_buf_2 = BytesMut::from(ssl_bytes.as_ref());
+    let ssl_pkt_2 = post_upgrade.decode(&mut ssl_buf_2).unwrap().unwrap();
+    match post_upgrade.step(&ssl_pkt_2).unwrap() {
+        handshake::HandshakeStep::DeclineNegotiation { response, next } => {
+            assert_eq!(response, frame::SslResponse::Decline);
+            assert_eq!(next.ssl_policy(), handshake::SslPolicy::Decline);
+        }
+        other => panic!("expected DeclineNegotiation after upgrade, got {other:?}"),
+    }
 }
 
 #[test]

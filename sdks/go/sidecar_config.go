@@ -25,6 +25,7 @@ type commonSidecarConfig struct {
 	attribution     AttributionMode
 	clockInitialUs  *int64
 	clockStepUs     *uint64
+	tls             TLSOptions
 	setupSQL        string
 	resetSQL        string
 	traceOut        string
@@ -262,6 +263,44 @@ func WithClockStepUs(us uint64) CommonOption {
 	})
 }
 
+// WithUpstreamTLS sets --upstream-tls for proxy or replay mode.
+func WithUpstreamTLS(mode UpstreamTlsMode) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if !mode.Valid() {
+			return fmt.Errorf("invalid upstream TLS mode %q: expected %q, %q, %q, or %q", mode, UpstreamTLSDisabled, UpstreamTLSRequire, UpstreamTLSVerifyCA, UpstreamTLSVerifyFull)
+		}
+		c.tls.UpstreamTLS = mode
+		return nil
+	})
+}
+
+// WithUpstreamCACert sets --upstream-ca-cert for proxy or replay mode.
+// Requires WithUpstreamTLS set to UpstreamTLSVerifyCA or UpstreamTLSVerifyFull.
+func WithUpstreamCACert(path string) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if err := validateTLSPath("upstream_ca_cert", path); err != nil {
+			return err
+		}
+		c.tls.UpstreamCACert = path
+		return nil
+	})
+}
+
+// WithClientTLS sets --client-tls-cert and --client-tls-key for client-facing TLS termination.
+func WithClientTLS(certPath, keyPath string) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if err := validateTLSPath("client_tls_cert", certPath); err != nil {
+			return err
+		}
+		if err := validateTLSPath("client_tls_key", keyPath); err != nil {
+			return err
+		}
+		c.tls.ClientTLSCert = certPath
+		c.tls.ClientTLSKey = keyPath
+		return nil
+	})
+}
+
 // WithSeed sets the deterministic PCT seed for proxy mode.
 func WithSeed(seed uint64) ProxyOption {
 	return proxyOptionFunc(func(m *proxyModeConfig) error {
@@ -372,6 +411,7 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 	if common.clockStepUs != nil {
 		args = append(args, "--clock-step-us", strconv.FormatUint(*common.clockStepUs, 10))
 	}
+	args = common.tls.appendArgs(args)
 	if common.setupSQL != "" {
 		args = append(args, "--setup-sql", common.setupSQL)
 	}

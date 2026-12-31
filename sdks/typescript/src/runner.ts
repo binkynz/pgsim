@@ -77,6 +77,7 @@ export type {
   SweepOutcome,
   SweepResult,
   TriggeredFault,
+  UpstreamTlsMode,
   VerifyEntryResult,
   VerifyFailedEntryResult,
   VerifyFailedResult,

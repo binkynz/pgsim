@@ -3,6 +3,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use pgsim::core::error as core_error;
+use pgsim_proxy::tls;
 use thiserror::Error;
 
 /// Exit code for domain failures (invariant violation, `diff` different, `shrink` not reproduced,
@@ -39,6 +40,27 @@ impl TerminationSignal {
             Self::Sigterm => EXIT_SIGTERM,
         }
     }
+}
+
+/// Invalid combination of CLI TLS flags or unsupported upstream endpoint for TLS.
+#[derive(Debug, Error)]
+pub(crate) enum TlsFlagError {
+    /// `--client-tls-cert` was supplied without `--client-tls-key`.
+    #[error("--client-tls-cert requires --client-tls-key")]
+    MissingClientKey,
+    /// `--client-tls-key` was supplied without `--client-tls-cert`.
+    #[error("--client-tls-key requires --client-tls-cert")]
+    MissingClientCert,
+    /// `--upstream-ca-cert` was supplied with `--upstream-tls disabled`.
+    #[error("--upstream-ca-cert cannot be used when --upstream-tls is disabled")]
+    CaCertWithDisabled,
+    /// `--upstream-ca-cert` was supplied with `--upstream-tls require`.
+    #[error("--upstream-ca-cert cannot be used when --upstream-tls is require")]
+    CaCertWithRequire,
+    /// Upstream TLS was requested for a Unix-domain socket upstream endpoint.
+    #[cfg(feature = "tls")]
+    #[error("upstream TLS requires a TCP host (Unix socket URLs are not supported)")]
+    UnixSocketUnsupported,
 }
 
 /// Top-level error returned by `pgsim` CLI subcommands.
@@ -85,6 +107,12 @@ pub(crate) enum CliError {
         /// Original CLI argument value.
         raw: String,
     },
+    /// TLS CLI flags were inconsistent or incompatible with the upstream endpoint.
+    #[error("invalid TLS configuration: {0}")]
+    InvalidTlsFlags(#[from] TlsFlagError),
+    /// Parsing TLS certificates, keys, server names, native roots, or building TLS state failed.
+    #[error("invalid TLS configuration: {0}")]
+    Tls(#[source] tls::TlsError),
     /// A runner returned an unrecognized future outcome variant.
     #[error("unexpected {command} outcome variant")]
     UnexpectedOutcome {
@@ -129,6 +157,8 @@ impl CliError {
             Self::Interrupted { signal } => signal.exit_code(),
             Self::InvalidFaultSpec { .. }
             | Self::InvalidWorkerId { .. }
+            | Self::InvalidTlsFlags(_)
+            | Self::Tls(_)
             | Self::EmptyCommand
             | Self::InvalidTraceInput(_) => EXIT_USAGE_OR_INPUT,
             Self::Sim(pgsim::error::SimError::TraceLoadFailed(load_err))
@@ -166,6 +196,7 @@ impl CliError {
             Self::Interrupted { .. } => "interrupted",
             Self::InvalidFaultSpec { .. } => "invalid_fault_spec",
             Self::InvalidWorkerId { .. } => "invalid_worker_id",
+            Self::InvalidTlsFlags(_) | Self::Tls(_) => "invalid_tls_config",
             Self::EmptyCommand => "empty_command",
             Self::Json(_) => "json_error",
             Self::FileIo { .. } => "file_io_error",

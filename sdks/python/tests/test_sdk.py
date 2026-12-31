@@ -54,6 +54,7 @@ from pgsim import (  # noqa: E402
     SidecarStateError,
     SweepResult,
     TriggeredFault,
+    UpstreamTlsMode,
     VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     VerifyEntryResult,
     VerifyResult,
@@ -119,6 +120,7 @@ from pgsim.protocol import (  # noqa: E402
     StatusRequest,
     StatusResponse,
     UnparkedRequest,
+    UpstreamTlsModeInput,
     VIRTUAL_CLOCK_SEARCH_PATH_SQL as PROTOCOL_VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     WorkerId,
     decode_response_line,
@@ -2977,10 +2979,15 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
     def test_trimmed_public_exports_and_cli_envelopes_vectors(self) -> None:
         import pgsim
         import pgsim.protocol as protocol_mod
+        import pgsim.sidecar as sidecar_mod
 
-        self.assertEqual(len(pgsim.__all__), 42)
+        self.assertEqual(len(pgsim.__all__), 43)
         self.assertIn("AttributionMode", pgsim.__all__)
         self.assertIs(pgsim.AttributionMode, AttributionMode)
+        self.assertIn("UpstreamTlsMode", pgsim.__all__)
+        self.assertIs(pgsim.UpstreamTlsMode, UpstreamTlsMode)
+        self.assertIn("UpstreamTlsMode", sidecar_mod.__all__)
+        self.assertIs(sidecar_mod.UpstreamTlsMode, UpstreamTlsMode)
         self.assertIn("MIN_SIM_TIMESTAMP_MICROS", pgsim.__all__)
         self.assertIn("MAX_SIM_TIMESTAMP_MICROS", pgsim.__all__)
         self.assertIn("VIRTUAL_CLOCK_SEARCH_PATH_SQL", pgsim.__all__)
@@ -2999,6 +3006,8 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         self.assertIn("WorkerId", protocol_mod.__all__)
         self.assertIn("AttributionMode", protocol_mod.__all__)
         self.assertIn("AttributionModeInput", protocol_mod.__all__)
+        self.assertIn("UpstreamTlsMode", protocol_mod.__all__)
+        self.assertIn("UpstreamTlsModeInput", protocol_mod.__all__)
 
         doc = json.loads((VECTORS_DIR / "cli-envelopes.json").read_text(encoding="utf-8"))
         for ev in doc["server_events"]:
@@ -5653,6 +5662,508 @@ class Wave3VirtualClockTests(unittest.TestCase):
                     for bad_step in (-1, max_u64 + 1):
                         with self.assertRaises(ValueError):
                             invoke(binary="/usr/bin/pgsim", clock_step_us=bad_step)
+                    self.assertEqual(len(recorded), before)
+
+    def test_upstream_tls_mode_parse_coerce_and_rejection(self) -> None:
+        self.assertEqual(UpstreamTlsMode.DISABLED.value, "disabled")
+        self.assertEqual(UpstreamTlsMode.REQUIRE.value, "require")
+        self.assertEqual(UpstreamTlsMode.VERIFY_CA.value, "verify_ca")
+        self.assertEqual(UpstreamTlsMode.VERIFY_FULL.value, "verify_full")
+        self.assertIs(UpstreamTlsMode.parse("disabled"), UpstreamTlsMode.DISABLED)
+        self.assertIs(UpstreamTlsMode.parse("require"), UpstreamTlsMode.REQUIRE)
+        self.assertIs(UpstreamTlsMode.parse("verify_ca"), UpstreamTlsMode.VERIFY_CA)
+        self.assertIs(UpstreamTlsMode.parse("verify_full"), UpstreamTlsMode.VERIFY_FULL)
+        self.assertIs(
+            UpstreamTlsMode.coerce(UpstreamTlsMode.VERIFY_FULL),
+            UpstreamTlsMode.VERIFY_FULL,
+        )
+        self.assertIs(UpstreamTlsMode.coerce("verify_ca"), UpstreamTlsMode.VERIFY_CA)
+        self.assertIsNotNone(UpstreamTlsModeInput)
+
+        for bad in (
+            "",
+            "verify-ca",
+            "verify-full",
+            "VERIFY_FULL",
+            "prefer",
+            "allow",
+            "invalid",
+            123,
+            True,
+            None,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    UpstreamTlsMode.parse(bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    UpstreamTlsMode.coerce(bad)  # type: ignore[arg-type]
+
+    def test_sidecar_config_and_wrappers_emit_and_validate_tls_flags(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        ep = PostgresEndpoint.parse(upstream)
+
+        default_cfg = SidecarConfig.create(upstream, binary="/usr/bin/pgsim")
+        self.assertIsNone(default_cfg.upstream_tls)
+        self.assertIsNone(default_cfg.upstream_ca_cert)
+        self.assertIsNone(default_cfg.client_tls_cert)
+        self.assertIsNone(default_cfg.client_tls_key)
+        default_cmd = default_cfg.build_command()
+        for flag in (
+            "--upstream-tls",
+            "--upstream-ca-cert",
+            "--client-tls-cert",
+            "--client-tls-key",
+        ):
+            self.assertNotIn(flag, default_cmd)
+
+        for mode in (
+            UpstreamTlsMode.DISABLED,
+            UpstreamTlsMode.REQUIRE,
+            UpstreamTlsMode.VERIFY_CA,
+            UpstreamTlsMode.VERIFY_FULL,
+        ):
+            with self.subTest(mode=mode):
+                cfg = SidecarConfig.create(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    upstream_tls=mode,
+                )
+                self.assertIs(cfg.upstream_tls, mode)
+                cmd = cfg.build_command()
+                self.assertEqual(cmd[cmd.index("--upstream-tls") + 1], mode.value)
+                self.assertNotIn("--upstream-ca-cert", cmd)
+
+        full_cfg = SidecarConfig.create(
+            upstream,
+            binary="/usr/bin/pgsim",
+            upstream_tls="verify_full",
+            upstream_ca_cert=Path("/etc/ssl/ca.pem"),
+            client_tls_cert=Path("/etc/ssl/server.crt"),
+            client_tls_key="/etc/ssl/server.key",
+        )
+        self.assertIs(full_cfg.upstream_tls, UpstreamTlsMode.VERIFY_FULL)
+        self.assertEqual(full_cfg.upstream_ca_cert, "/etc/ssl/ca.pem")
+        self.assertEqual(full_cfg.client_tls_cert, "/etc/ssl/server.crt")
+        self.assertEqual(full_cfg.client_tls_key, "/etc/ssl/server.key")
+        full_cmd = full_cfg.build_command()
+        self.assertEqual(full_cmd[full_cmd.index("--upstream-tls") + 1], "verify_full")
+        self.assertEqual(
+            full_cmd[full_cmd.index("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem"
+        )
+        self.assertEqual(
+            full_cmd[full_cmd.index("--client-tls-cert") + 1], "/etc/ssl/server.crt"
+        )
+        self.assertEqual(
+            full_cmd[full_cmd.index("--client-tls-key") + 1], "/etc/ssl/server.key"
+        )
+
+        # Direct SidecarConfig construction enforces the same invariants.
+        direct_cfg = SidecarConfig(
+            upstream=ep,
+            binary="/usr/bin/pgsim",
+            upstream_tls="verify_ca",  # type: ignore[arg-type]
+            upstream_ca_cert=Path("/etc/ssl/ca.pem"),  # type: ignore[arg-type]
+            client_tls_cert=Path("/etc/ssl/server.crt"),  # type: ignore[arg-type]
+            client_tls_key="/etc/ssl/server.key",
+        )
+        self.assertIs(direct_cfg.upstream_tls, UpstreamTlsMode.VERIFY_CA)
+        self.assertEqual(direct_cfg.upstream_ca_cert, "/etc/ssl/ca.pem")
+
+        with self.assertRaisesRegex(ValueError, "upstream_ca_cert"):
+            SidecarConfig(
+                upstream=ep,
+                binary="/usr/bin/pgsim",
+                upstream_tls=UpstreamTlsMode.DISABLED,
+                upstream_ca_cert="/etc/ssl/ca.pem",
+            )
+        with self.assertRaisesRegex(ValueError, "client_tls_key"):
+            SidecarConfig(
+                upstream=ep,
+                binary="/usr/bin/pgsim",
+                client_tls_cert="/etc/ssl/server.crt",
+            )
+
+        invalid_cases: list[tuple[str, dict[str, Any], type[Exception]]] = [
+            ("unknown_mode", {"upstream_tls": "verify-full"}, ValueError),
+            ("ca_unset", {"upstream_ca_cert": "ca.pem"}, ValueError),
+            (
+                "ca_disabled",
+                {"upstream_tls": "disabled", "upstream_ca_cert": "ca.pem"},
+                ValueError,
+            ),
+            (
+                "ca_require",
+                {"upstream_tls": "require", "upstream_ca_cert": "ca.pem"},
+                ValueError,
+            ),
+            ("cert_only", {"client_tls_cert": "cert.pem"}, ValueError),
+            ("key_only", {"client_tls_key": "key.pem"}, ValueError),
+            (
+                "ca_empty",
+                {"upstream_tls": "verify_ca", "upstream_ca_cert": ""},
+                ValueError,
+            ),
+            (
+                "ca_whitespace",
+                {"upstream_tls": "verify_ca", "upstream_ca_cert": "   \t"},
+                ValueError,
+            ),
+            (
+                "ca_leading_dash",
+                {"upstream_tls": "verify_ca", "upstream_ca_cert": "-ca.pem"},
+                ValueError,
+            ),
+            (
+                "cert_empty",
+                {"client_tls_cert": "", "client_tls_key": "key.pem"},
+                ValueError,
+            ),
+            (
+                "cert_whitespace",
+                {"client_tls_cert": "  ", "client_tls_key": "key.pem"},
+                ValueError,
+            ),
+            (
+                "cert_leading_dash",
+                {"client_tls_cert": "--cert.pem", "client_tls_key": "key.pem"},
+                ValueError,
+            ),
+            (
+                "key_empty",
+                {"client_tls_cert": "cert.pem", "client_tls_key": ""},
+                ValueError,
+            ),
+            (
+                "key_whitespace",
+                {"client_tls_cert": "cert.pem", "client_tls_key": " \n "},
+                ValueError,
+            ),
+            (
+                "key_leading_dash",
+                {"client_tls_cert": "cert.pem", "client_tls_key": "-key.pem"},
+                ValueError,
+            ),
+            (
+                "ca_bytes",
+                {"upstream_tls": "verify_ca", "upstream_ca_cert": b"ca.pem"},
+                TypeError,
+            ),
+            (
+                "cert_bytes",
+                {"client_tls_cert": b"cert.pem", "client_tls_key": "key.pem"},
+                TypeError,
+            ),
+            (
+                "key_bytes",
+                {"client_tls_cert": "cert.pem", "client_tls_key": b"key.pem"},
+                TypeError,
+            ),
+        ]
+        for label, kwargs, exc_type in invalid_cases:
+            with self.subTest(invalid=label):
+                with self.assertRaises(exc_type):
+                    SidecarConfig.create(upstream, binary="/usr/bin/pgsim", **kwargs)
+
+        # ProxySidecar & ProxySidecar.replay forward TLS kwargs.
+        sync_sc = ProxySidecar(
+            upstream,
+            binary="/usr/bin/pgsim",
+            upstream_tls="verify_ca",
+            upstream_ca_cert="ca.pem",
+            client_tls_cert="cert.pem",
+            client_tls_key="key.pem",
+        )
+        scmd = sync_sc.config.build_command()
+        self.assertEqual(scmd[scmd.index("--upstream-tls") + 1], "verify_ca")
+        self.assertEqual(scmd[scmd.index("--upstream-ca-cert") + 1], "ca.pem")
+        self.assertEqual(scmd[scmd.index("--client-tls-cert") + 1], "cert.pem")
+        self.assertEqual(scmd[scmd.index("--client-tls-key") + 1], "key.pem")
+
+        replay_sc = ProxySidecar.replay(
+            "/tmp/in.trace",
+            upstream=upstream,
+            binary="/usr/bin/pgsim",
+            upstream_tls=UpstreamTlsMode.REQUIRE,
+            client_tls_cert="cert.pem",
+            client_tls_key="key.pem",
+        )
+        rcmd = replay_sc.config.build_command()
+        self.assertEqual(rcmd[rcmd.index("--upstream-tls") + 1], "require")
+        self.assertNotIn("--upstream-ca-cert", rcmd)
+        self.assertEqual(rcmd[rcmd.index("--client-tls-cert") + 1], "cert.pem")
+        self.assertEqual(rcmd[rcmd.index("--client-tls-key") + 1], "key.pem")
+
+        # AsyncProxySidecar.start & .replay forward TLS kwargs into SidecarConfig.
+        captured_configs: list[SidecarConfig] = []
+
+        async def _fake_from_config(cls: Any, config: SidecarConfig) -> str:
+            captured_configs.append(config)
+            return "started"
+
+        with patch.object(
+            AsyncProxySidecar, "from_config", classmethod(_fake_from_config)
+        ):
+            asyncio.run(
+                AsyncProxySidecar.start(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    upstream_tls="verify_full",
+                    upstream_ca_cert="ca.pem",
+                    client_tls_cert="cert.pem",
+                    client_tls_key="key.pem",
+                )
+            )
+            asyncio.run(
+                AsyncProxySidecar.replay(
+                    "/tmp/in.trace",
+                    upstream=upstream,
+                    binary="/usr/bin/pgsim",
+                    upstream_tls=UpstreamTlsMode.VERIFY_CA,
+                    upstream_ca_cert=Path("ca2.pem"),
+                )
+            )
+        self.assertIs(captured_configs[0].upstream_tls, UpstreamTlsMode.VERIFY_FULL)
+        self.assertEqual(captured_configs[0].upstream_ca_cert, "ca.pem")
+        self.assertEqual(captured_configs[0].client_tls_cert, "cert.pem")
+        self.assertEqual(captured_configs[0].client_tls_key, "key.pem")
+        self.assertIs(captured_configs[1].upstream_tls, UpstreamTlsMode.VERIFY_CA)
+        self.assertEqual(captured_configs[1].upstream_ca_cert, "ca2.pem")
+        self.assertIsNone(captured_configs[1].client_tls_cert)
+        self.assertIsNone(captured_configs[1].client_tls_key)
+
+        # pytest_helpers forward TLS kwargs and advertise VerifyOptions keys.
+        for key in (
+            "upstream_tls",
+            "upstream_ca_cert",
+            "client_tls_cert",
+            "client_tls_key",
+        ):
+            self.assertIn(key, pytest_helpers.VerifyOptions.__annotations__)
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeSidecar:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                captured_kwargs.append(kwargs)
+
+            def __enter__(self) -> _FakeSidecar:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        with patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar):
+            with pytest_helpers.pgsim_sidecar(
+                upstream,
+                upstream_tls="verify_full",
+                upstream_ca_cert="ca.pem",
+                client_tls_cert="cert.pem",
+                client_tls_key="key.pem",
+            ):
+                pass
+        self.assertEqual(captured_kwargs[-1]["upstream_tls"], "verify_full")
+        self.assertEqual(captured_kwargs[-1]["upstream_ca_cert"], "ca.pem")
+        self.assertEqual(captured_kwargs[-1]["client_tls_cert"], "cert.pem")
+        self.assertEqual(captured_kwargs[-1]["client_tls_key"], "key.pem")
+
+        fake_pytest = types.ModuleType("pytest")
+
+        def _fake_fixture(*, scope: str = "function") -> Callable[[Any], Any]:
+            def _wrap(fn: Any) -> Any:
+                return fn
+
+            return _wrap
+
+        fake_pytest.fixture = _fake_fixture  # type: ignore[attr-defined]
+        with (
+            patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar),
+            patch.object(
+                pytest_helpers.importlib, "import_module", return_value=fake_pytest
+            ),
+        ):
+            fixture_fn = pytest_helpers.make_sidecar_fixture(
+                upstream,
+                upstream_tls=UpstreamTlsMode.REQUIRE,
+                client_tls_cert="cert.pem",
+                client_tls_key="key.pem",
+            )
+            gen = fixture_fn()
+            next(gen)
+            with self.assertRaises(StopIteration):
+                next(gen)
+        self.assertIs(captured_kwargs[-1]["upstream_tls"], UpstreamTlsMode.REQUIRE)
+        self.assertIsNone(captured_kwargs[-1]["upstream_ca_cert"])
+        self.assertEqual(captured_kwargs[-1]["client_tls_cert"], "cert.pem")
+        self.assertEqual(captured_kwargs[-1]["client_tls_key"], "key.pem")
+
+    def test_all_runners_emit_and_validate_tls_flags(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        envelopes: dict[str, dict[str, Any]] = {
+            "explore": {
+                "schema_version": 1,
+                "command": "explore",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "choices": [],
+                    "observed_site_count": 0,
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "sweep": {
+                "schema_version": 1,
+                "command": "sweep",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "faults_tested": 0,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "fuzz": {
+                "schema_version": 1,
+                "command": "fuzz",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "runs_attempted": 1,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "shrink": {
+                "schema_version": 1,
+                "command": "shrink",
+                "outcome": "reproduced",
+                "duration_ms": 1,
+                "data": {
+                    "initial_size": 1,
+                    "final_size": 1,
+                    "evaluations": 1,
+                    "workers": [],
+                    "faults": [],
+                    "preemptions": [],
+                    "choices": [],
+                },
+            },
+            "replay": {
+                "schema_version": 1,
+                "command": "replay",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "verify": {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "traces_replayed": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "results": [],
+                },
+            },
+        }
+
+        calls: list[tuple[str, Callable[..., Any]]] = [
+            ("explore", lambda **kw: explore(["app"], upstream=upstream, **kw)),
+            ("sweep", lambda **kw: sweep(["app"], upstream=upstream, **kw)),
+            ("fuzz", lambda **kw: fuzz(["app"], upstream=upstream, **kw)),
+            (
+                "shrink",
+                lambda **kw: shrink("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "replay",
+                lambda **kw: replay("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "verify",
+                lambda **kw: verify("/tmp/traces", ["app"], upstream=upstream, **kw),
+            ),
+        ]
+
+        for name, invoke in calls:
+            recorded: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, dict[str, Any], str]:
+                recorded.append(list(cmd))
+                return 0, envelopes[name], ""
+
+            with self.subTest(runner=name):
+                with patch("pgsim.runner._run_cli_json", side_effect=_fake_run):
+                    res_none = invoke(binary="/usr/bin/pgsim")
+                    self.assertTrue(res_none.ok)
+                    for flag in (
+                        "--upstream-tls",
+                        "--upstream-ca-cert",
+                        "--client-tls-cert",
+                        "--client-tls-key",
+                    ):
+                        self.assertNotIn(flag, recorded[-1])
+
+                    res_all = invoke(
+                        binary="/usr/bin/pgsim",
+                        upstream_tls=UpstreamTlsMode.VERIFY_FULL,
+                        upstream_ca_cert=Path("/etc/ssl/ca.pem"),
+                        client_tls_cert="/etc/ssl/server.crt",
+                        client_tls_key=Path("/etc/ssl/server.key"),
+                    )
+                    self.assertTrue(res_all.ok)
+                    cmd = recorded[-1]
+                    self.assertEqual(cmd[cmd.index("--upstream-tls") + 1], "verify_full")
+                    self.assertEqual(
+                        cmd[cmd.index("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem"
+                    )
+                    self.assertEqual(
+                        cmd[cmd.index("--client-tls-cert") + 1], "/etc/ssl/server.crt"
+                    )
+                    self.assertEqual(
+                        cmd[cmd.index("--client-tls-key") + 1], "/etc/ssl/server.key"
+                    )
+
+                    res_disabled = invoke(
+                        binary="/usr/bin/pgsim",
+                        upstream_tls="disabled",
+                    )
+                    self.assertTrue(res_disabled.ok)
+                    self.assertEqual(
+                        recorded[-1][recorded[-1].index("--upstream-tls") + 1],
+                        "disabled",
+                    )
+
+                    before = len(recorded)
+                    for bad_kwargs in (
+                        {"upstream_tls": "bogus"},
+                        {"upstream_ca_cert": "ca.pem"},
+                        {"upstream_tls": "disabled", "upstream_ca_cert": "ca.pem"},
+                        {"upstream_tls": "require", "upstream_ca_cert": "ca.pem"},
+                        {"client_tls_cert": "cert.pem"},
+                        {"client_tls_key": "key.pem"},
+                        {"upstream_tls": "verify_ca", "upstream_ca_cert": "  "},
+                        {"upstream_tls": "verify_ca", "upstream_ca_cert": "-ca.pem"},
+                        {"client_tls_cert": "-cert.pem", "client_tls_key": "key.pem"},
+                        {"client_tls_cert": "cert.pem", "client_tls_key": "   "},
+                    ):
+                        with self.assertRaises(ValueError):
+                            invoke(binary="/usr/bin/pgsim", **bad_kwargs)
                     self.assertEqual(len(recorded), before)
 
 

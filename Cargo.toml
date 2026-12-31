@@ -37,6 +37,9 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 divan = "0.1"
 rand_chacha = { version = "0.10", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,5 +47,6 @@ socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-postgres = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -11,7 +11,7 @@ use pgsim::core::{choice, clock, coordinator, fault, ids, observer, policy};
 use pgsim_proxy::{
     config as proxy_config, error as proxy_error,
     pg_control::{self, ControlBackend as _},
-    rpc, runtime,
+    rpc, runtime, tls,
 };
 
 use crate::{error, harness, output, trace_io};
@@ -40,6 +40,8 @@ pub(crate) struct RuntimeStartSpec {
     pub(crate) attribution: proxy_config::AttributionMode,
     /// Virtual SQL clock policy.
     pub(crate) clock: clock::ClockPolicy,
+    /// Upstream and client TLS policy.
+    pub(crate) tls: tls::TlsPolicy,
 }
 
 /// Starts a [`runtime::ProxyRuntime`] with Control RPC enabled and verifies its RPC bind address.
@@ -57,6 +59,7 @@ where
     proxy_cfg.lock_observation = spec.lock_observation;
     proxy_cfg.attribution = spec.attribution;
     proxy_cfg.clock = spec.clock;
+    proxy_cfg.tls = spec.tls.clone();
 
     let mut options =
         runtime::RuntimeOptions::new(spec.seed, spec.mode).with_rpc_listen(spec.rpc_listen);
@@ -85,13 +88,14 @@ where
 /// `reset_sql` or any proxy listener starts.
 pub(crate) async fn run_setup_sql(
     upstream: &proxy_config::UpstreamEndpoint,
+    upstream_tls: &tls::UpstreamTls,
     setup_sql: Option<&str>,
 ) -> Result<(), error::CliError> {
     let Some(sql) = setup_sql else {
         return Ok(());
     };
 
-    let control = pg_control::ControlPg::connect(upstream).await?;
+    let control = pg_control::ControlPg::connect_with_tls(upstream, upstream_tls).await?;
     control.reset_sql(sql).await?;
 
     Ok(())
@@ -127,7 +131,11 @@ impl ServerRunConfig {
         let termination = harness::TerminationMonitor::spawn();
         harness::race_termination(
             &termination,
-            run_setup_sql(&self.start.upstream, self.setup_sql.as_deref()),
+            run_setup_sql(
+                &self.start.upstream,
+                &self.start.tls.upstream,
+                self.setup_sql.as_deref(),
+            ),
         )
         .await?;
         let (mut running, rpc_addr) = harness::race_termination(

@@ -10,3 +10,5 @@ mod locks_and_teardown;
 mod passthrough_and_cancel;
 mod pipelining;
 mod rpc;
+#[cfg(feature = "tls")]
+mod tls;

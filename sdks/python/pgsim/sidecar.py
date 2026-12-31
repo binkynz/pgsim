@@ -13,7 +13,7 @@ from ._protocol import (
 from ._sidecar_async import AsyncProxySidecar
 from ._sidecar_common import ProxyMode, ReplayMode, SidecarConfig, SidecarMode
 from ._sidecar_sync import ProxySidecar
-from .types import AttributionMode, DivergenceMode, FaultPolicy
+from .types import AttributionMode, DivergenceMode, FaultPolicy, UpstreamTlsMode
 
 __all__ = [
     "AsyncProxySidecar",
@@ -31,4 +31,5 @@ __all__ = [
     "ReplayMode",
     "SidecarConfig",
     "SidecarMode",
+    "UpstreamTlsMode",
 ]

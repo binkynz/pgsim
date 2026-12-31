@@ -45,6 +45,7 @@ impl ProxyCmd {
         let scheduled = self.faults.into_iter().map(|spec| spec.0).collect();
         let fault_plan = fault::FaultPlan::new(scheduled, fault_policy);
         let clock = self.server.clock.resolve()?;
+        let tls = self.server.tls.resolve(&self.server.upstream)?;
 
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
@@ -57,6 +58,7 @@ impl ProxyCmd {
                 lock_observation: proxy_config::LockObservationMode::WaitOnly,
                 attribution: self.server.attribution.to_attribution_mode(),
                 clock,
+                tls,
             },
             setup_sql: self.server.setup_sql,
             trace_out: self.server.trace_out,

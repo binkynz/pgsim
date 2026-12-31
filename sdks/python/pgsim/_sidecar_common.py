@@ -22,10 +22,12 @@ from ._protocol import (
     _validate_timeout,
 )
 from ._runner_exec import (
+    _append_tls_args,
     _validate_extra_args,
     _validate_fault_spec,
     _validate_fault_specs,
     _validate_optional_trace_out,
+    _validate_tls_args,
 )
 from .binary import resolve_binary
 from .errors import SidecarError, SidecarProtocolError, SidecarStartupError
@@ -43,6 +45,8 @@ from .types import (
     MAX_WORKER_ID,
     MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
+    UpstreamTlsMode,
+    UpstreamTlsModeInput,
     _MAX_U64,
     _validate_non_bool_int_range,
 )
@@ -141,6 +145,10 @@ class SidecarConfig:
     attribution: AttributionMode | None = None
     clock_initial_us: int | None = None
     clock_step_us: int | None = None
+    upstream_tls: UpstreamTlsMode | None = None
+    upstream_ca_cert: str | None = None
+    client_tls_cert: str | None = None
+    client_tls_key: str | None = None
     setup_sql: str | None = None
     reset_sql: str | None = None
     trace_out: str | None = None
@@ -179,6 +187,16 @@ class SidecarConfig:
                 minimum=0,
                 maximum=_MAX_U64,
             )
+        parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+            upstream_tls=self.upstream_tls,
+            upstream_ca_cert=self.upstream_ca_cert,
+            client_tls_cert=self.client_tls_cert,
+            client_tls_key=self.client_tls_key,
+        )
+        object.__setattr__(self, "upstream_tls", parsed_tls)
+        object.__setattr__(self, "upstream_ca_cert", ca_cert)
+        object.__setattr__(self, "client_tls_cert", client_cert)
+        object.__setattr__(self, "client_tls_key", client_key)
         if self.trace_out is not None and (
             not isinstance(self.trace_out, str) or not self.trace_out.strip()
         ):
@@ -208,6 +226,10 @@ class SidecarConfig:
         attribution: AttributionModeInput | None = None,
         clock_initial_us: int | None = None,
         clock_step_us: int | None = None,
+        upstream_tls: UpstreamTlsModeInput | None = None,
+        upstream_ca_cert: str | os.PathLike[str] | None = None,
+        client_tls_cert: str | os.PathLike[str] | None = None,
+        client_tls_key: str | os.PathLike[str] | None = None,
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
@@ -222,6 +244,12 @@ class SidecarConfig:
         faults_tuple = tuple(_validate_fault_specs(faults))
         extra_args_tuple = tuple(_validate_extra_args(extra_args))
         validated_trace_out = _validate_optional_trace_out(trace_out)
+        parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+            upstream_tls=upstream_tls,
+            upstream_ca_cert=upstream_ca_cert,
+            client_tls_cert=client_tls_cert,
+            client_tls_key=client_tls_key,
+        )
         if setup_sql is not None and not isinstance(setup_sql, str):
             raise TypeError(f"setup_sql must be a str or None, got {type(setup_sql).__name__}")
         if reset_sql is not None and not isinstance(reset_sql, str):
@@ -265,6 +293,10 @@ class SidecarConfig:
             ),
             clock_initial_us=clock_initial_us,
             clock_step_us=clock_step_us,
+            upstream_tls=parsed_tls,
+            upstream_ca_cert=ca_cert,
+            client_tls_cert=client_cert,
+            client_tls_key=client_key,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
@@ -327,6 +359,13 @@ class SidecarConfig:
             cmd.extend(["--clock-initial-us", str(self.clock_initial_us)])
         if self.clock_step_us is not None:
             cmd.extend(["--clock-step-us", str(self.clock_step_us)])
+        _append_tls_args(
+            cmd,
+            upstream_tls=self.upstream_tls,
+            upstream_ca_cert=self.upstream_ca_cert,
+            client_tls_cert=self.client_tls_cert,
+            client_tls_key=self.client_tls_key,
+        )
         if self.setup_sql is not None:
             cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:

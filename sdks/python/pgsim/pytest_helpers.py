@@ -21,6 +21,7 @@ from .types import (
     FaultPolicyInput,
     NonEmptyCommand,
     PostgresEndpoint,
+    UpstreamTlsModeInput,
     VerifyTraceStatus,
 )
 
@@ -37,6 +38,10 @@ class VerifyOptions(TypedDict, total=False):
     attribution: AttributionModeInput | None
     clock_initial_us: int | None
     clock_step_us: int | None
+    upstream_tls: UpstreamTlsModeInput | None
+    upstream_ca_cert: str | os.PathLike[str] | None
+    client_tls_cert: str | os.PathLike[str] | None
+    client_tls_key: str | os.PathLike[str] | None
     divergence: DivergenceModeInput | None
     fail_fast: bool
     binary: str | None
@@ -84,6 +89,10 @@ def pgsim_sidecar(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -107,6 +116,10 @@ def pgsim_sidecar(
         attribution=attribution,
         clock_initial_us=clock_initial_us,
         clock_step_us=clock_step_us,
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
         setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=trace_out,
@@ -134,6 +147,10 @@ def make_sidecar_fixture(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -168,6 +185,10 @@ def make_sidecar_fixture(
             attribution=attribution,
             clock_initial_us=clock_initial_us,
             clock_step_us=clock_step_us,
+            upstream_tls=upstream_tls,
+            upstream_ca_cert=upstream_ca_cert,
+            client_tls_cert=client_tls_cert,
+            client_tls_key=client_tls_key,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,

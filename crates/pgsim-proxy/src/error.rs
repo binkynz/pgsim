@@ -168,6 +168,17 @@ pub enum ProxyError {
     /// Wire framing or protocol validation failed.
     #[error(transparent)]
     Wire(#[from] pgwire_core::error::WireError),
+    /// TLS configuration or handshake failed.
+    #[error(transparent)]
+    Tls(#[from] crate::tls::TlsError),
+    /// Upstream PostgreSQL refused TLS negotiation (`b'N'`) when upstream TLS was required.
+    #[error("upstream PostgreSQL server refused TLS negotiation")]
+    UpstreamTlsRefused,
+    /// Client selected `SCRAM-SHA-256-PLUS` while client TLS termination is active.
+    #[error(
+        "SCRAM-SHA-256-PLUS channel binding is unsupported when client TLS termination is active"
+    )]
+    ChannelBindingUnsupported,
     /// Scheduler or trace core error.
     #[error(transparent)]
     Core(#[from] pgsim_core::error::CoreError),
@@ -371,7 +382,9 @@ impl ProxyError {
                 pid: *pid,
                 source: Arc::clone(source),
             },
-            Self::Io(_) | Self::Postgres(_) | Self::Wire(_) | Self::TaskJoin(_) => {
+            Self::UpstreamTlsRefused => Self::UpstreamTlsRefused,
+            Self::ChannelBindingUnsupported => Self::ChannelBindingUnsupported,
+            Self::Io(_) | Self::Postgres(_) | Self::Wire(_) | Self::Tls(_) | Self::TaskJoin(_) => {
                 Self::Shared(Arc::clone(fatal))
             }
         }

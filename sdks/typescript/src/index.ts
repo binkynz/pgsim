@@ -37,6 +37,7 @@ export type {
   SweepOutcome,
   SweepResult,
   TriggeredFault,
+  UpstreamTlsMode,
   VerifyEntryResult,
   VerifyFailedEntryResult,
   VerifyFailedResult,
@@ -59,5 +60,6 @@ export {
   MIN_SIM_TIMESTAMP_MICROS,
   VIRTUAL_CLOCK_SEARCH_PATH_SQL,
   parseAttributionMode,
+  parseUpstreamTlsMode,
 } from "./types.ts";
 export { Worker } from "./worker.ts";

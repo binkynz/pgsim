@@ -7,6 +7,18 @@ use bytes::BytesMut;
 
 use crate::{backend, cancel, error, frame, frontend, limits, session, sqlstate, version};
 
+/// Controls how [`Handshake`] responds to a client `SSLRequest` packet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SslPolicy {
+    /// Reply with `b'N'` and remain in plaintext startup negotiation.
+    #[default]
+    Decline,
+    /// Reply with `b'S'` and transition the caller to TLS termination with a post-upgrade
+    /// [`Handshake`] that declines any subsequent `SSLRequest`.
+    Accept,
+}
+
 /// Whether the server advertised `SCRAM-SHA-256-PLUS` during SASL negotiation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -22,19 +34,32 @@ pub enum ChannelBindingNotice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
     limits: limits::FrameLimits,
+    ssl_policy: SslPolicy,
 }
 
 impl Handshake {
-    /// Creates a new [`Handshake`] enforcing `limits`.
+    /// Creates a new [`Handshake`] enforcing `limits` with [`SslPolicy::Decline`].
     #[must_use]
     pub const fn new(limits: limits::FrameLimits) -> Self {
-        Self { limits }
+        Self::with_ssl_policy(limits, SslPolicy::Decline)
+    }
+
+    /// Creates a new [`Handshake`] enforcing `limits` and the given [`SslPolicy`].
+    #[must_use]
+    pub const fn with_ssl_policy(limits: limits::FrameLimits, ssl_policy: SslPolicy) -> Self {
+        Self { limits, ssl_policy }
     }
 
     /// Returns the configured [`limits::FrameLimits`].
     #[must_use]
     pub const fn limits(&self) -> limits::FrameLimits {
         self.limits
+    }
+
+    /// Returns the configured [`SslPolicy`].
+    #[must_use]
+    pub const fn ssl_policy(&self) -> SslPolicy {
+        self.ssl_policy
     }
 
     /// Decodes one untagged startup packet from `src` under [`Self::limits`].
@@ -51,18 +76,30 @@ impl Handshake {
 
     /// Advances the handshake state machine for a decoded [`frame::StartupPacket`].
     ///
+    /// When [`Self::ssl_policy`] is [`SslPolicy::Accept`], the first `SSLRequest` returns
+    /// [`HandshakeStep::UpgradeTls`] carrying a post-upgrade [`Handshake`] initialized with
+    /// [`SslPolicy::Decline`] so repeated `SSLRequest` frames cannot loop.
+    ///
     /// # Errors
     ///
     /// Returns [`error::WireError`] if the startup packet cannot be processed.
     pub fn step(self, packet: &frame::StartupPacket) -> Result<HandshakeStep, error::WireError> {
         match packet.as_view() {
             frame::StartupView::CancelRequest(req) => Ok(HandshakeStep::OutOfBandCancel(req)),
-            frame::StartupView::SslRequest | frame::StartupView::GssEncRequest => {
-                Ok(HandshakeStep::DeclineNegotiation {
+            frame::StartupView::SslRequest => match self.ssl_policy {
+                SslPolicy::Accept => Ok(HandshakeStep::UpgradeTls {
+                    response: frame::SslResponse::Accept,
+                    next: Self::new(self.limits),
+                }),
+                SslPolicy::Decline => Ok(HandshakeStep::DeclineNegotiation {
                     response: frame::SslResponse::Decline,
                     next: self,
-                })
-            }
+                }),
+            },
+            frame::StartupView::GssEncRequest => Ok(HandshakeStep::DeclineNegotiation {
+                response: frame::SslResponse::Decline,
+                next: self,
+            }),
             frame::StartupView::Startup {
                 version, params, ..
             } => Ok(HandshakeStep::Authenticate(Authenticating {
@@ -87,6 +124,14 @@ pub enum HandshakeStep {
         /// Single-byte response to send back to the client.
         response: frame::SslResponse,
         /// Continuation handshake state.
+        next: Handshake,
+    },
+    /// Reply with `response` (`b'S'`), upgrade the transport to TLS, and continue startup using
+    /// `next` (which always declines any subsequent `SSLRequest`).
+    UpgradeTls {
+        /// Single-byte acceptance response (`b'S'`) to write before the TLS handshake.
+        response: frame::SslResponse,
+        /// Post-upgrade handshake state configured with [`SslPolicy::Decline`].
         next: Handshake,
     },
     /// Transitioned into authentication with the requested protocol version family.
@@ -144,6 +189,14 @@ impl Authenticating {
     #[must_use]
     pub const fn channel_binding(&self) -> ChannelBindingNotice {
         self.channel_binding
+    }
+
+    /// Returns `true` when the server advertised `SCRAM-SHA-256-PLUS` and `msg` selects it in a
+    /// `SASLInitialResponse`.
+    #[must_use]
+    pub fn selects_channel_binding(&self, msg: &frontend::FrontendView<'_>) -> bool {
+        self.channel_binding == ChannelBindingNotice::ScramSha256Plus
+            && msg.selects_scram_sha_256_plus()
     }
 
     /// Advances authentication state for a decoded frontend message.

@@ -7,7 +7,7 @@ use std::{
 };
 
 use pgsim_core::{clock, fault, ids, policy};
-use pgsim_proxy::config as proxy_config;
+use pgsim_proxy::{config as proxy_config, tls};
 use pgwire_core::limits;
 
 /// Configuration for running a deterministic multi-worker simulation against PostgreSQL.
@@ -115,6 +115,13 @@ impl SimConfig {
     #[must_use]
     pub const fn with_clock(mut self, clock: clock::ClockPolicy) -> Self {
         self.proxy.clock = clock;
+        self
+    }
+
+    /// Configures upstream and client TLS policies for proxied and control connections.
+    #[must_use]
+    pub fn with_tls(mut self, policy: tls::TlsPolicy) -> Self {
+        self.proxy.tls = policy;
         self
     }
 

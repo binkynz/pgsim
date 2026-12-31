@@ -10,8 +10,15 @@ import {
   parseNonEmptyPath,
   parseReplayDivergence,
   parseSimTimestamp,
+  parseTlsConfig,
 } from "./types.ts";
-import type { AttributionMode, FaultPolicy, ReplayDivergence } from "./types.ts";
+import type {
+  AttributionMode,
+  FaultPolicy,
+  ParsedTlsConfig,
+  ReplayDivergence,
+  UpstreamTlsMode,
+} from "./types.ts";
 import {
   formatListenAddress,
   formatPostgresEndpoint,
@@ -20,7 +27,7 @@ import {
 } from "./url.ts";
 import type { ListenAddress, PostgresEndpoint } from "./url.ts";
 
-export type { AttributionMode, FaultPolicy, ReplayDivergence } from "./types.ts";
+export type { AttributionMode, FaultPolicy, ReplayDivergence, UpstreamTlsMode } from "./types.ts";
 
 export type SidecarMode =
   | {
@@ -36,6 +43,10 @@ export type SidecarMode =
       readonly attribution?: AttributionMode;
       readonly clockInitialUs?: number | bigint;
       readonly clockStepUs?: number | bigint;
+      readonly upstreamTls?: UpstreamTlsMode;
+      readonly upstreamCaCert?: string;
+      readonly clientTlsCert?: string;
+      readonly clientTlsKey?: string;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly traceOut?: string;
@@ -51,6 +62,10 @@ export type SidecarMode =
       readonly attribution?: AttributionMode;
       readonly clockInitialUs?: number | bigint;
       readonly clockStepUs?: number | bigint;
+      readonly upstreamTls?: UpstreamTlsMode;
+      readonly upstreamCaCert?: string;
+      readonly clientTlsCert?: string;
+      readonly clientTlsKey?: string;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly divergence?: ReplayDivergence;
@@ -70,6 +85,10 @@ export interface ProxySidecarOptions {
   readonly attribution?: AttributionMode;
   readonly clockInitialUs?: number | bigint;
   readonly clockStepUs?: number | bigint;
+  readonly upstreamTls?: UpstreamTlsMode;
+  readonly upstreamCaCert?: string;
+  readonly clientTlsCert?: string;
+  readonly clientTlsKey?: string;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -87,6 +106,10 @@ export interface ReplaySidecarOptions {
   readonly attribution?: AttributionMode;
   readonly clockInitialUs?: number | bigint;
   readonly clockStepUs?: number | bigint;
+  readonly upstreamTls?: UpstreamTlsMode;
+  readonly upstreamCaCert?: string;
+  readonly clientTlsCert?: string;
+  readonly clientTlsKey?: string;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly divergence?: ReplayDivergence;
@@ -106,6 +129,7 @@ function parseCommonFields(mode: SidecarMode): {
   readonly attribution?: AttributionMode;
   readonly clockInitialUs?: bigint;
   readonly clockStepUs?: bigint;
+  readonly tls: ParsedTlsConfig;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -130,6 +154,7 @@ function parseCommonFields(mode: SidecarMode): {
       : undefined;
   const clockStepUs =
     mode.clockStepUs !== undefined ? parseClockDelta(mode.clockStepUs, "clockStepUs") : undefined;
+  const tls = parseTlsConfig(mode);
 
   if (mode.setupSql !== undefined && typeof mode.setupSql !== "string") {
     throw new ParseError("setupSql must be a string", "setupSql");
@@ -152,6 +177,7 @@ function parseCommonFields(mode: SidecarMode): {
     ...(attribution !== undefined ? { attribution } : {}),
     ...(clockInitialUs !== undefined ? { clockInitialUs } : {}),
     ...(clockStepUs !== undefined ? { clockStepUs } : {}),
+    tls,
     ...(mode.setupSql !== undefined ? { setupSql: mode.setupSql } : {}),
     ...(mode.resetSql !== undefined ? { resetSql: mode.resetSql } : {}),
     ...(mode.traceOut !== undefined ? { traceOut: mode.traceOut } : {}),
@@ -243,6 +269,18 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
   }
   if (common.clockStepUs !== undefined) {
     args.push("--clock-step-us", common.clockStepUs.toString(10));
+  }
+  if (common.tls.upstreamTls !== undefined) {
+    args.push("--upstream-tls", common.tls.upstreamTls);
+  }
+  if (common.tls.upstreamCaCert !== undefined) {
+    args.push("--upstream-ca-cert", common.tls.upstreamCaCert);
+  }
+  if (common.tls.clientTlsCert !== undefined) {
+    args.push("--client-tls-cert", common.tls.clientTlsCert);
+  }
+  if (common.tls.clientTlsKey !== undefined) {
+    args.push("--client-tls-key", common.tls.clientTlsKey);
   }
   if (common.setupSql !== undefined) {
     args.push("--setup-sql", common.setupSql);

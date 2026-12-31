@@ -250,6 +250,13 @@ func appendClockArgs(subcommand string, args []string, clockInitialUs *int64, cl
 	return args, nil
 }
 
+func appendTLSArgs(subcommand string, args []string, opts TLSOptions) ([]string, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, fmt.Errorf("pgsim %s: %w", subcommand, err)
+	}
+	return opts.appendArgs(args), nil
+}
+
 func validateFaultKinds(subcommand string, kinds []FaultKind) error {
 	for _, kind := range kinds {
 		if !kind.Valid() {
@@ -304,6 +311,10 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 		return nil, err
 	}
 	args, err = appendClockArgs("explore", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendTLSArgs("explore", args, opts.TLS)
 	if err != nil {
 		return nil, err
 	}
@@ -365,6 +376,10 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 		return nil, err
 	}
 	args, err = appendClockArgs("sweep", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendTLSArgs("sweep", args, opts.TLS)
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +458,10 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	args, err = appendTLSArgs("fuzz", args, opts.TLS)
+	if err != nil {
+		return nil, err
+	}
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
@@ -492,6 +511,10 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	if err != nil {
 		return nil, err
 	}
+	args, err = appendTLSArgs("shrink", args, opts.TLS)
+	if err != nil {
+		return nil, err
+	}
 	return appendCommonRunnerArgs(args, common), nil
 }
 
@@ -514,6 +537,10 @@ func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]
 		return nil, err
 	}
 	args, err = appendClockArgs("replay", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendTLSArgs("replay", args, opts.TLS)
 	if err != nil {
 		return nil, err
 	}
@@ -546,6 +573,10 @@ func buildVerifyArgs(traceDir string, command []string, opts VerifyOptions) ([]s
 		return nil, err
 	}
 	args, err = appendClockArgs("verify", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendTLSArgs("verify", args, opts.TLS)
 	if err != nil {
 		return nil, err
 	}

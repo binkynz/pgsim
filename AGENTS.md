@@ -66,7 +66,7 @@ Blank line between logical steps inside a function: after a guard clause, betwee
 ## Architectural Invariants
 
 - **Explicit harness contract:** Workers register via RPC, tag `application_name=pgsim:<id>`; servers disable autovacuum/parallelism, `deadlock_timeout=30ms`.
-- **`pgwire-core` boundary:** Sans-IO v3.0/v3.2 codec (`bytes`, `thiserror`); no `DataRow` decode, TLS MITM, or SCRAM-PLUS.
+- **`pgwire-core` boundary:** Sans-IO v3.0/v3.2 codec (`bytes`, `thiserror`); supports `SslPolicy` negotiation without TLS crates, `DataRow` decode, or SCRAM-PLUS. TLS termination (`UpstreamTls` / `ClientTls`) stays feature-gated in `pgsim-proxy`.
 - **Locks & teardown:** `pg_blocking_pids` + `pg_locks`; cascade-drain wakeups; `pg_terminate_backend` until `pg_stat_activity` clears.
 - **Fault injection:** Tx state from `ReadyForQuery`; RST post-`CommandComplete`; SQLSTATE via `DO` on `Query`/`Execute`.
 - **Exploration & redaction:** Sweep, DPOR, PCT/coverage, replay; 4-stage `ddmin`; redacted `.trace` v1; clocks unvirtualized.

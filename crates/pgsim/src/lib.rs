@@ -29,6 +29,8 @@ pub use pgsim_core::{
     self as core,
     clock::{ClockDelta, ClockPolicy, SimTimestamp, VirtualClockConfig},
 };
+#[cfg(feature = "tls")]
+pub use pgsim_proxy::tls::{VerifiedClientTls, VerifiedServerTls};
 pub use pgsim_proxy::{
     broker::{BrokerOutcome, BrokerStatus, RunArtifacts},
     config::{
@@ -37,6 +39,7 @@ pub use pgsim_proxy::{
     },
     error::ProxyError,
     pg_control::{DoctorCheck, DoctorReport, DoctorStatus},
+    tls::{ClientTls, TlsError, TlsPolicy, UpstreamTls},
 };
 pub use pgwire_core as wire;
 

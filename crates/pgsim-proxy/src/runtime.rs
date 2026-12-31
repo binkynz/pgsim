@@ -257,7 +257,10 @@ where
         O: observer::Observer + Send + 'static,
         F: fault::FaultInjector + Send + 'static,
     {
-        let control = Arc::new(pg_control::ControlPg::connect(&proxy_cfg.upstream).await?);
+        let control = Arc::new(
+            pg_control::ControlPg::connect_with_tls(&proxy_cfg.upstream, &proxy_cfg.tls.upstream)
+                .await?,
+        );
         let doctor = control.doctor().await?;
 
         if !doctor.is_healthy() {

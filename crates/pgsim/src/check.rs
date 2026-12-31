@@ -3,7 +3,7 @@
 use std::{fmt, future::Future, ops::RangeInclusive};
 
 use pgsim_core::error as core_error;
-use pgsim_proxy::config as proxy_config;
+use pgsim_proxy::{config as proxy_config, tls};
 use thiserror::Error;
 
 use crate::{error, sim, sweep};
@@ -82,6 +82,7 @@ pub enum WorkerErrors {
 pub struct CheckContext {
     outcome: sim::SimOutcome,
     upstream: proxy_config::UpstreamEndpoint,
+    upstream_tls: tls::UpstreamTls,
     #[cfg(feature = "tokio-postgres")]
     client: std::sync::Arc<tokio::sync::Mutex<Option<tokio_postgres::Client>>>,
 }
@@ -91,17 +92,24 @@ impl fmt::Debug for CheckContext {
         f.debug_struct("CheckContext")
             .field("outcome", &self.outcome)
             .field("upstream", &self.upstream.redacted_url())
+            .field("upstream_tls", &self.upstream_tls)
             .finish()
     }
 }
 
 impl CheckContext {
-    /// Constructs a [`CheckContext`] wrapping `outcome` and the upstream endpoint.
+    /// Constructs a [`CheckContext`] wrapping `outcome`, the upstream endpoint, and its TLS
+    /// policy.
     #[must_use]
-    pub(crate) fn new(outcome: sim::SimOutcome, upstream: proxy_config::UpstreamEndpoint) -> Self {
+    pub(crate) fn new(
+        outcome: sim::SimOutcome,
+        upstream: proxy_config::UpstreamEndpoint,
+        upstream_tls: tls::UpstreamTls,
+    ) -> Self {
         Self {
             outcome,
             upstream,
+            upstream_tls,
             #[cfg(feature = "tokio-postgres")]
             client: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -236,18 +244,16 @@ impl CheckContext {
     }
 
     /// Opens a fresh direct `tokio-postgres` client to the upstream database (bypassing the
-    /// proxy) and spawns a detached background I/O driver task using `tokio_postgres::NoTls`.
+    /// proxy) honoring the scenario's [`tls::UpstreamTls`] policy, and spawns a detached
+    /// background I/O driver task.
     ///
     /// # Errors
     ///
-    /// Returns [`error::SimError::Postgres`] if connecting to PostgreSQL fails.
+    /// Returns [`error::SimError::Proxy`] if connecting or TLS negotiation fails.
     #[cfg(feature = "tokio-postgres")]
     pub async fn connect(&self) -> Result<tokio_postgres::Client, error::SimError> {
-        let url = self.upstream.to_string();
-        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let client =
+            pgsim_proxy::pg_control::connect_pg_client(&self.upstream, &self.upstream_tls).await?;
 
         Ok(client)
     }
@@ -557,6 +563,7 @@ impl IntoInvariant for Result<sweep::InvariantStatus, error::BoxError> {
 pub(crate) async fn evaluate_check<Inv, InvFut>(
     outcome: sim::SimOutcome,
     upstream: proxy_config::UpstreamEndpoint,
+    upstream_tls: tls::UpstreamTls,
     worker_errors: WorkerErrors,
     invariant: &Inv,
 ) -> Result<sweep::InvariantStatus, error::SimError>
@@ -568,7 +575,7 @@ where
         return Ok(status);
     }
 
-    invariant(CheckContext::new(outcome, upstream))
+    invariant(CheckContext::new(outcome, upstream, upstream_tls))
         .await
         .into_invariant()
 }
@@ -581,13 +588,14 @@ where
 pub(crate) async fn invoke_check<Inv, InvFut>(
     outcome: sim::SimOutcome,
     upstream: proxy_config::UpstreamEndpoint,
+    upstream_tls: tls::UpstreamTls,
     invariant: &Inv,
 ) -> Result<sweep::InvariantStatus, error::SimError>
 where
     Inv: Fn(CheckContext) -> InvFut + Send + Sync,
     InvFut: Future<Output = CheckResult> + Send,
 {
-    invariant(CheckContext::new(outcome, upstream))
+    invariant(CheckContext::new(outcome, upstream, upstream_tls))
         .await
         .into_invariant()
 }
@@ -633,7 +641,7 @@ mod tests {
             "postgres://appuser:supersecret@127.0.0.1:5432/postgres",
         )
         .unwrap();
-        let ctx = CheckContext::new(outcome, endpoint);
+        let ctx = CheckContext::new(outcome, endpoint, tls::UpstreamTls::Disabled);
         let debug = format!("{ctx:?}");
 
         assert!(!debug.contains("supersecret"));
@@ -648,7 +656,7 @@ mod tests {
             fault::IsolationLevel::ReadCommitted,
             |_| {},
         );
-        let ctx = CheckContext::new(outcome, upstream());
+        let ctx = CheckContext::new(outcome, upstream(), tls::UpstreamTls::Disabled);
 
         assert!(ctx.ensure_eq(20, 20, "balance").is_ok());
         assert!(matches!(
@@ -710,6 +718,7 @@ mod tests {
         let failed = evaluate_check(
             outcome.clone(),
             upstream(),
+            tls::UpstreamTls::Disabled,
             WorkerErrors::Fail,
             &|_ctx| async {
                 panic!("closure must not run on WorkerErrors::Fail");
@@ -727,6 +736,7 @@ mod tests {
         let allowed = evaluate_check(
             outcome.clone(),
             upstream(),
+            tls::UpstreamTls::Disabled,
             WorkerErrors::Allow,
             &|ctx: CheckContext| async move {
                 assert!(!ctx.outcome().all_workers_ok());
@@ -737,9 +747,13 @@ mod tests {
         .unwrap();
         assert_eq!(allowed, sweep::InvariantStatus::Held);
 
-        let check_err = evaluate_check(outcome, upstream(), WorkerErrors::Allow, &|_ctx| async {
-            Err(CheckError::Sim(error::SimError::NoWorkersRegistered))
-        })
+        let check_err = evaluate_check(
+            outcome,
+            upstream(),
+            tls::UpstreamTls::Disabled,
+            WorkerErrors::Allow,
+            &|_ctx| async { Err(CheckError::Sim(error::SimError::NoWorkersRegistered)) },
+        )
         .await;
         assert!(matches!(
             check_err,

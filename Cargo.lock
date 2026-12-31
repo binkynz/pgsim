@@ -1902,6 +1902,9 @@ dependencies = [
  "pgsim-core",
  "pgsim-testdb",
  "pgwire-core",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -1909,6 +1912,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tracing",
 ]
 

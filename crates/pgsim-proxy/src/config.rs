@@ -6,6 +6,8 @@ use std::{net::SocketAddr, time::Duration};
 use pgsim_core::{clock, fault, ids};
 use pgwire_core::limits;
 
+use crate::tls;
+
 mod endpoint;
 mod redact;
 
@@ -214,6 +216,8 @@ pub struct ProxyConfig {
     pub attribution: AttributionMode,
     /// Whether SQL time functions use wall-clock time or a deterministic virtual clock.
     pub clock: clock::ClockPolicy,
+    /// Upstream and client TLS policy for proxied and control connections.
+    pub tls: tls::TlsPolicy,
 }
 
 impl ProxyConfig {
@@ -229,6 +233,7 @@ impl ProxyConfig {
             lock_observation: LockObservationMode::WaitOnly,
             attribution: AttributionMode::default(),
             clock: clock::ClockPolicy::WallClock,
+            tls: tls::TlsPolicy::default(),
         }
     }
 }

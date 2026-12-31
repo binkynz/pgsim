@@ -83,7 +83,7 @@ cargo test --workspace --all-features
 
 ## CLI Subcommands
 
-All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`), except `inspect --timeline` and `inspect --markdown`, which emit plain text on success (and JSON envelopes on error; `--pretty`/`--compact` apply only to JSON output), and streaming `proxy` / sidecar `replay` (without `-- <cmd>`), which emit NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`; `--setup-sql` runs once before `--reset-sql`; proxy-launching commands also accept `--attribution explicit|dynamic_session|auto_assign`.
+All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`), except `inspect --timeline` and `inspect --markdown`, which emit plain text on success (and JSON envelopes on error; `--pretty`/`--compact` apply only to JSON output), and streaming `proxy` / sidecar `replay` (without `-- <cmd>`), which emit NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`; `--setup-sql` runs once before `--reset-sql`; proxy-launching commands also accept `--attribution explicit|dynamic_session|auto_assign` and feature-gated TLS flags (`--upstream-tls`, `--upstream-ca-cert`, `--client-tls-cert`, `--client-tls-key`; `doctor` accepts upstream TLS flags).
 
 | Command | Purpose |
 | --- | --- |

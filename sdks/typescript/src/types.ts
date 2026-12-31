@@ -91,6 +91,10 @@ export type SamplingStrategy = "uniform" | "prefix";
 export type ExploreDivergence = "fail_fast" | "skip_and_continue";
 export type FaultPolicy = "strict" | "permissive";
 export type AttributionMode = "explicit" | "dynamic_session" | "auto_assign";
+/**
+ * Upstream TLS mode for proxy-to-PostgreSQL and control connections.
+ */
+export type UpstreamTlsMode = "disabled" | "require" | "verify_ca" | "verify_full";
 export type ReplayDivergence = "strict" | "fallback";
 export type VerifyTraceStatus = "passed" | "failed" | "diverged" | "error";
 
@@ -132,6 +136,12 @@ const ATTRIBUTION_MODES: ReadonlySet<string> = new Set<AttributionMode>([
   "explicit",
   "dynamic_session",
   "auto_assign",
+]);
+const UPSTREAM_TLS_MODES: ReadonlySet<string> = new Set<UpstreamTlsMode>([
+  "disabled",
+  "require",
+  "verify_ca",
+  "verify_full",
 ]);
 const REPLAY_DIVERGENCES: ReadonlySet<string> = new Set<ReplayDivergence>(["strict", "fallback"]);
 const VERIFY_TRACE_STATUSES: ReadonlySet<string> = new Set<VerifyTraceStatus>([
@@ -554,6 +564,100 @@ export function parseAttributionMode(raw: unknown, field = "attribution"): Attri
   }
 
   return raw as AttributionMode;
+}
+
+/**
+ * Parse and validate an {@link UpstreamTlsMode}.
+ */
+export function parseUpstreamTlsMode(raw: unknown, field = "upstreamTls"): UpstreamTlsMode {
+  if (typeof raw !== "string" || !UPSTREAM_TLS_MODES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'disabled', 'require', 'verify_ca', or 'verify_full'`,
+      field,
+    );
+  }
+
+  return raw as UpstreamTlsMode;
+}
+
+/**
+ * Raw upstream and client TLS flag inputs shared by sidecar and runner builders.
+ */
+export interface TlsConfigInput {
+  readonly upstreamTls?: UpstreamTlsMode;
+  readonly upstreamCaCert?: string;
+  readonly clientTlsCert?: string;
+  readonly clientTlsKey?: string;
+}
+
+/**
+ * Validated upstream and client TLS flag values.
+ */
+export interface ParsedTlsConfig {
+  readonly upstreamTls?: UpstreamTlsMode;
+  readonly upstreamCaCert?: string;
+  readonly clientTlsCert?: string;
+  readonly clientTlsKey?: string;
+}
+
+function parseTlsFlagPath(raw: unknown, field: string): string {
+  const path = parseNonEmptyPath(raw, field);
+  if (path.startsWith("-")) {
+    throw new ParseError(`${field} must not start with '-'`, field);
+  }
+
+  return path;
+}
+
+/**
+ * Validate upstream and client TLS option combinations and path invariants.
+ */
+export function parseTlsConfig(input: TlsConfigInput): ParsedTlsConfig {
+  const upstreamTls =
+    input.upstreamTls !== undefined
+      ? parseUpstreamTlsMode(input.upstreamTls, "upstreamTls")
+      : undefined;
+  const upstreamCaCert =
+    input.upstreamCaCert !== undefined
+      ? parseTlsFlagPath(input.upstreamCaCert, "upstreamCaCert")
+      : undefined;
+  const clientTlsCert =
+    input.clientTlsCert !== undefined
+      ? parseTlsFlagPath(input.clientTlsCert, "clientTlsCert")
+      : undefined;
+  const clientTlsKey =
+    input.clientTlsKey !== undefined
+      ? parseTlsFlagPath(input.clientTlsKey, "clientTlsKey")
+      : undefined;
+
+  if (upstreamCaCert !== undefined) {
+    if (upstreamTls === undefined || upstreamTls === "disabled") {
+      throw new ParseError(
+        "upstreamCaCert cannot be set when upstreamTls is omitted or 'disabled'",
+        "upstreamCaCert",
+      );
+    }
+    if (upstreamTls === "require") {
+      throw new ParseError(
+        "upstreamCaCert cannot be set when upstreamTls is 'require'",
+        "upstreamCaCert",
+      );
+    }
+  }
+
+  if (clientTlsCert !== undefined && clientTlsKey === undefined) {
+    throw new ParseError("clientTlsCert requires clientTlsKey", "clientTlsKey");
+  }
+  if (clientTlsKey !== undefined && clientTlsCert === undefined) {
+    throw new ParseError("clientTlsKey requires clientTlsCert", "clientTlsCert");
+  }
+
+  return {
+    ...(upstreamTls !== undefined ? { upstreamTls } : {}),
+    ...(upstreamCaCert !== undefined ? { upstreamCaCert } : {}),
+    ...(clientTlsCert !== undefined ? { clientTlsCert } : {}),
+    ...(clientTlsKey !== undefined ? { clientTlsKey } : {}),
+  };
 }
 
 /**

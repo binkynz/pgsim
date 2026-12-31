@@ -27,6 +27,7 @@ from ._runner_decode import (
 from ._runner_exec import (
     _append_clock_args,
     _append_common_tail,
+    _append_tls_args,
     _format_worker_arg,
     _parse_enum_sequence,
     _parse_fingerprints,
@@ -40,6 +41,7 @@ from ._runner_exec import (
     _validate_optional_sql,
     _validate_optional_trace_out,
     _validate_timeout_arg,
+    _validate_tls_args,
     _validate_trace_path,
 )
 from .errors import SidecarProtocolError
@@ -80,6 +82,7 @@ from .types import (
     SamplingStrategyInput,
     SiteKind,
     SqlFingerprint,
+    UpstreamTlsModeInput,
     WorkerId,
     _MAX_U64,
 )
@@ -158,6 +161,10 @@ def explore(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     auto_shrink: bool = False,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -189,6 +196,12 @@ def explore(
     )
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     validated_trace_out = _validate_optional_trace_out(trace_out)
     _validate_optional_sql("setup_sql", setup_sql)
     _validate_optional_sql("reset_sql", reset_sql)
@@ -214,6 +227,13 @@ def explore(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     if auto_shrink:
         cmd.append("--auto-shrink")
@@ -292,6 +312,10 @@ def sweep(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     sampling: SamplingStrategyInput | None = None,
     include_tx_control: bool = False,
     max_faults: int | None = None,
@@ -329,6 +353,12 @@ def sweep(
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     parsed_sampling = (
         SamplingStrategy.coerce(sampling).value if sampling is not None else None
     )
@@ -356,6 +386,13 @@ def sweep(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     if parsed_sampling is not None:
         cmd.extend(["--sampling", parsed_sampling])
@@ -451,6 +488,10 @@ def fuzz(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     auto_shrink: bool = False,
@@ -482,6 +523,12 @@ def fuzz(
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     _validate_int_bound(
         "max_preemptions", max_preemptions, minimum=0, maximum=MAX_WORKER_ID
     )
@@ -505,6 +552,13 @@ def fuzz(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     if max_preemptions is not None:
         cmd.extend(["--max-preemptions", str(max_preemptions)])
@@ -595,6 +649,10 @@ def shrink(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -619,6 +677,12 @@ def shrink(
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("shrink", upstream=upstream, binary=binary)
@@ -630,6 +694,13 @@ def shrink(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     _append_common_tail(
         cmd,
@@ -704,6 +775,10 @@ def replay(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -731,6 +806,12 @@ def replay(
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
@@ -742,6 +823,13 @@ def replay(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     _append_common_tail(
         cmd,
@@ -836,6 +924,10 @@ def verify(
     attribution: AttributionModeInput | None = None,
     clock_initial_us: int | None = None,
     clock_step_us: int | None = None,
+    upstream_tls: UpstreamTlsModeInput | None = None,
+    upstream_ca_cert: str | os.PathLike[str] | None = None,
+    client_tls_cert: str | os.PathLike[str] | None = None,
+    client_tls_key: str | os.PathLike[str] | None = None,
     divergence: DivergenceModeInput | None = None,
     fail_fast: bool = False,
     binary: str | None = None,
@@ -869,6 +961,12 @@ def verify(
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
     _validate_clock_args(clock_initial_us, clock_step_us)
+    parsed_tls, ca_cert, client_cert, client_key = _validate_tls_args(
+        upstream_tls=upstream_tls,
+        upstream_ca_cert=upstream_ca_cert,
+        client_tls_cert=client_tls_cert,
+        client_tls_key=client_tls_key,
+    )
     parsed_divergence = (
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
@@ -880,6 +978,13 @@ def verify(
         cmd.extend(["--attribution", parsed_attribution])
     _append_clock_args(
         cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
+    _append_tls_args(
+        cmd,
+        upstream_tls=parsed_tls,
+        upstream_ca_cert=ca_cert,
+        client_tls_cert=client_cert,
+        client_tls_key=client_key,
     )
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])

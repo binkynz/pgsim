@@ -20,11 +20,15 @@ workspace = true
 
 [features]
 schema = ["dep:schemars", "pgsim-core/schema"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:rustls-native-certs"]
 
 [dependencies]
 pgwire-core.workspace = true
 pgsim-core.workspace = true
 bytes.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +36,7 @@ socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-postgres.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]

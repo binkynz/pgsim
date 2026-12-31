@@ -41,6 +41,7 @@ from .types import (
     AttributionMode,
     MAX_SIM_TIMESTAMP_MICROS,
     MIN_SIM_TIMESTAMP_MICROS,
+    UpstreamTlsMode,
     VIRTUAL_CLOCK_SEARCH_PATH_SQL,
 )
 from .worker import AsyncWorker, Worker
@@ -76,6 +77,7 @@ __all__ = [
     "SidecarStateError",
     "SweepResult",
     "TriggeredFault",
+    "UpstreamTlsMode",
     "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "VerifyEntryResult",
     "VerifyResult",

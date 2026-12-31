@@ -12,6 +12,7 @@ import type {
   SiteKind,
   SqlFingerprint,
   StepIndex,
+  UpstreamTlsMode,
   VerifyTraceStatus,
   WorkerId,
 } from "./types.ts";
@@ -27,6 +28,7 @@ export type {
   SamplingStrategy,
   SiteKind,
   SqlFingerprint,
+  UpstreamTlsMode,
   VerifyTraceStatus,
 } from "./types.ts";
 
@@ -114,6 +116,22 @@ export interface CommonRunnerOptions {
    * Accepts a non-negative safe integer `number` or a `bigint` in `0n..=u64::MAX`.
    */
   readonly clockStepUs?: number | bigint;
+  /**
+   * Upstream TLS mode for proxy-to-PostgreSQL and control connections.
+   */
+  readonly upstreamTls?: UpstreamTlsMode;
+  /**
+   * Optional PEM root CA bundle for `upstreamTls: "verify_ca" | "verify_full"`.
+   */
+  readonly upstreamCaCert?: string;
+  /**
+   * PEM certificate chain for client-facing TLS termination (requires `clientTlsKey`).
+   */
+  readonly clientTlsCert?: string;
+  /**
+   * PEM private key for client-facing TLS termination (requires `clientTlsCert`).
+   */
+  readonly clientTlsKey?: string;
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;

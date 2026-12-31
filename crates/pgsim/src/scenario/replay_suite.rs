@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
 };
 
-use pgsim_proxy::config as proxy_config;
+use pgsim_proxy::{config as proxy_config, tls};
 
 use crate::{check, error, scenario::replay, sim, suite, sweep};
 
@@ -49,6 +49,7 @@ impl SuiteInvariant for NoInvariant {
 struct ClosureInvariant<Inv> {
     check_fn: Inv,
     upstream: proxy_config::UpstreamEndpoint,
+    upstream_tls: tls::UpstreamTls,
 }
 
 impl<Inv, InvFut> SuiteInvariant for ClosureInvariant<Inv>
@@ -60,7 +61,8 @@ where
         &self,
         outcome: sim::SimOutcome,
     ) -> Result<Option<suite::TraceFailureKind>, error::SimError> {
-        let ctx = check::CheckContext::new(outcome, self.upstream.clone());
+        let ctx =
+            check::CheckContext::new(outcome, self.upstream.clone(), self.upstream_tls.clone());
         let status = check::IntoInvariant::into_invariant((self.check_fn)(ctx).await)?;
 
         Ok(match status {
@@ -162,9 +164,11 @@ impl<'a> ScenarioReplaySuite<'a> {
         InvFut: Future<Output = check::CheckResult> + Send,
     {
         let upstream = self.scenario.config.proxy.upstream.clone();
+        let upstream_tls = self.scenario.config.proxy.tls.upstream.clone();
         let evaluator = ClosureInvariant {
             check_fn: invariant,
             upstream,
+            upstream_tls,
         };
 
         self.execute_with(evaluator).await

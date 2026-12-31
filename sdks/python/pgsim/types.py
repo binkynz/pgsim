@@ -254,6 +254,8 @@ __all__ = [
     "SamplingStrategyInput",
     "SiteKind",
     "SqlFingerprint",
+    "UpstreamTlsMode",
+    "UpstreamTlsModeInput",
     "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "VerifyTraceStatus",
     "WorkerId",
@@ -657,6 +659,15 @@ class VerifyTraceStatus(_ParsedStrEnum):
     ERROR = "error"
 
 
+class UpstreamTlsMode(_ParsedStrEnum):
+    """Upstream TLS verification mode for proxy-to-PostgreSQL connections."""
+
+    DISABLED = "disabled"
+    REQUIRE = "require"
+    VERIFY_CA = "verify_ca"
+    VERIFY_FULL = "verify_full"
+
+
 AttributionModeInput: TypeAlias = (
     AttributionMode | Literal["explicit", "dynamic_session", "auto_assign"]
 )
@@ -666,6 +677,9 @@ ExploreDivergenceInput: TypeAlias = (
     ExploreDivergence | Literal["fail_fast", "skip_and_continue"]
 )
 SamplingStrategyInput: TypeAlias = SamplingStrategy | Literal["uniform", "prefix"]
+UpstreamTlsModeInput: TypeAlias = (
+    UpstreamTlsMode | Literal["disabled", "require", "verify_ca", "verify_full"]
+)
 
 
 @dataclass(frozen=True, slots=True)

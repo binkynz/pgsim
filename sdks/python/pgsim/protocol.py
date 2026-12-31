@@ -83,6 +83,8 @@ from .types import (
     SamplingStrategyInput,
     SiteKind,
     SqlFingerprint,
+    UpstreamTlsMode,
+    UpstreamTlsModeInput,
     VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     WorkerId,
 )
@@ -159,6 +161,8 @@ __all__ = [
     "StatusRequest",
     "StatusResponse",
     "UnparkedRequest",
+    "UpstreamTlsMode",
+    "UpstreamTlsModeInput",
     "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "WorkerId",
     "WorkerState",

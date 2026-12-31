@@ -1,5 +1,5 @@
-//! Startup handshake, SSL/GSS negotiation decline, out-of-band `CancelRequest` forwarding,
-//! unmanaged bidirectional pass-through, and authenticated `Session` establishment.
+//! Startup handshake, optional client/upstream TLS negotiation, out-of-band `CancelRequest`
+//! forwarding, unmanaged bidirectional pass-through, and authenticated `Session` establishment.
 
 use std::net::SocketAddr;
 
@@ -7,7 +7,7 @@ use pgsim_core::ids;
 use pgwire_core::{backend, error as wire_error, frame, frontend, handshake, session};
 use tokio::{io::copy_bidirectional, net::TcpStream, sync::watch};
 
-use crate::{broker, config, connection, error, transport};
+use crate::{broker, config, connection, error, tls, transport};
 
 /// Authenticated connection attribution determined during startup handshake.
 pub(super) enum AuthenticatedBinding {
@@ -77,9 +77,9 @@ impl HandshakeHandler {
             return Ok(HandshakeOutcome::Done);
         }
 
-        let mut client = transport::FramedStream::new(client_tcp, self.config.frame_limits);
+        let client = transport::FramedStream::new(client_tcp, self.config.frame_limits);
 
-        let Some((startup_packet, authenticating)) = self.negotiate_startup(&mut client).await?
+        let Some((client, startup_packet, authenticating)) = self.negotiate_startup(client).await?
         else {
             return Ok(HandshakeOutcome::Done);
         };
@@ -109,9 +109,19 @@ impl HandshakeHandler {
 
     async fn negotiate_startup(
         &mut self,
-        client: &mut transport::FramedStream,
-    ) -> Result<Option<(frame::StartupPacket, handshake::Authenticating)>, error::ProxyError> {
-        let mut hs = handshake::Handshake::new(self.config.frame_limits);
+        mut client: transport::FramedStream,
+    ) -> Result<
+        Option<(
+            transport::FramedStream,
+            frame::StartupPacket,
+            handshake::Authenticating,
+        )>,
+        error::ProxyError,
+    > {
+        let mut hs = handshake::Handshake::with_ssl_policy(
+            self.config.frame_limits,
+            self.config.tls.client.ssl_policy(),
+        );
 
         loop {
             let next_packet = tokio::select! {
@@ -132,8 +142,12 @@ impl HandshakeHandler {
                     client.write_ssl_decline().await?;
                     hs = next;
                 }
+                handshake::HandshakeStep::UpgradeTls { next, .. } => {
+                    client = self.upgrade_client_tls(client).await?;
+                    hs = next;
+                }
                 handshake::HandshakeStep::Authenticate(auth) => {
-                    return Ok(Some((packet, auth)));
+                    return Ok(Some((client, packet, auth)));
                 }
                 _ => {
                     return Err(error::ProxyError::Wire(
@@ -147,10 +161,119 @@ impl HandshakeHandler {
         }
     }
 
+    #[cfg(feature = "tls")]
+    async fn upgrade_client_tls(
+        &self,
+        mut client: transport::FramedStream,
+    ) -> Result<transport::FramedStream, error::ProxyError> {
+        let tls::ClientTls::Terminate(server_tls) = &self.config.tls.client else {
+            return Err(error::ProxyError::Wire(
+                wire_error::WireError::InvalidProtocolState {
+                    phase: "Handshake",
+                    event: "UpgradeTls",
+                },
+            ));
+        };
+
+        client.write_ssl_accept().await?;
+
+        let (stream, leftover) = client.into_parts();
+        if !leftover.is_empty() {
+            return Err(error::ProxyError::Wire(
+                wire_error::WireError::InvalidProtocolState {
+                    phase: "Handshake",
+                    event: "PipelinedBytesBeforeTls",
+                },
+            ));
+        }
+
+        let transport::TransportStream::Plain(tcp) = stream else {
+            return Err(error::ProxyError::Wire(
+                wire_error::WireError::InvalidProtocolState {
+                    phase: "Handshake",
+                    event: "NestedTlsUpgrade",
+                },
+            ));
+        };
+
+        let tls_stream = server_tls
+            .acceptor()
+            .accept(tcp)
+            .await
+            .map_err(tls::TlsError::Handshake)?;
+
+        Ok(transport::FramedStream::from_transport(
+            transport::TransportStream::ClientTls(Box::new(tls_stream)),
+            self.config.frame_limits,
+        ))
+    }
+
+    #[cfg(not(feature = "tls"))]
+    async fn upgrade_client_tls(
+        &self,
+        _client: transport::FramedStream,
+    ) -> Result<transport::FramedStream, error::ProxyError> {
+        Err(error::ProxyError::Tls(tls::TlsError::FeatureDisabled))
+    }
+
+    async fn connect_upstream(
+        config: &config::ProxyConfig,
+        upstream_addr: SocketAddr,
+    ) -> Result<transport::FramedStream, error::ProxyError> {
+        let tcp = TcpStream::connect(upstream_addr).await?;
+        let backend = transport::FramedStream::new(tcp, config.frame_limits);
+
+        #[cfg(feature = "tls")]
+        if let Some(client_tls) = config.tls.upstream.client_tls() {
+            let mut backend = backend;
+            backend.request_upstream_ssl().await?;
+
+            let (stream, leftover) = backend.into_parts();
+            if !leftover.is_empty() {
+                return Err(error::ProxyError::Wire(
+                    wire_error::WireError::InvalidProtocolState {
+                        phase: "Handshake",
+                        event: "UnexpectedUpstreamBytesBeforeTls",
+                    },
+                ));
+            }
+
+            let transport::TransportStream::Plain(tcp) = stream else {
+                return Err(error::ProxyError::Wire(
+                    wire_error::WireError::InvalidProtocolState {
+                        phase: "Handshake",
+                        event: "NestedUpstreamTlsUpgrade",
+                    },
+                ));
+            };
+
+            let tls_stream = client_tls
+                .connector()
+                .connect(client_tls.server_name(), tcp)
+                .await
+                .map_err(tls::TlsError::Handshake)?;
+
+            return Ok(transport::FramedStream::from_transport(
+                transport::TransportStream::UpstreamTls(Box::new(tls_stream)),
+                config.frame_limits,
+            ));
+        }
+
+        Ok(backend)
+    }
+
+    fn client_tls_terminating(&self) -> bool {
+        matches!(
+            self.config.tls.client.ssl_policy(),
+            handshake::SslPolicy::Accept
+        )
+    }
+
     async fn forward_cancel_request(
         &self,
         packet: &frame::StartupPacket,
     ) -> Result<(), error::ProxyError> {
+        // PostgreSQL specifies CancelRequest packets are always sent unencrypted.
         let mut backend = transport::FramedStream::new(
             TcpStream::connect(self.upstream_addr).await?,
             self.config.frame_limits,
@@ -169,24 +292,24 @@ impl HandshakeHandler {
         let connect_res = tokio::select! {
             biased;
             () = Self::wait_shutdown(&mut self.shutdown_rx) => return Ok(()),
-            res = TcpStream::connect(self.upstream_addr) => res,
+            res = Self::connect_upstream(&self.config, self.upstream_addr) => res,
         };
-        let mut backend_tcp = connect_res?;
-        let _ = backend_tcp.set_nodelay(true);
+        let backend = connect_res?;
+        let (mut backend_stream, _backend_leftover) = backend.into_parts();
+        let (mut client_stream, leftover) = client.into_parts();
 
-        let (mut client_tcp, leftover) = client.into_parts();
-        tokio::io::AsyncWriteExt::write_all(&mut backend_tcp, startup_packet.as_wire_bytes())
+        tokio::io::AsyncWriteExt::write_all(&mut backend_stream, startup_packet.as_wire_bytes())
             .await?;
 
         if !leftover.is_empty() {
-            tokio::io::AsyncWriteExt::write_all(&mut backend_tcp, &leftover).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut backend_stream, &leftover).await?;
         }
 
-        tokio::io::AsyncWriteExt::flush(&mut backend_tcp).await?;
+        tokio::io::AsyncWriteExt::flush(&mut backend_stream).await?;
         tokio::select! {
             biased;
             () = Self::wait_shutdown(&mut self.shutdown_rx) => {}
-            res = copy_bidirectional(&mut client_tcp, &mut backend_tcp) => {
+            res = copy_bidirectional(&mut client_stream, &mut backend_stream) => {
                 let _ = res?;
             }
         }
@@ -204,9 +327,9 @@ impl HandshakeHandler {
         let connect_res = tokio::select! {
             biased;
             () = Self::wait_shutdown(&mut self.shutdown_rx) => return Ok(HandshakeOutcome::Done),
-            res = TcpStream::connect(self.upstream_addr) => res,
+            res = Self::connect_upstream(&self.config, self.upstream_addr) => res,
         };
-        let mut backend = transport::FramedStream::new(connect_res?, self.config.frame_limits);
+        let mut backend = connect_res?;
 
         backend.write_bytes(startup_packet.as_wire_bytes()).await?;
 
@@ -249,6 +372,13 @@ impl HandshakeHandler {
                     };
 
                     let view = frontend::FrontendView::decode(&frame)?;
+
+                    if self.client_tls_terminating()
+                        && authenticating.selects_channel_binding(&view)
+                    {
+                        return Err(error::ProxyError::ChannelBindingUnsupported);
+                    }
+
                     let step = authenticating.on_frontend(&view)?;
                     backend_halves.writer.write_frame(&frame).await?;
 

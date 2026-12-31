@@ -86,6 +86,7 @@ export {
   parseSqlFingerprint,
   parseSqlFingerprintCli,
   parseStepIndex,
+  parseUpstreamTlsMode,
   parseVerifyTraceStatus,
   parseWorkerId,
   parseWorkerIdCli,
@@ -105,6 +106,7 @@ export type {
   PostgresEndpoint,
   SqlFingerprint,
   StepIndex,
+  UpstreamTlsMode,
   VerifyTraceStatus,
   WorkerId,
 } from "./types.ts";

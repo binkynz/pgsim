@@ -677,6 +677,114 @@ func (m AttributionMode) Valid() bool {
 // String returns the CLI flag string value of m.
 func (m AttributionMode) String() string { return string(m) }
 
+// UpstreamTlsMode selects the upstream TLS verification mode for proxy-to-PostgreSQL connections.
+type UpstreamTlsMode string
+
+const (
+	// UpstreamTLSDisabled connects to upstream PostgreSQL over plaintext TCP.
+	UpstreamTLSDisabled UpstreamTlsMode = "disabled"
+	// UpstreamTLSRequire encrypts upstream traffic without verifying the server certificate.
+	UpstreamTLSRequire UpstreamTlsMode = "require"
+	// UpstreamTLSVerifyCA verifies the upstream CA chain without matching the hostname or IP.
+	UpstreamTLSVerifyCA UpstreamTlsMode = "verify_ca"
+	// UpstreamTLSVerifyFull verifies both the upstream CA chain and hostname or IP.
+	UpstreamTLSVerifyFull UpstreamTlsMode = "verify_full"
+)
+
+// ParseUpstreamTlsMode validates raw as an UpstreamTlsMode.
+func ParseUpstreamTlsMode(raw string) (UpstreamTlsMode, error) {
+	m := UpstreamTlsMode(raw)
+	if !m.Valid() {
+		return "", fmt.Errorf("invalid upstream TLS mode %q: expected %q, %q, %q, or %q", raw, UpstreamTLSDisabled, UpstreamTLSRequire, UpstreamTLSVerifyCA, UpstreamTLSVerifyFull)
+	}
+	return m, nil
+}
+
+// Valid reports whether m is a recognized UpstreamTlsMode value.
+func (m UpstreamTlsMode) Valid() bool {
+	switch m {
+	case UpstreamTLSDisabled,
+		UpstreamTLSRequire,
+		UpstreamTLSVerifyCA,
+		UpstreamTLSVerifyFull:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the CLI flag string value of m.
+func (m UpstreamTlsMode) String() string { return string(m) }
+
+func validateTLSPath(field, path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	if strings.HasPrefix(path, "-") {
+		return fmt.Errorf("%s must not start with \"-\": %q", field, path)
+	}
+	return nil
+}
+
+// TLSOptions configures upstream and client-facing TLS flags shared across sidecar and runner APIs.
+type TLSOptions struct {
+	UpstreamTLS    UpstreamTlsMode
+	UpstreamCACert string
+	ClientTLSCert  string
+	ClientTLSKey   string
+}
+
+// Validate checks TLS mode, flag pairing, and path constraints without reading the filesystem.
+func (t TLSOptions) Validate() error {
+	if t.UpstreamTLS != "" && !t.UpstreamTLS.Valid() {
+		return fmt.Errorf("invalid upstream TLS mode %q: expected %q, %q, %q, or %q", t.UpstreamTLS, UpstreamTLSDisabled, UpstreamTLSRequire, UpstreamTLSVerifyCA, UpstreamTLSVerifyFull)
+	}
+	if t.UpstreamCACert != "" {
+		if err := validateTLSPath("upstream_ca_cert", t.UpstreamCACert); err != nil {
+			return err
+		}
+		if t.UpstreamTLS == "" || t.UpstreamTLS == UpstreamTLSDisabled {
+			return fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSDisabled)
+		}
+		if t.UpstreamTLS == UpstreamTLSRequire {
+			return fmt.Errorf("upstream_ca_cert cannot be used when upstream_tls is %q", UpstreamTLSRequire)
+		}
+	}
+	if t.ClientTLSCert != "" {
+		if err := validateTLSPath("client_tls_cert", t.ClientTLSCert); err != nil {
+			return err
+		}
+	}
+	if t.ClientTLSKey != "" {
+		if err := validateTLSPath("client_tls_key", t.ClientTLSKey); err != nil {
+			return err
+		}
+	}
+	if (t.ClientTLSCert == "") != (t.ClientTLSKey == "") {
+		if t.ClientTLSCert != "" {
+			return fmt.Errorf("client_tls_cert requires client_tls_key")
+		}
+		return fmt.Errorf("client_tls_key requires client_tls_cert")
+	}
+	return nil
+}
+
+func (t TLSOptions) appendArgs(args []string) []string {
+	if t.UpstreamTLS != "" {
+		args = append(args, "--upstream-tls", t.UpstreamTLS.String())
+	}
+	if t.UpstreamCACert != "" {
+		args = append(args, "--upstream-ca-cert", t.UpstreamCACert)
+	}
+	if t.ClientTLSCert != "" {
+		args = append(args, "--client-tls-cert", t.ClientTLSCert)
+	}
+	if t.ClientTLSKey != "" {
+		args = append(args, "--client-tls-key", t.ClientTLSKey)
+	}
+	return args
+}
+
 // WorkerState describes a managed worker's lifecycle state reported by Control RPC status.
 type WorkerState string
 

@@ -1,12 +1,19 @@
 //! Safe `SO_LINGER(0)` TCP RST emission and framed PostgreSQL wire stream helpers.
 
-use std::time::Duration;
+use std::{
+    io::ErrorKind,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use bytes::BytesMut;
 use pgwire_core::{error as wire_error, frame, limits, wire};
 use socket2::SockRef;
+#[cfg(feature = "tls")]
+use tokio::io::{self, ReadHalf, WriteHalf};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -17,6 +24,203 @@ use crate::error;
 
 /// Initial read buffer capacity allocated per framed connection side.
 const INITIAL_READ_BUFFER_BYTES: usize = 8192;
+
+/// Plaintext or TLS-wrapped TCP socket carrying framed PostgreSQL wire messages.
+#[derive(Debug)]
+pub enum TransportStream {
+    /// Unencrypted TCP socket.
+    Plain(TcpStream),
+    /// Server-side TLS stream terminating an incoming client connection.
+    #[cfg(feature = "tls")]
+    ClientTls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    /// Client-side TLS stream connected to an upstream PostgreSQL server.
+    #[cfg(feature = "tls")]
+    UpstreamTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl TransportStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            #[cfg(feature = "tls")]
+            Self::ClientTls(tls) => tls.get_ref().0,
+            #[cfg(feature = "tls")]
+            Self::UpstreamTls(tls) => tls.get_ref().0,
+        }
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        self.tcp_ref().set_nodelay(nodelay)
+    }
+
+    /// Sets `SO_LINGER(0)` on the underlying [`TcpStream`] and drops the stream to emit a TCP RST.
+    ///
+    /// Works identically across plaintext and TLS streams with zero `unsafe` code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if setting `SO_LINGER` fails on the socket.
+    pub fn abort_with_rst(self) -> std::io::Result<()> {
+        set_tcp_linger_zero(self.tcp_ref())?;
+        drop(self);
+
+        Ok(())
+    }
+}
+
+impl AsyncRead for TransportStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::ClientTls(tls) => Pin::new(tls.as_mut()).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::UpstreamTls(tls) => Pin::new(tls.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TransportStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::ClientTls(tls) => Pin::new(tls.as_mut()).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::UpstreamTls(tls) => Pin::new(tls.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            Self::ClientTls(tls) => Pin::new(tls.as_mut()).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            Self::UpstreamTls(tls) => Pin::new(tls.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            Self::ClientTls(tls) => Pin::new(tls.as_mut()).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            Self::UpstreamTls(tls) => Pin::new(tls.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Independent read half preserving native `TcpStream` half-close semantics on plaintext sockets.
+#[derive(Debug)]
+enum TransportReadHalf {
+    Plain(OwnedReadHalf),
+    #[cfg(feature = "tls")]
+    Tls(ReadHalf<TransportStream>),
+}
+
+impl AsyncRead for TransportReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Independent write half preserving native `TcpStream` half-close semantics on plaintext sockets.
+#[derive(Debug)]
+enum TransportWriteHalf {
+    Plain(OwnedWriteHalf),
+    #[cfg(feature = "tls")]
+    Tls(WriteHalf<TransportStream>),
+}
+
+impl AsyncWrite for TransportWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            Self::Tls(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            Self::Tls(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+fn split_transport(stream: TransportStream) -> (TransportReadHalf, TransportWriteHalf) {
+    match stream {
+        TransportStream::Plain(tcp) => {
+            let (r, w) = tcp.into_split();
+
+            (TransportReadHalf::Plain(r), TransportWriteHalf::Plain(w))
+        }
+        #[cfg(feature = "tls")]
+        tls_stream => {
+            let (r, w) = io::split(tls_stream);
+
+            (TransportReadHalf::Tls(r), TransportWriteHalf::Tls(w))
+        }
+    }
+}
+
+fn reunite_transport(
+    read_half: TransportReadHalf,
+    write_half: TransportWriteHalf,
+) -> Result<TransportStream, error::ProxyError> {
+    match (read_half, write_half) {
+        (TransportReadHalf::Plain(r), TransportWriteHalf::Plain(w)) => {
+            let tcp = r
+                .reunite(w)
+                .map_err(|err| error::ProxyError::Io(std::io::Error::other(err.to_string())))?;
+
+            Ok(TransportStream::Plain(tcp))
+        }
+        #[cfg(feature = "tls")]
+        (TransportReadHalf::Tls(r), TransportWriteHalf::Tls(w)) => Ok(r.unsplit(w)),
+        #[cfg(feature = "tls")]
+        _ => Err(error::ProxyError::Io(std::io::Error::other(
+            "cannot reunite mismatched transport halves",
+        ))),
+    }
+}
+
+fn set_tcp_linger_zero(stream: &TcpStream) -> std::io::Result<()> {
+    let sock = SockRef::from(stream);
+    sock.set_linger(Some(Duration::ZERO))
+}
 
 async fn read_frame_from<R, T>(
     reader: &mut R,
@@ -62,25 +266,32 @@ where
 ///
 /// Returns [`std::io::Error`] if setting `SO_LINGER` fails on the socket.
 pub fn abort_with_rst(stream: TcpStream) -> std::io::Result<()> {
-    let sock = SockRef::from(&stream);
-    sock.set_linger(Some(Duration::ZERO))?;
+    set_tcp_linger_zero(&stream)?;
     drop(stream);
 
     Ok(())
 }
 
-/// Owned TCP stream paired with a [`BytesMut`] decode buffer and [`limits::FrameLimits`].
+/// Owned plaintext or TLS stream paired with a [`BytesMut`] decode buffer and
+/// [`limits::FrameLimits`].
 #[derive(Debug)]
 pub struct FramedStream {
-    stream: TcpStream,
+    stream: TransportStream,
     read_buf: BytesMut,
     limits: limits::FrameLimits,
 }
 
 impl FramedStream {
-    /// Wraps `stream` with an empty read buffer enforcing `limits`.
+    /// Wraps a plaintext `stream` with an empty read buffer enforcing `limits`.
     #[must_use]
     pub fn new(stream: TcpStream, limits: limits::FrameLimits) -> Self {
+        Self::from_transport(TransportStream::Plain(stream), limits)
+    }
+
+    /// Wraps an already-constructed [`TransportStream`] with an empty read buffer enforcing
+    /// `limits`.
+    #[must_use]
+    pub fn from_transport(stream: TransportStream, limits: limits::FrameLimits) -> Self {
         let _ = stream.set_nodelay(true);
 
         Self {
@@ -99,7 +310,7 @@ impl FramedStream {
     /// Splits this stream into independent read and write halves preserving buffered bytes.
     #[must_use]
     pub fn into_split(self) -> (FramedReader, FramedWriter) {
-        let (read_half, write_half) = self.stream.into_split();
+        let (read_half, write_half) = split_transport(self.stream);
 
         let reader = FramedReader {
             read_half,
@@ -118,14 +329,11 @@ impl FramedStream {
     ///
     /// # Errors
     ///
-    /// Returns [`error::ProxyError::Io`] if the halves did not originate from the same socket.
+    /// Returns [`error::ProxyError::Io`] if the halves did not originate from the same stream.
     pub fn reunite(reader: FramedReader, writer: FramedWriter) -> Result<Self, error::ProxyError> {
         let limits = reader.limits;
         let read_buf = reader.read_buf;
-        let stream = reader
-            .read_half
-            .reunite(writer.write_half)
-            .map_err(|err| error::ProxyError::Io(std::io::Error::other(err.to_string())))?;
+        let stream = reunite_transport(reader.read_half, writer.write_half)?;
 
         Ok(Self {
             stream,
@@ -134,15 +342,15 @@ impl FramedStream {
         })
     }
 
-    /// Consumes this wrapper and returns the underlying [`TcpStream`].
+    /// Consumes this wrapper and returns the underlying [`TransportStream`].
     #[must_use]
-    pub fn into_inner(self) -> TcpStream {
+    pub fn into_inner(self) -> TransportStream {
         self.stream
     }
 
-    /// Returns buffered unread bytes and the underlying [`TcpStream`].
+    /// Returns the underlying [`TransportStream`] and any buffered unread bytes.
     #[must_use]
-    pub fn into_parts(self) -> (TcpStream, BytesMut) {
+    pub fn into_parts(self) -> (TransportStream, BytesMut) {
         (self.stream, self.read_buf)
     }
 
@@ -152,7 +360,7 @@ impl FramedStream {
     ///
     /// Returns [`std::io::Error`] if setting `SO_LINGER` fails on the socket.
     pub fn abort_with_rst(self) -> std::io::Result<()> {
-        abort_with_rst(self.stream)
+        self.stream.abort_with_rst()
     }
 
     /// Reads the next untagged startup-phase packet.
@@ -227,6 +435,15 @@ impl FramedStream {
         self.write_bytes(&encoded).await
     }
 
+    /// Replies with the single-byte accept response (`b'S'`) for `SSLRequest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError`] on encode or write failure.
+    pub async fn write_ssl_accept(&mut self) -> Result<(), error::ProxyError> {
+        self.write_encode(&frame::SslResponse::Accept).await
+    }
+
     /// Replies with the single-byte decline response (`b'N'`) for `SSLRequest`/`GSSENCRequest`.
     ///
     /// # Errors
@@ -235,12 +452,38 @@ impl FramedStream {
     pub async fn write_ssl_decline(&mut self) -> Result<(), error::ProxyError> {
         self.write_encode(&frame::SslResponse::Decline).await
     }
+
+    /// Sends a PostgreSQL `SSLRequest` (`0x00000008 0x04d2162f`) and awaits the single-byte
+    /// server reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::UpstreamTlsRefused`] when the server replies `b'N'`,
+    /// [`error::ProxyError::Wire`] on any other byte, [`error::ProxyError::UnexpectedEof`] on
+    /// premature EOF, or [`error::ProxyError::Io`] on socket failure.
+    pub async fn request_upstream_ssl(&mut self) -> Result<(), error::ProxyError> {
+        self.write_encode(&frame::SslRequest).await?;
+
+        let response = match self.stream.read_u8().await {
+            Ok(byte) => frame::SslResponse::from_byte(byte)?,
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                return Err(error::ProxyError::UnexpectedEof("SSLResponse"));
+            }
+            Err(err) => return Err(error::ProxyError::Io(err)),
+        };
+
+        match response {
+            frame::SslResponse::Accept => Ok(()),
+            frame::SslResponse::Decline => Err(error::ProxyError::UpstreamTlsRefused),
+            _ => Err(error::ProxyError::UpstreamTlsRefused),
+        }
+    }
 }
 
 /// Independent read half of a [`FramedStream`].
 #[derive(Debug)]
 pub struct FramedReader {
-    read_half: OwnedReadHalf,
+    read_half: TransportReadHalf,
     read_buf: BytesMut,
     limits: limits::FrameLimits,
 }
@@ -292,7 +535,7 @@ impl FramedReader {
 /// Independent write half of a [`FramedStream`].
 #[derive(Debug)]
 pub struct FramedWriter {
-    write_half: OwnedWriteHalf,
+    write_half: TransportWriteHalf,
     limits: limits::FrameLimits,
 }
 

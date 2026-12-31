@@ -79,10 +79,12 @@ impl SweepCmd {
             site = site.include_tx_control();
         }
         let clock = parsed.clock.resolve()?;
+        let tls = parsed.tls.resolve(&parsed.upstream)?;
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
             .with_reset_sql(parsed.reset_sql)
             .with_attribution(parsed.attribution)
-            .with_clock(clock);
+            .with_clock(clock)
+            .with_tls(tls);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

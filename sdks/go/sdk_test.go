@@ -4769,3 +4769,304 @@ func TestVirtualClockSidecarAndRunnerArgs(t *testing.T) {
 		}
 	})
 }
+
+func TestUpstreamTlsModeAndTLSOptionsValidation(t *testing.T) {
+	wantModes := []struct {
+		mode UpstreamTlsMode
+		raw  string
+	}{
+		{UpstreamTLSDisabled, "disabled"},
+		{UpstreamTLSRequire, "require"},
+		{UpstreamTLSVerifyCA, "verify_ca"},
+		{UpstreamTLSVerifyFull, "verify_full"},
+	}
+	for _, tc := range wantModes {
+		if tc.mode.String() != tc.raw {
+			t.Errorf("mode %q String() = %q, want %q", tc.mode, tc.mode.String(), tc.raw)
+		}
+		parsed, err := ParseUpstreamTlsMode(tc.raw)
+		if err != nil || parsed != tc.mode || !parsed.Valid() {
+			t.Errorf("ParseUpstreamTlsMode(%q) = (%q, %v), want (%q, nil)", tc.raw, parsed, err, tc.mode)
+		}
+	}
+	for _, bad := range []string{"", "verify-ca", "verify-full", "prefer", "bogus"} {
+		if _, err := ParseUpstreamTlsMode(bad); err == nil {
+			t.Errorf("expected error for invalid UpstreamTlsMode %q", bad)
+		}
+		if UpstreamTlsMode(bad).Valid() {
+			t.Errorf("expected UpstreamTlsMode(%q).Valid() == false", bad)
+		}
+	}
+
+	validCases := []struct {
+		name string
+		opts TLSOptions
+	}{
+		{"zero", TLSOptions{}},
+		{"disabled", TLSOptions{UpstreamTLS: UpstreamTLSDisabled}},
+		{"require", TLSOptions{UpstreamTLS: UpstreamTLSRequire}},
+		{"verify_ca_system", TLSOptions{UpstreamTLS: UpstreamTLSVerifyCA}},
+		{"verify_full_system", TLSOptions{UpstreamTLS: UpstreamTLSVerifyFull}},
+		{"verify_ca_file", TLSOptions{UpstreamTLS: UpstreamTLSVerifyCA, UpstreamCACert: "/etc/ssl/ca.pem"}},
+		{"verify_full_file", TLSOptions{UpstreamTLS: UpstreamTLSVerifyFull, UpstreamCACert: "/etc/ssl/ca.pem"}},
+		{"client_only", TLSOptions{ClientTLSCert: "/cert.pem", ClientTLSKey: "/key.pem"}},
+		{"full_mutual", TLSOptions{
+			UpstreamTLS:    UpstreamTLSVerifyFull,
+			UpstreamCACert: "/ca.pem",
+			ClientTLSCert:  "/cert.pem",
+			ClientTLSKey:   "/key.pem",
+		}},
+	}
+	for _, tc := range validCases {
+		if err := tc.opts.Validate(); err != nil {
+			t.Errorf("%s: unexpected Validate error: %v", tc.name, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		opts TLSOptions
+	}{
+		{"invalid_mode", TLSOptions{UpstreamTLS: UpstreamTlsMode("bogus")}},
+		{"ca_with_unset_mode", TLSOptions{UpstreamCACert: "/ca.pem"}},
+		{"ca_with_disabled", TLSOptions{UpstreamTLS: UpstreamTLSDisabled, UpstreamCACert: "/ca.pem"}},
+		{"ca_with_require", TLSOptions{UpstreamTLS: UpstreamTLSRequire, UpstreamCACert: "/ca.pem"}},
+		{"ca_whitespace", TLSOptions{UpstreamTLS: UpstreamTLSVerifyFull, UpstreamCACert: "   "}},
+		{"ca_leading_dash", TLSOptions{UpstreamTLS: UpstreamTLSVerifyFull, UpstreamCACert: "-ca.pem"}},
+		{"client_cert_only", TLSOptions{ClientTLSCert: "/cert.pem"}},
+		{"client_key_only", TLSOptions{ClientTLSKey: "/key.pem"}},
+		{"client_cert_whitespace", TLSOptions{ClientTLSCert: " \t ", ClientTLSKey: "/key.pem"}},
+		{"client_key_whitespace", TLSOptions{ClientTLSCert: "/cert.pem", ClientTLSKey: " \n "}},
+		{"client_cert_leading_dash", TLSOptions{ClientTLSCert: "--cert", ClientTLSKey: "/key.pem"}},
+		{"client_key_leading_dash", TLSOptions{ClientTLSCert: "/cert.pem", ClientTLSKey: "-key.pem"}},
+	}
+	for _, tc := range invalidCases {
+		if err := tc.opts.Validate(); err == nil {
+			t.Errorf("%s: expected Validate error for %+v", tc.name, tc.opts)
+		}
+	}
+}
+
+func TestTLSSidecarAndRunnerArgs(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+	const tracePath = "/tmp/fail.trace"
+	cmd := []string{"app"}
+
+	recordArgs := func(t *testing.T, launch func(argsFile string) error) []string {
+		t.Helper()
+		argsFile := filepath.Join(t.TempDir(), "args.json")
+		if err := launch(argsFile); err == nil {
+			t.Fatal("expected recorder failure")
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argsFile: %v", err)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal args: %v", err)
+		}
+		return got
+	}
+
+	assertFlag := func(t *testing.T, args []string, flag, want string) {
+		t.Helper()
+		idx := slices.Index(args, flag)
+		if idx == -1 || idx+1 >= len(args) || args[idx+1] != want {
+			t.Errorf("args missing %s %s: %v", flag, want, args)
+			return
+		}
+		if sep := slices.Index(args, "--"); sep != -1 && idx >= sep {
+			t.Errorf("%s must precede \"--\" separator: %v", flag, args)
+		}
+	}
+
+	assertNoTLSFlags := func(t *testing.T, args []string) {
+		t.Helper()
+		for _, flag := range []string{"--upstream-tls", "--upstream-ca-cert", "--client-tls-cert", "--client-tls-key"} {
+			if slices.Contains(args, flag) {
+				t.Errorf("expected %s to be omitted, got %v", flag, args)
+			}
+		}
+	}
+
+	t.Run("sidecar_args_and_validation", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		// Option order independence: WithUpstreamCACert before WithUpstreamTLS.
+		proxyArgs := recordArgs(t, func(argsFile string) error {
+			_, err := StartSidecar(
+				ctx,
+				upstream,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithUpstreamCACert("/ca.pem"),
+				WithUpstreamTLS(UpstreamTLSVerifyFull),
+				WithClientTLS("/cert.pem", "/key.pem"),
+			)
+			return err
+		})
+		assertFlag(t, proxyArgs, "--upstream-tls", "verify_full")
+		assertFlag(t, proxyArgs, "--upstream-ca-cert", "/ca.pem")
+		assertFlag(t, proxyArgs, "--client-tls-cert", "/cert.pem")
+		assertFlag(t, proxyArgs, "--client-tls-key", "/key.pem")
+
+		replayArgs := recordArgs(t, func(argsFile string) error {
+			_, err := ReplaySidecar(
+				ctx,
+				upstream,
+				tracePath,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithUpstreamTLS(UpstreamTLSVerifyCA),
+				WithUpstreamCACert("/replay-ca.pem"),
+				WithClientTLS("/replay-cert.pem", "/replay-key.pem"),
+			)
+			return err
+		})
+		assertFlag(t, replayArgs, "--upstream-tls", "verify_ca")
+		assertFlag(t, replayArgs, "--upstream-ca-cert", "/replay-ca.pem")
+		assertFlag(t, replayArgs, "--client-tls-cert", "/replay-cert.pem")
+		assertFlag(t, replayArgs, "--client-tls-key", "/replay-key.pem")
+
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		assertNoTLSFlags(t, defaultArgs)
+
+		badSidecarCases := []struct {
+			name string
+			opts []CommonOption
+		}{
+			{"empty_mode", []CommonOption{WithUpstreamTLS("")}},
+			{"invalid_mode", []CommonOption{WithUpstreamTLS(UpstreamTlsMode("verify-full"))}},
+			{"ca_without_mode", []CommonOption{WithUpstreamCACert("/ca.pem")}},
+			{"ca_with_disabled", []CommonOption{WithUpstreamTLS(UpstreamTLSDisabled), WithUpstreamCACert("/ca.pem")}},
+			{"ca_with_require", []CommonOption{WithUpstreamTLS(UpstreamTLSRequire), WithUpstreamCACert("/ca.pem")}},
+			{"ca_empty", []CommonOption{WithUpstreamTLS(UpstreamTLSVerifyFull), WithUpstreamCACert("")}},
+			{"ca_whitespace", []CommonOption{WithUpstreamTLS(UpstreamTLSVerifyFull), WithUpstreamCACert("   ")}},
+			{"ca_leading_dash", []CommonOption{WithUpstreamTLS(UpstreamTLSVerifyFull), WithUpstreamCACert("-ca.pem")}},
+			{"client_empty_cert", []CommonOption{WithClientTLS("", "/key.pem")}},
+			{"client_empty_key", []CommonOption{WithClientTLS("/cert.pem", "")}},
+			{"client_whitespace_cert", []CommonOption{WithClientTLS("   ", "/key.pem")}},
+			{"client_whitespace_key", []CommonOption{WithClientTLS("/cert.pem", "   ")}},
+			{"client_leading_dash_cert", []CommonOption{WithClientTLS("-cert.pem", "/key.pem")}},
+			{"client_leading_dash_key", []CommonOption{WithClientTLS("/cert.pem", "-key.pem")}},
+		}
+		for _, tc := range badSidecarCases {
+			proxyOpts := make([]ProxyOption, len(tc.opts))
+			replayOpts := make([]ReplayOption, len(tc.opts))
+			for i, opt := range tc.opts {
+				proxyOpts[i] = opt
+				replayOpts[i] = opt
+			}
+
+			var se *SidecarError
+			if _, err := StartSidecar(ctx, upstream, proxyOpts...); !errors.As(err, &se) || se.Op != "config" {
+				t.Errorf("StartSidecar %s: err = %v, want config SidecarError", tc.name, err)
+			}
+			se = nil
+			if _, err := ReplaySidecar(ctx, upstream, tracePath, replayOpts...); !errors.As(err, &se) || se.Op != "config" {
+				t.Errorf("ReplaySidecar %s: err = %v, want config SidecarError", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("runner_args_and_validation", func(t *testing.T) {
+		builders := []struct {
+			name  string
+			build func(opts TLSOptions) ([]string, error)
+		}{
+			{
+				name: "explore",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildExploreArgs(cmd, ExploreOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+			{
+				name: "sweep",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildSweepArgs(cmd, SweepOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+			{
+				name: "fuzz",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildFuzzArgs(cmd, FuzzOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+			{
+				name: "shrink",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildShrinkArgs(tracePath, cmd, ShrinkOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+			{
+				name: "replay",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildReplayArgs(tracePath, cmd, ReplayOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+			{
+				name: "verify",
+				build: func(opts TLSOptions) ([]string, error) {
+					return buildVerifyArgs("./traces", cmd, VerifyOptions{Upstream: upstream, TLS: opts})
+				},
+			},
+		}
+
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				unsetArgs, err := b.build(TLSOptions{})
+				if err != nil {
+					t.Fatalf("unexpected error for unset TLS options: %v", err)
+				}
+				assertNoTLSFlags(t, unsetArgs)
+
+				for _, mode := range []UpstreamTlsMode{
+					UpstreamTLSDisabled,
+					UpstreamTLSRequire,
+					UpstreamTLSVerifyCA,
+					UpstreamTLSVerifyFull,
+				} {
+					args, err := b.build(TLSOptions{UpstreamTLS: mode})
+					if err != nil {
+						t.Fatalf("unexpected error for mode %q: %v", mode, err)
+					}
+					assertFlag(t, args, "--upstream-tls", mode.String())
+				}
+
+				fullArgs, err := b.build(TLSOptions{
+					UpstreamTLS:    UpstreamTLSVerifyFull,
+					UpstreamCACert: "/ca.pem",
+					ClientTLSCert:  "/cert.pem",
+					ClientTLSKey:   "/key.pem",
+				})
+				if err != nil {
+					t.Fatalf("unexpected error for full TLS options: %v", err)
+				}
+				assertFlag(t, fullArgs, "--upstream-tls", "verify_full")
+				assertFlag(t, fullArgs, "--upstream-ca-cert", "/ca.pem")
+				assertFlag(t, fullArgs, "--client-tls-cert", "/cert.pem")
+				assertFlag(t, fullArgs, "--client-tls-key", "/key.pem")
+
+				badOpts := []TLSOptions{
+					{UpstreamTLS: UpstreamTlsMode("bogus")},
+					{UpstreamCACert: "/ca.pem"},
+					{UpstreamTLS: UpstreamTLSDisabled, UpstreamCACert: "/ca.pem"},
+					{UpstreamTLS: UpstreamTLSRequire, UpstreamCACert: "/ca.pem"},
+					{UpstreamTLS: UpstreamTLSVerifyFull, UpstreamCACert: "   "},
+					{UpstreamTLS: UpstreamTLSVerifyFull, UpstreamCACert: "-ca.pem"},
+					{ClientTLSCert: "/cert.pem"},
+					{ClientTLSKey: "/key.pem"},
+					{ClientTLSCert: "   ", ClientTLSKey: "/key.pem"},
+					{ClientTLSCert: "/cert.pem", ClientTLSKey: "-key.pem"},
+				}
+				for _, opts := range badOpts {
+					if _, err := b.build(opts); err == nil {
+						t.Errorf("expected error for invalid TLS options %+v", opts)
+					}
+				}
+			})
+		}
+	})
+}

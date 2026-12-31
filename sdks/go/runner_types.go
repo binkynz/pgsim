@@ -461,6 +461,7 @@ type ExploreOptions struct {
 	Attribution    AttributionMode
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
+	TLS            TLSOptions
 	AutoShrink     bool
 	Dir            string
 	Env            []string
@@ -508,6 +509,7 @@ type SweepOptions struct {
 	Attribution      AttributionMode
 	ClockInitialUs   *int64
 	ClockStepUs      *uint64
+	TLS              TLSOptions
 	MaxFaults        *int
 	Workers          []WorkerID
 	SiteKinds        []SiteKind
@@ -561,6 +563,7 @@ type FuzzOptions struct {
 	Attribution    AttributionMode
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
+	TLS            TLSOptions
 	MaxPreemptions *uint32
 	YieldBudget    int
 	AutoShrink     bool
@@ -609,6 +612,7 @@ type ShrinkOptions struct {
 	Attribution    AttributionMode
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
+	TLS            TLSOptions
 	Dir            string
 	Env            []string
 	ExtraArgs      []string
@@ -649,6 +653,7 @@ type ReplayOptions struct {
 	Attribution    AttributionMode
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
+	TLS            TLSOptions
 	Dir            string
 	Env            []string
 	ExtraArgs      []string
@@ -726,6 +731,7 @@ type VerifyOptions struct {
 	Attribution    AttributionMode
 	ClockInitialUs *int64
 	ClockStepUs    *uint64
+	TLS            TLSOptions
 	FailFast       bool
 	Dir            string
 	Env            []string

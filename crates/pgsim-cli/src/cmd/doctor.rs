@@ -8,7 +8,7 @@ use pgsim_proxy::{
     pg_control::{self, ControlBackend as _},
 };
 
-use crate::{error, output};
+use crate::{args, error, output};
 
 /// Arguments for `pgsim doctor`.
 #[derive(Debug, Args)]
@@ -19,6 +19,9 @@ pub(crate) struct DoctorCmd {
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
+    /// Upstream TLS flags for the control connection.
+    #[command(flatten)]
+    pub(crate) tls: args::TlsArgs,
 }
 
 impl DoctorCmd {
@@ -28,7 +31,9 @@ impl DoctorCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let control = pg_control::ControlPg::connect(&self.upstream).await?;
+        let tls = self.tls.resolve(&self.upstream)?;
+        let control =
+            pg_control::ControlPg::connect_with_tls(&self.upstream, &tls.upstream).await?;
         let report = control.doctor().await?;
         let healthy = report.is_healthy();
         let outcome = if healthy { "healthy" } else { "unhealthy" };

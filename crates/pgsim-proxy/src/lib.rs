@@ -18,6 +18,7 @@ pub(crate) mod listener;
 pub mod pg_control;
 pub mod rpc;
 pub mod runtime;
+pub mod tls;
 pub mod transport;
 
 #[cfg(test)]

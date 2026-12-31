@@ -21,6 +21,7 @@ workspace = true
 [features]
 default = ["tokio-postgres"]
 tokio-postgres = ["dep:tokio-postgres"]
+tls = ["pgsim-proxy/tls"]
 
 [dependencies]
 pgwire-core.workspace = true

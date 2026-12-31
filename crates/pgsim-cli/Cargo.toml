@@ -24,6 +24,8 @@ doc = false
 workspace = true
 
 [features]
+default = ["tls"]
+tls = ["pgsim/tls", "pgsim-proxy/tls"]
 schema = ["dep:schemars", "pgsim-proxy/schema", "pgsim-core/schema", "pgwire-core/schema"]
 
 [dependencies]

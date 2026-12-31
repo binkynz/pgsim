@@ -54,6 +54,9 @@ pub const TARGET_STATEMENT: u8 = b'S';
 /// `Describe` / `Close` target byte for a portal.
 pub const TARGET_PORTAL: u8 = b'P';
 
+/// Wire mechanism prefix selected in a `SASLInitialResponse` for `SCRAM-SHA-256-PLUS`.
+pub const SCRAM_SHA_256_PLUS_INITIAL_PREFIX: &[u8] = b"SCRAM-SHA-256-PLUS\0";
+
 /// Target object kind for `Describe` (`'D'`) and `Close` (`'C'`) messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -312,6 +315,16 @@ impl<'a> FrontendView<'a> {
             Self::FunctionCall { .. } => FE_FUNCTION_CALL,
             Self::Other { tag, .. } => *tag,
         }
+    }
+
+    /// Returns `true` when this `Password` frame is a `SASLInitialResponse` selecting
+    /// `SCRAM-SHA-256-PLUS`.
+    #[must_use]
+    pub fn selects_scram_sha_256_plus(&self) -> bool {
+        matches!(
+            self,
+            Self::Password { data } if data.starts_with(SCRAM_SHA_256_PLUS_INITIAL_PREFIX)
+        )
     }
 
     fn decode_target_and_name(

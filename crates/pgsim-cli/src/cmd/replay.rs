@@ -249,6 +249,7 @@ impl ParsedReplayCmd {
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
         let clock = server.clock.resolve_or_inherit(recorded.clock())?;
+        let tls = server.tls.resolve(&server.upstream)?;
         let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
@@ -261,6 +262,7 @@ impl ParsedReplayCmd {
                 lock_observation: plan.lock_observation,
                 attribution: server.attribution.to_attribution_mode(),
                 clock,
+                tls,
             },
             setup_sql: server.setup_sql,
             trace_out: server.trace_out,
@@ -291,10 +293,12 @@ impl ParsedReplayCmd {
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
         let clock = server.clock.resolve_or_inherit(recorded.clock())?;
+        let tls = server.tls.resolve(&server.upstream)?;
         let upstream = server.upstream.clone();
         let ext_harness = harness::ExternalHarness::new(command, server.upstream)
             .with_reset_sql(server.reset_sql)
-            .with_attribution(server.attribution.to_attribution_mode());
+            .with_attribution(server.attribution.to_attribution_mode())
+            .with_tls(tls);
 
         ext_harness
             .run_setup_sql(server.setup_sql.as_deref())

@@ -4,7 +4,7 @@ use std::{borrow::Cow, net::SocketAddr, path::PathBuf, str::FromStr};
 
 use clap::{Args, ValueEnum};
 use pgsim::core::{clock, fault, ids, policy::pct};
-use pgsim_proxy::config as proxy_config;
+use pgsim_proxy::{config as proxy_config, tls};
 
 use crate::{error, harness};
 
@@ -195,6 +195,136 @@ impl FaultKindArg {
     }
 }
 
+/// CLI flag selecting upstream TLS mode for proxy-to-PostgreSQL and control connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum UpstreamTlsModeArg {
+    /// Connect to upstream PostgreSQL over plaintext TCP.
+    #[default]
+    Disabled,
+    /// Encrypt upstream traffic without verifying the server certificate (`sslmode=require`).
+    Require,
+    /// Verify the upstream CA chain without matching the hostname or IP (`sslmode=verify-ca`).
+    VerifyCa,
+    /// Verify both the upstream CA chain and hostname/IP via WebPKI (`sslmode=verify-full`).
+    VerifyFull,
+}
+
+/// Shared upstream and client TLS CLI flags parsed into a validated [`tls::TlsPolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub(crate) struct TlsArgs {
+    /// Upstream TLS mode for proxy-to-PostgreSQL and control connections.
+    #[arg(long, value_enum, default_value_t = UpstreamTlsModeArg::Disabled)]
+    pub(crate) upstream_tls: UpstreamTlsModeArg,
+    /// Optional PEM root CA bundle for `--upstream-tls verify_ca|verify_full`.
+    #[arg(long)]
+    pub(crate) upstream_ca_cert: Option<PathBuf>,
+    /// PEM certificate chain for client-facing TLS termination (requires `--client-tls-key`).
+    #[arg(long)]
+    pub(crate) client_tls_cert: Option<PathBuf>,
+    /// PEM private key for client-facing TLS termination (requires `--client-tls-cert`).
+    #[arg(long)]
+    pub(crate) client_tls_key: Option<PathBuf>,
+}
+
+impl TlsArgs {
+    /// Validates flag combinations and parses PEM inputs into a [`tls::TlsPolicy`].
+    pub(crate) fn resolve(
+        &self,
+        upstream: &proxy_config::UpstreamEndpoint,
+    ) -> Result<tls::TlsPolicy, error::CliError> {
+        let client_pair = match (&self.client_tls_cert, &self.client_tls_key) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            (Some(_), None) => {
+                return Err(error::TlsFlagError::MissingClientKey.into());
+            }
+            (None, Some(_)) => {
+                return Err(error::TlsFlagError::MissingClientCert.into());
+            }
+        };
+
+        if matches!(self.upstream_tls, UpstreamTlsModeArg::Disabled)
+            && self.upstream_ca_cert.is_some()
+        {
+            return Err(error::TlsFlagError::CaCertWithDisabled.into());
+        }
+
+        if matches!(self.upstream_tls, UpstreamTlsModeArg::Require)
+            && self.upstream_ca_cert.is_some()
+        {
+            return Err(error::TlsFlagError::CaCertWithRequire.into());
+        }
+
+        self.resolve_platform(upstream, client_pair)
+    }
+
+    #[cfg(feature = "tls")]
+    fn resolve_platform(
+        &self,
+        upstream: &proxy_config::UpstreamEndpoint,
+        client_pair: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> Result<tls::TlsPolicy, error::CliError> {
+        let upstream_tls = match self.upstream_tls {
+            UpstreamTlsModeArg::Disabled => Ok(tls::UpstreamTls::Disabled),
+            UpstreamTlsModeArg::Require => {
+                let host = require_upstream_host(upstream)?;
+                tls::UpstreamTls::require(host)
+            }
+            UpstreamTlsModeArg::VerifyCa => {
+                let host = require_upstream_host(upstream)?;
+                match self.upstream_ca_cert.as_deref() {
+                    Some(ca_path) => tls::UpstreamTls::verify_ca_pem_file(host, ca_path),
+                    None => tls::UpstreamTls::verify_ca_system(host),
+                }
+            }
+            UpstreamTlsModeArg::VerifyFull => {
+                let host = require_upstream_host(upstream)?;
+                match self.upstream_ca_cert.as_deref() {
+                    Some(ca_path) => tls::UpstreamTls::verify_full_pem_file(host, ca_path),
+                    None => tls::UpstreamTls::verify_full_system(host),
+                }
+            }
+        }
+        .map_err(error::CliError::Tls)?;
+
+        let client_tls = match client_pair {
+            None => tls::ClientTls::Decline,
+            Some((cert_path, key_path)) => {
+                let server = tls::VerifiedServerTls::from_pem_files(cert_path, key_path)
+                    .map_err(error::CliError::Tls)?;
+                tls::ClientTls::Terminate(server)
+            }
+        };
+
+        Ok(tls::TlsPolicy::new()
+            .with_upstream(upstream_tls)
+            .with_client(client_tls))
+    }
+
+    #[cfg(not(feature = "tls"))]
+    fn resolve_platform(
+        &self,
+        _upstream: &proxy_config::UpstreamEndpoint,
+        client_pair: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> Result<tls::TlsPolicy, error::CliError> {
+        if !matches!(self.upstream_tls, UpstreamTlsModeArg::Disabled) || client_pair.is_some() {
+            return Err(error::CliError::Tls(tls::TlsError::FeatureDisabled));
+        }
+
+        Ok(tls::TlsPolicy::default())
+    }
+}
+
+#[cfg(feature = "tls")]
+fn require_upstream_host(
+    upstream: &proxy_config::UpstreamEndpoint,
+) -> Result<&str, error::CliError> {
+    upstream
+        .host()
+        .ok_or_else(|| error::TlsFlagError::UnixSocketUnsupported.into())
+}
+
 /// Shared `--clock-initial-us` and `--clock-step-us` CLI flags for SQL virtual clock control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Args)]
 pub(crate) struct ClockArgs {
@@ -302,6 +432,8 @@ pub(crate) struct ParsedHarnessArgs {
     pub(crate) attribution: proxy_config::AttributionMode,
     /// Optional virtual clock flags (`--clock-initial-us`, `--clock-step-us`).
     pub(crate) clock: ClockArgs,
+    /// Upstream and client TLS flags.
+    pub(crate) tls: TlsArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     pub(crate) trace_out: Option<PathBuf>,
 }
@@ -334,6 +466,9 @@ pub(crate) struct ExternalHarnessArgs {
     /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
     #[command(flatten)]
     pub(crate) clock: ClockArgs,
+    /// Upstream and client TLS flags.
+    #[command(flatten)]
+    pub(crate) tls: TlsArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
@@ -354,6 +489,7 @@ impl ExternalHarnessArgs {
             reset_sql: self.reset_sql,
             attribution: self.attribution.to_attribution_mode(),
             clock: self.clock,
+            tls: self.tls,
             trace_out: self.trace_out,
         })
     }
@@ -388,6 +524,9 @@ pub(crate) struct ServerListenArgs {
     /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
     #[command(flatten)]
     pub(crate) clock: ClockArgs,
+    /// Upstream and client TLS flags.
+    #[command(flatten)]
+    pub(crate) tls: TlsArgs,
     /// Optional output path for the redacted `.trace` v1 JSON file.
     ///
     /// Sidecar `proxy` / `replay` (without `-- <cmd>`) write `--trace-out` on completion.
@@ -760,5 +899,226 @@ mod tests {
             ],
             "invalid_mode",
         );
+    }
+
+    #[test]
+    fn tls_args_enforce_parse_time_invariants_and_exit_two() {
+        let upstream: proxy_config::UpstreamEndpoint =
+            "postgres://postgres@localhost:5432/postgres"
+                .parse()
+                .unwrap();
+
+        let default = TlsArgs::default();
+        assert_eq!(
+            default.resolve(&upstream).unwrap(),
+            tls::TlsPolicy::default()
+        );
+
+        let cert_only = TlsArgs {
+            client_tls_cert: Some(PathBuf::from("cert.pem")),
+            ..TlsArgs::default()
+        };
+        let err = cert_only.resolve(&upstream).unwrap_err();
+        assert!(matches!(
+            err,
+            error::CliError::InvalidTlsFlags(error::TlsFlagError::MissingClientKey)
+        ));
+        assert_eq!(
+            err.exit_code(),
+            std::process::ExitCode::from(error::EXIT_USAGE_OR_INPUT)
+        );
+        assert_eq!(err.error_code(), "invalid_tls_config");
+
+        let key_only = TlsArgs {
+            client_tls_key: Some(PathBuf::from("key.pem")),
+            ..TlsArgs::default()
+        };
+        assert!(matches!(
+            key_only.resolve(&upstream).unwrap_err(),
+            error::CliError::InvalidTlsFlags(error::TlsFlagError::MissingClientCert)
+        ));
+
+        let ca_with_disabled = TlsArgs {
+            upstream_tls: UpstreamTlsModeArg::Disabled,
+            upstream_ca_cert: Some(PathBuf::from("ca.pem")),
+            ..TlsArgs::default()
+        };
+        assert!(matches!(
+            ca_with_disabled.resolve(&upstream).unwrap_err(),
+            error::CliError::InvalidTlsFlags(error::TlsFlagError::CaCertWithDisabled)
+        ));
+
+        let ca_with_require = TlsArgs {
+            upstream_tls: UpstreamTlsModeArg::Require,
+            upstream_ca_cert: Some(PathBuf::from("ca.pem")),
+            ..TlsArgs::default()
+        };
+        assert!(matches!(
+            ca_with_require.resolve(&upstream).unwrap_err(),
+            error::CliError::InvalidTlsFlags(error::TlsFlagError::CaCertWithRequire)
+        ));
+
+        let missing_ca = TlsArgs {
+            upstream_tls: UpstreamTlsModeArg::VerifyFull,
+            upstream_ca_cert: Some(PathBuf::from("/nonexistent/ca.pem")),
+            ..TlsArgs::default()
+        };
+        let missing_err = missing_ca.resolve(&upstream).unwrap_err();
+        assert_eq!(
+            missing_err.exit_code(),
+            std::process::ExitCode::from(error::EXIT_USAGE_OR_INPUT)
+        );
+        assert_eq!(missing_err.error_code(), "invalid_tls_config");
+        #[cfg(feature = "tls")]
+        assert!(matches!(
+            missing_err,
+            error::CliError::Tls(tls::TlsError::ReadPem { .. })
+        ));
+        #[cfg(not(feature = "tls"))]
+        assert!(matches!(
+            missing_err,
+            error::CliError::Tls(tls::TlsError::FeatureDisabled)
+        ));
+
+        let unix: proxy_config::UpstreamEndpoint =
+            "postgres://postgres@/postgres?host=/var/run/postgresql"
+                .parse()
+                .unwrap();
+        let unix_tls = TlsArgs {
+            upstream_tls: UpstreamTlsModeArg::Require,
+            ..TlsArgs::default()
+        };
+        let unix_err = unix_tls.resolve(&unix).unwrap_err();
+        assert_eq!(
+            unix_err.exit_code(),
+            std::process::ExitCode::from(error::EXIT_USAGE_OR_INPUT)
+        );
+        assert_eq!(unix_err.error_code(), "invalid_tls_config");
+        #[cfg(feature = "tls")]
+        assert!(matches!(
+            unix_err,
+            error::CliError::InvalidTlsFlags(error::TlsFlagError::UnixSocketUnsupported)
+        ));
+        #[cfg(not(feature = "tls"))]
+        assert!(matches!(
+            unix_err,
+            error::CliError::Tls(tls::TlsError::FeatureDisabled)
+        ));
+    }
+
+    #[test]
+    fn tls_flags_parse_on_all_supported_subcommands() {
+        let upstream = "postgres://postgres@localhost:5432/postgres";
+        let argv_sets: &[&[&str]] = &[
+            &[
+                "pgsim",
+                "doctor",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+            ],
+            &[
+                "pgsim",
+                "proxy",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "verify_ca",
+            ],
+            &[
+                "pgsim",
+                "replay",
+                "in.trace",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "verify_full",
+            ],
+            &[
+                "pgsim",
+                "sweep",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "shrink",
+                "in.trace",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "explore",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "fuzz",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+                "--",
+                "true",
+            ],
+            &[
+                "pgsim",
+                "verify",
+                "./traces",
+                "--upstream",
+                upstream,
+                "--upstream-tls",
+                "require",
+                "--",
+                "true",
+            ],
+        ];
+
+        for &argv in argv_sets {
+            let cli = crate::Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            match cli.command {
+                crate::Command::Doctor(c) => {
+                    assert_eq!(c.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                crate::Command::Proxy(c) => {
+                    assert_eq!(c.server.tls.upstream_tls, UpstreamTlsModeArg::VerifyCa);
+                }
+                crate::Command::Replay(c) => {
+                    assert_eq!(c.server.tls.upstream_tls, UpstreamTlsModeArg::VerifyFull);
+                }
+                crate::Command::Sweep(c) => {
+                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                crate::Command::Shrink(c) => {
+                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                crate::Command::Explore(c) => {
+                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                crate::Command::Fuzz(c) => {
+                    assert_eq!(c.harness.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                crate::Command::Verify(c) => {
+                    assert_eq!(c.tls.upstream_tls, UpstreamTlsModeArg::Require);
+                }
+                other => panic!("unexpected command variant: {other:?}"),
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@ use pgsim::{
     core::{choice, clock, fault, ids, policy},
     sim, sweep,
 };
-use pgsim_proxy::{config as proxy_config, error as proxy_error, runtime};
+use pgsim_proxy::{config as proxy_config, error as proxy_error, runtime, tls};
 use tokio::{process::Command, time};
 
 use crate::{error, output, server};
@@ -233,6 +233,7 @@ pub(crate) struct ExternalHarness {
     reset_sql: Option<String>,
     attribution: proxy_config::AttributionMode,
     clock: clock::ClockPolicy,
+    tls: tls::TlsPolicy,
     next_run_index: Arc<AtomicUsize>,
     termination: Arc<TerminationMonitor>,
 }
@@ -246,6 +247,7 @@ impl ExternalHarness {
             reset_sql: None,
             attribution: proxy_config::AttributionMode::Explicit,
             clock: clock::ClockPolicy::WallClock,
+            tls: tls::TlsPolicy::default(),
             next_run_index: Arc::new(AtomicUsize::new(0)),
             termination: Arc::new(TerminationMonitor::spawn()),
         }
@@ -266,6 +268,12 @@ impl ExternalHarness {
     /// Sets the default virtual SQL clock policy passed to each fresh proxy instance.
     pub(crate) const fn with_clock(mut self, policy: clock::ClockPolicy) -> Self {
         self.clock = policy;
+        self
+    }
+
+    /// Sets the upstream and client TLS policy passed to each fresh proxy instance.
+    pub(crate) fn with_tls(mut self, policy: tls::TlsPolicy) -> Self {
+        self.tls = policy;
         self
     }
 
@@ -307,7 +315,7 @@ impl ExternalHarness {
 
         race_termination(
             &self.termination,
-            server::run_setup_sql(&self.upstream, Some(sql)),
+            server::run_setup_sql(&self.upstream, &self.tls.upstream, Some(sql)),
         )
         .await
     }
@@ -349,6 +357,7 @@ impl ExternalHarness {
             lock_observation: spec.lock_observation,
             attribution: self.attribution,
             clock: spec.clock,
+            tls: self.tls.clone(),
         };
         let (mut running, rpc_addr) = self
             .start_runtime_or_interrupt(

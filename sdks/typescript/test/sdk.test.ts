@@ -20,6 +20,7 @@ import {
   explore,
   fuzz,
   parseAttributionMode,
+  parseUpstreamTlsMode,
   replay,
   resolveBinary,
   shrink,
@@ -34,6 +35,7 @@ import type {
   ShrinkOutcome,
   SqlFingerprint,
   SweepOutcome,
+  UpstreamTlsMode,
   VerifyEntryResult,
   VerifyFailedEntryResult,
   VerifyFailedResult,
@@ -105,6 +107,7 @@ import {
   parseSiteKind,
   parseSqlFingerprint,
   parseStepIndex,
+  parseUpstreamTlsMode as parseUpstreamTlsModeProtocol,
   parseVerifyTraceStatus,
   parseWorkerId,
   platformPackageName,
@@ -123,6 +126,7 @@ import type {
   AttributionMode as ProtocolAttributionMode,
   ClockResponse,
   RpcRequest,
+  UpstreamTlsMode as ProtocolUpstreamTlsMode,
 } from "../src/protocol-exports.ts";
 
 const VECTORS_DIR = path.resolve(import.meta.dirname, "..", "..", "..", "spec", "vectors");
@@ -4457,5 +4461,294 @@ test("clockInitialUs and clockStepUs flags work for 0, bigint max, and reject in
       (err: unknown) => err instanceof ParseError && err.field === "clockStepUs",
       `${builder.name} rejects unsafe number clockStepUs`,
     );
+  }
+});
+
+test("parseUpstreamTlsMode, TLS flag emission, and boundary checks across sidecar and all 6 runners", () => {
+  assert.equal(parseUpstreamTlsMode, parseUpstreamTlsModeProtocol);
+
+  const modes: readonly UpstreamTlsMode[] = ["disabled", "require", "verify_ca", "verify_full"];
+  for (const mode of modes) {
+    const parsed: ProtocolUpstreamTlsMode = parseUpstreamTlsMode(mode);
+    assert.equal(parsed, mode);
+  }
+
+  for (const bad of [
+    "",
+    "Disabled",
+    "verify-ca",
+    "verify-full",
+    "prefer",
+    "allow",
+    " verify_full",
+    "verify_full ",
+    123,
+    null,
+    undefined,
+    true,
+  ]) {
+    assert.throws(
+      () => parseUpstreamTlsMode(bad),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamTls",
+      `expected ParseError for ${String(bad)}`,
+    );
+  }
+  assert.throws(
+    () => parseUpstreamTlsMode("invalid", "customTls"),
+    (err: unknown) => err instanceof ParseError && err.field === "customTls",
+  );
+
+  const upstreamStr = "postgres://postgres@127.0.0.1:5432/db";
+  const upstreamEp = parsePostgresEndpoint(upstreamStr);
+
+  type TlsOpts = {
+    readonly upstreamTls?: UpstreamTlsMode;
+    readonly upstreamCaCert?: string;
+    readonly clientTlsCert?: string;
+    readonly clientTlsKey?: string;
+  };
+
+  const builders: readonly {
+    readonly name: string;
+    readonly build: (opts: TlsOpts) => readonly string[];
+  }[] = [
+    {
+      name: "sidecar:proxy",
+      build: (opts) => buildSidecarArgs({ kind: "proxy", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "sidecar:replay",
+      build: (opts) =>
+        buildSidecarArgs({ kind: "replay", tracePath: "t.trace", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "explore",
+      build: (opts) => buildExploreArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "sweep",
+      build: (opts) => buildSweepArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "fuzz",
+      build: (opts) => buildFuzzArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "shrink",
+      build: (opts) =>
+        buildShrinkArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "replay",
+      build: (opts) =>
+        buildReplayArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "verify",
+      build: (opts) =>
+        buildVerifyArgs("./traces", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+  ];
+
+  const tlsFlags = [
+    "--upstream-tls",
+    "--upstream-ca-cert",
+    "--client-tls-cert",
+    "--client-tls-key",
+  ] as const;
+
+  for (const builder of builders) {
+    // Omitted by default.
+    const defaultArgs = builder.build({});
+    for (const flag of tlsFlags) {
+      assert(!defaultArgs.includes(flag), `${builder.name} should omit ${flag}`);
+    }
+
+    // All valid upstreamTls modes are emitted.
+    for (const mode of modes) {
+      const args = builder.build({ upstreamTls: mode });
+      const idx = args.indexOf("--upstream-tls");
+      assert(idx >= 0, `${builder.name} should emit --upstream-tls for ${mode}`);
+      assert.equal(args[idx + 1], mode, `${builder.name} --upstream-tls value mismatch`);
+      assert(!args.includes("--upstream-ca-cert"));
+      assert(!args.includes("--client-tls-cert"));
+      assert(!args.includes("--client-tls-key"));
+    }
+
+    // CA cert accepted with verify_ca and verify_full.
+    for (const mode of ["verify_ca", "verify_full"] as const) {
+      const args = builder.build({ upstreamTls: mode, upstreamCaCert: "/etc/ssl/ca.pem" });
+      assert.equal(args[args.indexOf("--upstream-tls") + 1], mode);
+      assert.equal(args[args.indexOf("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem");
+    }
+
+    // Client TLS cert + key accepted together without upstreamTls.
+    const clientOnly = builder.build({
+      clientTlsCert: "/etc/ssl/server.crt",
+      clientTlsKey: "/etc/ssl/server.key",
+    });
+    assert(!clientOnly.includes("--upstream-tls"));
+    assert.equal(clientOnly[clientOnly.indexOf("--client-tls-cert") + 1], "/etc/ssl/server.crt");
+    assert.equal(clientOnly[clientOnly.indexOf("--client-tls-key") + 1], "/etc/ssl/server.key");
+
+    // Full combination emits all 4 flags.
+    const allArgs = builder.build({
+      upstreamTls: "verify_full",
+      upstreamCaCert: "/etc/ssl/ca.pem",
+      clientTlsCert: "/etc/ssl/server.crt",
+      clientTlsKey: "/etc/ssl/server.key",
+    });
+    assert.equal(allArgs[allArgs.indexOf("--upstream-tls") + 1], "verify_full");
+    assert.equal(allArgs[allArgs.indexOf("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem");
+    assert.equal(allArgs[allArgs.indexOf("--client-tls-cert") + 1], "/etc/ssl/server.crt");
+    assert.equal(allArgs[allArgs.indexOf("--client-tls-key") + 1], "/etc/ssl/server.key");
+
+    // Reject unknown upstreamTls.
+    assert.throws(
+      () => builder.build({ upstreamTls: "verify-full" as UpstreamTlsMode }),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamTls",
+      `${builder.name} rejects unknown upstreamTls`,
+    );
+
+    // Reject upstreamCaCert when upstreamTls is omitted, disabled, or require.
+    assert.throws(
+      () => builder.build({ upstreamCaCert: "/etc/ssl/ca.pem" }),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamCaCert",
+      `${builder.name} rejects upstreamCaCert when upstreamTls omitted`,
+    );
+    assert.throws(
+      () => builder.build({ upstreamTls: "disabled", upstreamCaCert: "/etc/ssl/ca.pem" }),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamCaCert",
+      `${builder.name} rejects upstreamCaCert when upstreamTls disabled`,
+    );
+    assert.throws(
+      () => builder.build({ upstreamTls: "require", upstreamCaCert: "/etc/ssl/ca.pem" }),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamCaCert",
+      `${builder.name} rejects upstreamCaCert when upstreamTls require`,
+    );
+
+    // Reject half-specified client TLS cert/key.
+    assert.throws(
+      () => builder.build({ clientTlsCert: "/etc/ssl/server.crt" }),
+      (err: unknown) => err instanceof ParseError && err.field === "clientTlsKey",
+      `${builder.name} rejects clientTlsCert without clientTlsKey`,
+    );
+    assert.throws(
+      () => builder.build({ clientTlsKey: "/etc/ssl/server.key" }),
+      (err: unknown) => err instanceof ParseError && err.field === "clientTlsCert",
+      `${builder.name} rejects clientTlsKey without clientTlsCert`,
+    );
+
+    // Reject empty, whitespace-only, non-string, and leading-dash paths.
+    for (const badPath of ["", "   ", "-flag.pem", "--flag.pem", 42 as unknown as string]) {
+      assert.throws(
+        () => builder.build({ upstreamTls: "verify_full", upstreamCaCert: badPath }),
+        (err: unknown) => err instanceof ParseError && err.field === "upstreamCaCert",
+        `${builder.name} rejects bad upstreamCaCert ${String(badPath)}`,
+      );
+      assert.throws(
+        () => builder.build({ clientTlsCert: badPath, clientTlsKey: "/etc/ssl/server.key" }),
+        (err: unknown) => err instanceof ParseError && err.field === "clientTlsCert",
+        `${builder.name} rejects bad clientTlsCert ${String(badPath)}`,
+      );
+      assert.throws(
+        () => builder.build({ clientTlsCert: "/etc/ssl/server.crt", clientTlsKey: badPath }),
+        (err: unknown) => err instanceof ParseError && err.field === "clientTlsKey",
+        `${builder.name} rejects bad clientTlsKey ${String(badPath)}`,
+      );
+    }
+  }
+});
+
+test("ProxySidecar.start and ProxySidecar.replay forward TLS flags to the CLI binary", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-tls-"));
+  const argsFile = path.join(tmpDir, "args.json");
+  const mock = await startMockRpcServer(() => ({ status: "ok" }));
+
+  try {
+    const script = path.join(tmpDir, "mock-pgsim.mjs");
+    fs.writeFileSync(
+      script,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  event: "ready",
+  protocol_version: 1,
+  pgsim_version: "0.1.0-dev",
+  proxy_listen: "127.0.0.1:1",
+  rpc_listen: ${JSON.stringify(mock.addr)}
+}) + "\\n");
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  event: "completed",
+  trace: { format_version: 1 },
+  observed_sites: [],
+  faults_fired: [],
+  deadlocks: [],
+  choices: [],
+  coverage_features: 0,
+  duration_ms: 1
+}) + "\\n");
+setTimeout(() => {}, 10_000);
+`,
+      { mode: 0o755 },
+    );
+
+    const upstream = "postgres://postgres@127.0.0.1:5432/db";
+    const proxy = await ProxySidecar.start(upstream, {
+      binary: script,
+      upstreamTls: "verify_full",
+      upstreamCaCert: "/etc/ssl/ca.pem",
+      clientTlsCert: "/etc/ssl/server.crt",
+      clientTlsKey: "/etc/ssl/server.key",
+      startupTimeoutMs: 2_000,
+      shutdownTimeoutMs: 200,
+    });
+    await proxy.close();
+    const proxyArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert.equal(proxyArgs[proxyArgs.indexOf("--upstream-tls") + 1], "verify_full");
+    assert.equal(proxyArgs[proxyArgs.indexOf("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem");
+    assert.equal(proxyArgs[proxyArgs.indexOf("--client-tls-cert") + 1], "/etc/ssl/server.crt");
+    assert.equal(proxyArgs[proxyArgs.indexOf("--client-tls-key") + 1], "/etc/ssl/server.key");
+
+    const replaySidecar = await ProxySidecar.replay("/tmp/sample.trace", {
+      upstream,
+      binary: script,
+      upstreamTls: "verify_ca",
+      upstreamCaCert: "/etc/ssl/ca.pem",
+      clientTlsCert: "/etc/ssl/server.crt",
+      clientTlsKey: "/etc/ssl/server.key",
+      startupTimeoutMs: 2_000,
+      shutdownTimeoutMs: 200,
+    });
+    await replaySidecar.close();
+    const replayArgs = JSON.parse(fs.readFileSync(argsFile, "utf8")) as string[];
+    assert.equal(replayArgs[replayArgs.indexOf("--upstream-tls") + 1], "verify_ca");
+    assert.equal(replayArgs[replayArgs.indexOf("--upstream-ca-cert") + 1], "/etc/ssl/ca.pem");
+    assert.equal(replayArgs[replayArgs.indexOf("--client-tls-cert") + 1], "/etc/ssl/server.crt");
+    assert.equal(replayArgs[replayArgs.indexOf("--client-tls-key") + 1], "/etc/ssl/server.key");
+
+    await assert.rejects(
+      () =>
+        ProxySidecar.start(upstream, {
+          binary: script,
+          upstreamCaCert: "/etc/ssl/ca.pem",
+        }),
+      (err: unknown) => err instanceof ParseError && err.field === "upstreamCaCert",
+    );
+    await assert.rejects(
+      () =>
+        ProxySidecar.replay("/tmp/sample.trace", {
+          upstream,
+          binary: script,
+          clientTlsCert: "/etc/ssl/server.crt",
+        }),
+      (err: unknown) => err instanceof ParseError && err.field === "clientTlsKey",
+    );
+  } finally {
+    await mock.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
