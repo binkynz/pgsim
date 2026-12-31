@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Final, Protocol
 
 from ._protocol import (
     DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS,
@@ -25,6 +28,9 @@ from .types import (
     SqlFingerprint,
     WorkerId,
     _CANONICAL_UINT_RE,
+    _after_looks_like_host_target,
+    _redact_kv_credentials,
+    _redact_schemeless_token,
     _redact_url_credentials,
 )
 
@@ -228,43 +234,246 @@ def _redact_command(cmd: Sequence[str]) -> list[str]:
     return sanitized
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    def _send_signal(sig: int) -> None:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, sig)
-                return
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            if sig == signal.SIGKILL:
-                proc.kill()
-            else:
-                proc.terminate()
-        except ProcessLookupError:
-            pass
+_PROCESS_GROUP_POLL_INTERVAL_SECONDS: Final[float] = 0.02
+_EMBEDDED_URL_WRAPPER_CHARS: Final[str] = "\"'<>)]}`"
+_PG_URL_SCHEMES: Final[tuple[str, str]] = ("postgresql://", "postgres://")
 
-    if proc.poll() is not None:
+_ACTIVE_PGIDS_LOCK = threading.Lock()
+_ACTIVE_PGIDS: set[int] = set()
+_ATEXIT_REGISTERED = False
+
+
+def _cleanup_active_process_groups() -> None:
+    with _ACTIVE_PGIDS_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+        _ACTIVE_PGIDS.clear()
+    for pgid in pgids:
+        _reap_process_group_sync(pgid, None, grace=0.25)
+
+
+def _register_process_group(pgid: int) -> None:
+    global _ATEXIT_REGISTERED
+    if os.name != "posix" or pgid <= 0:
         return
-    _send_signal(signal.SIGTERM)
-    try:
-        proc.wait(timeout=DEFAULT_TERMINATE_GRACE_SECONDS)
+    with _ACTIVE_PGIDS_LOCK:
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_cleanup_active_process_groups)
+            _ATEXIT_REGISTERED = True
+        _ACTIVE_PGIDS.add(pgid)
+
+
+def _unregister_process_group(pgid: int) -> None:
+    if os.name != "posix" or pgid <= 0:
         return
-    except subprocess.TimeoutExpired:
-        pass
-    _send_signal(signal.SIGKILL)
+    with _ACTIVE_PGIDS_LOCK:
+        _ACTIVE_PGIDS.discard(pgid)
+
+
+class _ProcessHandle(Protocol):
+    @property
+    def pid(self) -> int: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+
+
+def _is_process_group_alive(pgid: int) -> bool:
+    if os.name != "posix" or pgid <= 0:
+        return False
     try:
-        proc.wait(timeout=DEFAULT_TERMINATE_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _signal_pgid(pgid: int, sig: int) -> bool:
+    if os.name != "posix" or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _signal_process_group(proc: _ProcessHandle, sig: int) -> None:
+    if _signal_pgid(proc.pid, sig):
+        return
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except ProcessLookupError:
         pass
+
+
+def _wait_leader_without_reap_sync(proc: subprocess.Popen[Any], timeout: float) -> bool:
+    if (
+        os.name == "posix"
+        and isinstance(proc, subprocess.Popen)
+        and hasattr(os, "waitid")
+        and hasattr(os, "WNOWAIT")
+        and hasattr(os, "WEXITED")
+    ):
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                if res is not None:
+                    return True
+            except ChildProcessError:
+                return True
+            except (OSError, ValueError, NotImplementedError):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(_PROCESS_GROUP_POLL_INTERVAL_SECONDS, remaining))
+
+    try:
+        proc.wait(timeout=max(0.0, timeout))
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _reap_process_group_sync(
+    pgid: int,
+    proc: subprocess.Popen[Any] | None = None,
+    *,
+    grace: float = DEFAULT_TERMINATE_GRACE_SECONDS,
+) -> None:
+    try:
+        if os.name != "posix":
+            if proc is not None and proc.poll() is None:
+                _signal_process_group(proc, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=grace)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+                _signal_process_group(proc, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    pass
+            return
+
+        if _is_process_group_alive(pgid):
+            if not _signal_pgid(pgid, signal.SIGTERM) and proc is not None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            deadline = time.monotonic() + max(0.0, grace)
+            while _is_process_group_alive(pgid):
+                if proc is not None:
+                    proc.poll()
+                if not _is_process_group_alive(pgid):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(_PROCESS_GROUP_POLL_INTERVAL_SECONDS, remaining))
+
+            if _is_process_group_alive(pgid):
+                if not _signal_pgid(pgid, signal.SIGKILL) and proc is not None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=max(0.0, grace))
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        _unregister_process_group(pgid)
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    _reap_process_group_sync(proc.pid, proc)
+
+
+def _match_pg_url_scheme_len(text: str, idx: int) -> int | None:
+    for scheme in _PG_URL_SCHEMES:
+        end = idx + len(scheme)
+        if end <= len(text) and text[idx:end].lower() == scheme:
+            return len(scheme)
+    return None
+
+
+def _find_embedded_url_end(text: str, start: int, scheme_len: int) -> int:
+    n = len(text)
+    stop_end = start + scheme_len
+    while (
+        stop_end < n
+        and not text[stop_end].isspace()
+        and text[stop_end] not in _EMBEDDED_URL_WRAPPER_CHARS
+    ):
+        stop_end += 1
+
+    ws_end = stop_end
+    while ws_end < n and not text[ws_end].isspace():
+        ws_end += 1
+
+    end = stop_end
+    if stop_end < ws_end:
+        tail = text[stop_end:ws_end]
+        head = text[start + scheme_len : stop_end]
+        if "@" in tail:
+            before_at, after_at = tail.rsplit("@", 1)
+            if _after_looks_like_host_target(after_at) or (
+                "@" not in head and ":" in head and "=" not in before_at
+            ):
+                end = ws_end
+                while end > stop_end and text[end - 1] in _EMBEDDED_URL_WRAPPER_CHARS:
+                    end -= 1
+    return end
+
+
+def _redact_embedded_urls(text: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        at_boundary = idx == 0 or not (text[idx - 1].isascii() and text[idx - 1].isalnum())
+        scheme_len = _match_pg_url_scheme_len(text, idx) if at_boundary else None
+        if scheme_len is not None:
+            end = _find_embedded_url_end(text, idx, scheme_len)
+            out.append(_redact_url_credentials(text[idx:end]))
+            idx = end
+            continue
+        out.append(text[idx])
+        idx += 1
+    return "".join(out)
+
+
+def _redact_tail_credentials(text: str) -> str:
+    urls_redacted = _redact_embedded_urls(text)
+    kv_redacted = _redact_kv_credentials(urls_redacted)
+    if "@" not in kv_redacted or ":" not in kv_redacted:
+        return kv_redacted
+    parts = re.split(r"(\s+)", kv_redacted)
+    for idx in range(0, len(parts), 2):
+        part = parts[idx]
+        if "://" not in part and "@" in part and ":" in part:
+            parts[idx] = _redact_schemeless_token(part)
+    return "".join(parts)
 
 
 def _decode_stderr_tail(raw_stderr: str | bytes | None) -> str:
     if isinstance(raw_stderr, bytes):
-        return raw_stderr.decode("utf-8", errors="replace").strip()[-400:]
-    if isinstance(raw_stderr, str):
-        return raw_stderr.strip()[-400:]
-    return ""
+        decoded = raw_stderr.decode("utf-8", errors="replace").strip()
+    elif isinstance(raw_stderr, str):
+        decoded = raw_stderr.strip()
+    else:
+        return ""
+    return _redact_tail_credentials(decoded)[-400:]
 
 
 def _run_cli_json(
@@ -295,6 +504,7 @@ def _run_cli_json(
             f"failed to execute pgsim binary {cmd[0]!r}: {exc}",
         ) from exc
 
+    _register_process_group(proc.pid)
     try:
         stdout_text, stderr_text = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -323,27 +533,27 @@ def _run_cli_json(
             f"pgsim command timed out after {timeout}s: {safe_cmd}",
             stderr=err_tail,
         ) from exc
-    except BaseException:
+    finally:
         _terminate_process_group(proc)
-        raise
 
     stderr_text = stderr_text or ""
     stdout_text = stdout_text or ""
+    redacted_stderr = _redact_tail_credentials(stderr_text)
     try:
         parsed = json.loads(stdout_text)
     except json.JSONDecodeError as exc:
-        stderr_tail = stderr_text.strip()[-400:]
-        stdout_tail = stdout_text.strip()[-400:]
+        stderr_tail = redacted_stderr.strip()[-400:]
+        stdout_tail = _redact_tail_credentials(stdout_text.strip())[-400:]
         raise SidecarProtocolError(
             f"pgsim returned invalid JSON (exit={proc.returncode}): {exc}; "
             f"stdout={stdout_tail!r}; stderr={stderr_tail!r}",
-            stderr=stderr_text,
+            stderr=redacted_stderr,
         ) from exc
 
     if not isinstance(parsed, dict):
         raise SidecarProtocolError(
             f"pgsim JSON output must be an object, got {type(parsed).__name__}",
-            stderr=stderr_text,
+            stderr=redacted_stderr,
         )
 
     return proc.returncode, parsed, stderr_text

@@ -23,7 +23,7 @@ mod unit;
 
 pub(super) use unit::{ExtendedBatchGrant, RfqDisposition, StepOwnership, UnitKind, WaitProbe};
 
-/// Pre-scanned payload for an injectable frontend unit (`Query` or `Execute`).
+/// Pre-scanned payload for an injectable frontend unit (`Query`, `Execute`, or `FunctionCall`).
 pub(super) enum InjectablePlan {
     /// Simple query (`'Q'`), always synced immediately.
     SimpleQuery(sql_scan::ScannedSql),
@@ -32,19 +32,21 @@ pub(super) enum InjectablePlan {
         batch_grant: ExtendedBatchGrant,
         meta: Option<catalog::PreparedMeta>,
     },
+    /// Legacy fast-path `FunctionCall` (`'F'`), always synced immediately without closing portals.
+    FunctionCall,
 }
 
 impl InjectablePlan {
     pub(super) const fn unit_kind(&self) -> UnitKind {
         match self {
-            Self::SimpleQuery(_) => UnitKind::Simple,
+            Self::SimpleQuery(_) | Self::FunctionCall => UnitKind::Simple,
             Self::ExtendedExecute { .. } => UnitKind::Extended,
         }
     }
 
     pub(super) const fn batch_grant(&self) -> ExtendedBatchGrant {
         match self {
-            Self::SimpleQuery(_) => ExtendedBatchGrant::NotHeld,
+            Self::SimpleQuery(_) | Self::FunctionCall => ExtendedBatchGrant::NotHeld,
             Self::ExtendedExecute { batch_grant, .. } => *batch_grant,
         }
     }
@@ -53,6 +55,7 @@ impl InjectablePlan {
         match self {
             Self::SimpleQuery(scanned) => Some(scanned.fingerprint),
             Self::ExtendedExecute { meta, .. } => meta.as_ref().map(|m| m.fingerprint),
+            Self::FunctionCall => None,
         }
     }
 
@@ -62,6 +65,7 @@ impl InjectablePlan {
             Self::ExtendedExecute { meta, .. } => meta
                 .as_ref()
                 .map_or(fault::TxControlSite::Regular, |m| m.tx_control),
+            Self::FunctionCall => fault::TxControlSite::Regular,
         }
     }
 
@@ -311,7 +315,7 @@ impl ConnectionPipeline {
                 }
                 preview.effective()
             }
-            InjectablePlan::ExtendedExecute { .. } => self
+            InjectablePlan::ExtendedExecute { .. } | InjectablePlan::FunctionCall => self
                 .catalog
                 .preview_pending_state(self.isolation.clone())
                 .effective(),
@@ -334,6 +338,9 @@ impl ConnectionPipeline {
                     batch_grant: self.extended_batch_grant(),
                     meta,
                 })
+            }
+            frontend::FrontendView::FunctionCall { .. } => {
+                FrontendPlan::Injectable(InjectablePlan::FunctionCall)
             }
             frontend::FrontendView::Sync => FrontendPlan::ExtendedSync,
             _ => FrontendPlan::PassThrough,
@@ -390,8 +397,8 @@ impl ConnectionPipeline {
         Ok(FrontendCommitOutcome::Continue)
     }
 
-    /// Commits an injectable `Query` or `Execute` plan with its broker step ownership and lock-wait
-    /// probe configuration.
+    /// Commits an injectable `Query`, `Execute`, or `FunctionCall` plan with its broker step
+    /// ownership and lock-wait probe configuration.
     ///
     /// # Errors
     ///
@@ -412,6 +419,9 @@ impl ConnectionPipeline {
                 ) | (
                     frontend::FrontendView::Execute { .. },
                     InjectablePlan::ExtendedExecute { .. }
+                ) | (
+                    frontend::FrontendView::FunctionCall { .. },
+                    InjectablePlan::FunctionCall
                 )
             ),
             "InjectablePlan must match the committed FrontendView"
@@ -446,6 +456,19 @@ impl ConnectionPipeline {
                 self.catalog
                     .push_pending(catalog::PendingOp::Execute { effects })?;
                 self.record_extended_execute_unit(tx_status, ownership, wait_probe, fp);
+            }
+            InjectablePlan::FunctionCall => {
+                self.catalog
+                    .push_pending(catalog::PendingOp::FunctionCall)?;
+                let client_unit = unit::ClientUnit::new(
+                    unit::UnitProtocol::simple(None),
+                    tx_status,
+                    ownership,
+                    RfqDisposition::Forward,
+                    wait_probe,
+                );
+                self.units
+                    .push_back(unit::InFlightUnit::Client(client_unit));
             }
         }
 
@@ -737,6 +760,18 @@ impl ConnectionPipeline {
                 self.catalog.discard_next_execution();
                 if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
                     let _ = client_unit.protocol.pop_fingerprint();
+                }
+                self.buffer_or_forward(frame)
+            }
+            session::BackendEvent::CopyInStarted => {
+                if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
+                    client_unit.record_copy_in();
+                }
+                self.buffer_or_forward(frame)
+            }
+            session::BackendEvent::CopyOutStarted => {
+                if let Some(unit::InFlightUnit::Client(client_unit)) = self.units.front_mut() {
+                    client_unit.record_copy_out();
                 }
                 self.buffer_or_forward(frame)
             }

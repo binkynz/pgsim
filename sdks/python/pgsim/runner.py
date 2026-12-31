@@ -103,6 +103,34 @@ def _validate_bool_flag(name: str, value: bool) -> None:
         raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
 
 
+def _positional_trace_path_arg(trace_path: str) -> str:
+    if trace_path.startswith("-"):
+        return f"./{trace_path}"
+    return trace_path
+
+
+def _validate_outcome_exit_code(
+    context: str,
+    outcome: str,
+    *,
+    pass_outcome: str,
+    returncode: int,
+    stderr: str,
+) -> None:
+    if outcome == pass_outcome:
+        if returncode != 0:
+            raise SidecarProtocolError(
+                f"{context}: outcome {outcome!r} expects exit code 0, got {returncode}",
+                stderr=stderr,
+            )
+        return
+    if returncode == 0:
+        raise SidecarProtocolError(
+            f"{context}: outcome {outcome!r} expects non-zero exit code, got 0",
+            stderr=stderr,
+        )
+
+
 def explore(
     command: NonEmptyCommand | Sequence[str],
     *,
@@ -180,6 +208,9 @@ def explore(
         valid_outcomes=_VALID_EXPLORE_OUTCOMES,
         returncode=returncode,
         stderr=stderr_text,
+    )
+    _validate_outcome_exit_code(
+        context, outcome, pass_outcome="all_passed", returncode=returncode, stderr=stderr_text
     )
     stdout_tail, harness_stderr_tail, exit_code = _parse_harness_diagnostics(
         data, context, stderr=stderr_text
@@ -320,6 +351,9 @@ def sweep(
         returncode=returncode,
         stderr=stderr_text,
     )
+    _validate_outcome_exit_code(
+        context, outcome, pass_outcome="all_passed", returncode=returncode, stderr=stderr_text
+    )
     fault = (
         _parse_scheduled_fault(data["fault"], f"{context}.fault", stderr=stderr_text)
         if "fault" in data
@@ -454,6 +488,9 @@ def fuzz(
         returncode=returncode,
         stderr=stderr_text,
     )
+    _validate_outcome_exit_code(
+        context, outcome, pass_outcome="all_passed", returncode=returncode, stderr=stderr_text
+    )
     stdout_tail, harness_stderr_tail, exit_code = _parse_harness_diagnostics(
         data, context, stderr=stderr_text
     )
@@ -549,7 +586,7 @@ def shrink(
         trace_out=validated_trace_out,
         extra_args=validated_extra,
     )
-    cmd.extend([validated_trace, "--", *harness_cmd])
+    cmd.extend([_positional_trace_path_arg(validated_trace), "--", *harness_cmd])
 
     returncode, payload, stderr_text = _run_cli_json(cmd, env=env, cwd=cwd, timeout=timeout)
     context = "pgsim shrink"
@@ -559,6 +596,9 @@ def shrink(
         valid_outcomes=_VALID_SHRINK_OUTCOMES,
         returncode=returncode,
         stderr=stderr_text,
+    )
+    _validate_outcome_exit_code(
+        context, outcome, pass_outcome="reproduced", returncode=returncode, stderr=stderr_text
     )
     initial_size = _require_int(data, "initial_size", context, stderr=stderr_text, minimum=0)
     evaluations = _require_int(data, "evaluations", context, stderr=stderr_text, minimum=0)
@@ -648,7 +688,7 @@ def replay(
         trace_out=validated_trace_out,
         extra_args=validated_extra,
     )
-    cmd.extend([validated_trace, "--", *harness_cmd])
+    cmd.extend([_positional_trace_path_arg(validated_trace), "--", *harness_cmd])
 
     returncode, payload, stderr_text = _run_cli_json(cmd, env=env, cwd=cwd, timeout=timeout)
     context = "pgsim replay"
@@ -658,6 +698,9 @@ def replay(
         valid_outcomes=_VALID_REPLAY_OUTCOMES,
         returncode=returncode,
         stderr=stderr_text,
+    )
+    _validate_outcome_exit_code(
+        context, outcome, pass_outcome="passed", returncode=returncode, stderr=stderr_text
     )
     observed_site_count = _require_int(
         data, "observed_site_count", context, stderr=stderr_text, minimum=0
@@ -672,11 +715,6 @@ def replay(
     )
 
     if outcome == "passed":
-        if returncode != 0:
-            raise SidecarProtocolError(
-                f"{context}: outcome 'passed' expects exit code 0, got {returncode}",
-                stderr=stderr_text,
-            )
         return ReplayResult(
             ok=True,
             outcome=outcome,
@@ -697,11 +735,6 @@ def replay(
             raw=payload,
         )
 
-    if returncode == 0:
-        raise SidecarProtocolError(
-            f"{context}: outcome 'failed' expects non-zero exit code, got 0",
-            stderr=stderr_text,
-        )
     reason = _require_str(data, "reason", context, stderr=stderr_text, non_empty=False)
     stdout_tail, harness_stderr_tail, exit_code = _parse_harness_diagnostics(
         data, context, stderr=stderr_text

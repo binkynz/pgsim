@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
 
 import { resolveBinary } from "./binary.ts";
 import { SidecarError } from "./errors.ts";
 import {
   DEFAULT_TERMINATE_GRACE_MS,
   joinStdio,
-  waitWithTimeout,
+  reapProcessGroup,
+  registerProcessGroup,
 } from "./process.ts";
 import {
   buildExploreArgs,
@@ -81,22 +81,6 @@ export type {
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 const MAX_CLI_STDERR_TAIL_BYTES = 8 * 1024;
 
-function killProcessGroup(proc: ChildProcess, signal: NodeJS.Signals): void {
-  if (process.platform !== "win32" && proc.pid !== undefined) {
-    try {
-      process.kill(-proc.pid, signal);
-      return;
-    } catch {
-      // Process group may have already exited.
-    }
-  }
-  try {
-    proc.kill(signal);
-  } catch {
-    // Process may have already exited.
-  }
-}
-
 function runCli(
   binary: string,
   args: readonly string[],
@@ -110,6 +94,7 @@ function runCli(
       stdio: ["ignore", "pipe", "pipe"],
       detached: isPosix,
     });
+    registerProcessGroup(proc.pid);
 
     const exitPromise = new Promise<number | null>((res) => {
       proc.once("exit", (code) => res(code));
@@ -153,12 +138,7 @@ function runCli(
         return;
       }
       timedOut = true;
-      killProcessGroup(proc, "SIGTERM");
-      const exitedOnTerm = await waitWithTimeout(exitPromise, DEFAULT_TERMINATE_GRACE_MS);
-      if (!exitedOnTerm) {
-        killProcessGroup(proc, "SIGKILL");
-        await exitPromise;
-      }
+      await reapProcessGroup(proc, exitPromise, DEFAULT_TERMINATE_GRACE_MS);
       await joinStdio(proc, stdioClosePromise);
       if (!settled) {
         settled = true;
@@ -190,13 +170,15 @@ function runCli(
       }
       settled = true;
       clearTimers();
-      reject(
-        new SidecarError(
-          `failed to spawn pgsim CLI '${binary}': ${err.message}`,
-          "STARTUP_FAILED",
-          { stderr: getStderr() },
-        ),
-      );
+      void reapProcessGroup(proc, exitPromise, DEFAULT_TERMINATE_GRACE_MS).finally(() => {
+        reject(
+          new SidecarError(
+            `failed to spawn pgsim CLI '${binary}': ${err.message}`,
+            "STARTUP_FAILED",
+            { stderr: getStderr() },
+          ),
+        );
+      });
     });
 
     proc.once("close", (code, signal) => {
@@ -205,30 +187,32 @@ function runCli(
       }
       settled = true;
       clearTimers();
-      if (timedOut) {
-        reject(
-          new SidecarError(
-            `pgsim ${args[0]} timed out after ${timeoutMs}ms`,
-            "PROCESS_EXITED",
-            { stderr: getStderr(), exitCode: code },
-          ),
-        );
-        return;
-      }
-      if (code === null) {
-        reject(
-          new SidecarError(
-            `pgsim ${args[0]} terminated by signal ${String(signal)}`,
-            "PROCESS_EXITED",
-            { stderr: getStderr(), exitCode: null },
-          ),
-        );
-        return;
-      }
-      resolve({
-        exitCode: code,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: getStderr(),
+      void reapProcessGroup(proc, exitPromise, DEFAULT_TERMINATE_GRACE_MS).finally(() => {
+        if (timedOut) {
+          reject(
+            new SidecarError(
+              `pgsim ${args[0]} timed out after ${timeoutMs}ms`,
+              "PROCESS_EXITED",
+              { stderr: getStderr(), exitCode: code },
+            ),
+          );
+          return;
+        }
+        if (code === null) {
+          reject(
+            new SidecarError(
+              `pgsim ${args[0]} terminated by signal ${String(signal)}`,
+              "PROCESS_EXITED",
+              { stderr: getStderr(), exitCode: null },
+            ),
+          );
+          return;
+        }
+        resolve({
+          exitCode: code,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: getStderr(),
+        });
       });
     });
   });

@@ -1,5 +1,7 @@
 use bytes::{Bytes, BytesMut};
-use pgwire_core::{backend, cancel, command_tag, error, frontend, limits, session, version, wire};
+use pgwire_core::{
+    backend, cancel, command_tag, error, frame, frontend, limits, session, version, wire,
+};
 
 use crate::common;
 
@@ -604,4 +606,57 @@ fn unsolicited_ready_for_query_returns_invalid_protocol_state() {
             event: "ReadyForQuery",
         })
     );
+}
+
+#[test]
+fn function_call_response_and_ready_for_query_stay_synchronized() {
+    let lim = limits::FrameLimits::default();
+    let mut sess = common::TestSession::begin(lim, version::ProtocolVersion::V3_0, &[]);
+
+    let fc_payload = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    let fc_frame =
+        frame::RawFrame::from_payload(frontend::FE_FUNCTION_CALL, fc_payload, lim).unwrap();
+    let fc_view = frontend::FrontendView::decode(&fc_frame).unwrap();
+    assert_eq!(
+        fc_view,
+        frontend::FrontendView::FunctionCall {
+            raw_payload: &fc_payload,
+        }
+    );
+    assert_eq!(fc_view.tag(), frontend::FE_FUNCTION_CALL);
+
+    assert_eq!(sess.step_fe(&fc_view), session::FrontendEvent::SimpleQuery);
+    assert_eq!(sess.pending_ready_for_queries(), 1);
+    assert_eq!(
+        sess.exchange(),
+        session::Exchange::Simple(session::SimpleState::Running)
+    );
+
+    let fcr_payload = [0, 0, 0, 4, 0, 0, 0, 42];
+    let fcr_frame =
+        frame::RawFrame::from_payload(backend::BE_FUNCTION_CALL_RESPONSE, fcr_payload, lim)
+            .unwrap();
+    let fcr_view =
+        backend::BackendView::decode(&fcr_frame, version::ProtocolVersion::V3_0).unwrap();
+    assert_eq!(
+        fcr_view,
+        backend::BackendView::Other {
+            tag: backend::BE_FUNCTION_CALL_RESPONSE,
+            payload: &fcr_payload,
+        }
+    );
+    assert_eq!(sess.step_be(&fcr_view), session::BackendEvent::Progress);
+    assert_eq!(sess.pending_ready_for_queries(), 1);
+
+    assert_eq!(
+        sess.step_be(&backend::BackendView::ReadyForQuery {
+            status: backend::TransactionStatus::Idle,
+        }),
+        session::BackendEvent::ReadyForQuery {
+            status: backend::TransactionStatus::Idle,
+            unit: session::UnitCompletion::Completed,
+        }
+    );
+    assert_eq!(sess.pending_ready_for_queries(), 0);
+    assert_eq!(sess.exchange(), session::Exchange::Idle);
 }

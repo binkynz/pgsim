@@ -507,7 +507,10 @@ impl ActiveExchange {
                     event: "Password",
                 })
             }
-            frontend::FrontendView::Query { .. } => self.on_simple_query(max_depth),
+            frontend::FrontendView::Query { .. } => self.on_simple_query("Query", max_depth),
+            frontend::FrontendView::FunctionCall { .. } => {
+                self.on_simple_query("FunctionCall", max_depth)
+            }
             frontend::FrontendView::Parse { .. } => {
                 self.on_extended_message(ExtendedOp::Parse, max_depth)
             }
@@ -584,7 +587,11 @@ impl ActiveExchange {
         }
     }
 
-    fn on_simple_query(&mut self, max_depth: usize) -> Result<FrontendEvent, error::WireError> {
+    fn on_simple_query(
+        &mut self,
+        event: &'static str,
+        max_depth: usize,
+    ) -> Result<FrontendEvent, error::WireError> {
         let allowed = matches!(
             self.substate,
             ExchangeSubstate::Idle | ExchangeSubstate::Simple(SimpleState::Running)
@@ -596,7 +603,7 @@ impl ActiveExchange {
         if self.unsynced_depth > 0 || !allowed {
             return Err(error::WireError::InvalidProtocolState {
                 phase: self.exchange().as_str(),
-                event: "Query",
+                event,
             });
         }
 

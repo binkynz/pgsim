@@ -101,11 +101,15 @@ pub(crate) struct LastChildSnapshot {
 }
 
 impl LastChildSnapshot {
-    /// Converts this snapshot into [`output::HarnessDiagnosticsJson`] for failure reports.
+    /// Converts this snapshot into [`output::HarnessDiagnosticsJson`] for failure reports,
+    /// redacting embedded PostgreSQL credentials from captured output tails.
     pub(crate) fn to_diagnostics(&self) -> output::HarnessDiagnosticsJson {
+        let redact_opt =
+            |tail: &str| (!tail.is_empty()).then(|| proxy_config::redact_text_credentials(tail));
+
         output::HarnessDiagnosticsJson {
-            harness_stdout_tail: (!self.stdout_tail.is_empty()).then(|| self.stdout_tail.clone()),
-            harness_stderr_tail: (!self.stderr_tail.is_empty()).then(|| self.stderr_tail.clone()),
+            harness_stdout_tail: redact_opt(&self.stdout_tail),
+            harness_stderr_tail: redact_opt(&self.stderr_tail),
             harness_exit_code: self.status.code(),
         }
     }
@@ -151,7 +155,8 @@ pub(crate) fn evaluate_child_status(child: Option<&LastChildSnapshot>) -> sweep:
         return sweep::InvariantStatus::Held;
     }
 
-    let sanitized = snapshot.stderr_tail.trim().replace(['\r', '\n'], " ");
+    let redacted = proxy_config::redact_text_credentials(snapshot.stderr_tail.trim());
+    let sanitized = redacted.replace(['\r', '\n'], " ");
     let reason = if sanitized.is_empty() {
         format!("exit status {}", snapshot.status)
     } else {
@@ -567,5 +572,48 @@ mod tests {
         let cmd = HarnessCommand::try_from(vec!["echo".to_owned(), "hi".to_owned()]).unwrap();
         assert_eq!(cmd.program(), "echo");
         assert_eq!(cmd.args(), &["hi"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_diagnostics_and_status_redact_embedded_credentials() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let snapshot = LastChildSnapshot {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout_tail: "dialing postgres://alice:s3cr3t@127.0.0.1:5432/db\n".to_owned(),
+            stderr_tail:
+                "auth failed for postgres://alice:s3cr3t@127.0.0.1:5432/db (password=s3cr3t),password=s3cr3t,host=127.0.0.1\n"
+                    .to_owned(),
+        };
+
+        let status = evaluate_child_status(Some(&snapshot));
+        let sweep::InvariantStatus::Violated(reason) = status else {
+            panic!("expected violated status");
+        };
+        assert!(
+            !reason.contains("s3cr3t"),
+            "leaked secret in reason: {reason}"
+        );
+        assert!(reason.contains("postgres://alice:***@127.0.0.1:5432/db"));
+        assert!(reason.contains("(password=***),password=***,host=127.0.0.1"));
+
+        let diag = snapshot.to_diagnostics();
+        let stdout = diag.harness_stdout_tail.as_deref().unwrap();
+        let stderr = diag.harness_stderr_tail.as_deref().unwrap();
+        assert!(
+            !stdout.contains("s3cr3t"),
+            "leaked secret in stdout: {stdout}"
+        );
+        assert!(stdout.contains("postgres://alice:***@127.0.0.1:5432/db"));
+        assert!(
+            !stderr.contains("s3cr3t"),
+            "leaked secret in stderr: {stderr}"
+        );
+        assert_eq!(
+            stderr,
+            "auth failed for postgres://alice:***@127.0.0.1:5432/db (password=***),password=***,host=127.0.0.1\n"
+        );
+        assert_eq!(diag.harness_exit_code, Some(1));
     }
 }

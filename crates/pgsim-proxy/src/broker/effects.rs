@@ -1,7 +1,13 @@
 //! Non-blocking background executor running out-of-band PostgreSQL control queries inside a
 //! [`tokio::task::JoinSet`] so teardown polling never blocks `Status` or `Shutdown`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use pgsim_core::{ids, policy::dpor::dependence};
 use pgwire_core::cancel;
@@ -83,12 +89,30 @@ pub(super) enum ControlEvent {
     TaskPanicked(tokio::task::JoinError),
 }
 
+/// RAII guard keeping `in_flight_terminates` accurate even if a terminate task panics or is
+/// aborted.
+struct InFlightTerminateGuard(Arc<AtomicUsize>);
+
+impl InFlightTerminateGuard {
+    /// Increments `counter` and returns a guard that decrements it on drop.
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightTerminateGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Owns a [`JoinSet<ControlEvent>`] executing PostgreSQL control queries concurrently.
 pub(super) struct ControlExecutor<C> {
     control: Arc<C>,
     teardown_timeout: Duration,
     teardown_poll_interval: Duration,
-    in_flight_terminates: usize,
+    in_flight_terminates: Arc<AtomicUsize>,
     tasks: JoinSet<ControlEvent>,
 }
 
@@ -105,7 +129,7 @@ where
             control,
             teardown_timeout,
             teardown_poll_interval,
-            in_flight_terminates: 0,
+            in_flight_terminates: Arc::new(AtomicUsize::new(0)),
             tasks: JoinSet::new(),
         }
     }
@@ -114,8 +138,8 @@ where
         self.tasks.is_empty()
     }
 
-    pub(super) const fn has_in_flight_terminates(&self) -> bool {
-        self.in_flight_terminates > 0
+    pub(super) fn has_in_flight_terminates(&self) -> bool {
+        self.in_flight_terminates.load(Ordering::Acquire) > 0
     }
 
     /// Spawns a non-`Stop` effect into the internal `JoinSet`.
@@ -191,9 +215,10 @@ where
                 let control = Arc::clone(&self.control);
                 let timeout = self.teardown_timeout;
                 let poll_interval = self.teardown_poll_interval;
-                self.in_flight_terminates = self.in_flight_terminates.saturating_add(1);
+                let terminate_guard = InFlightTerminateGuard::enter(&self.in_flight_terminates);
 
                 self.tasks.spawn(async move {
+                    let _terminate_guard = terminate_guard;
                     let result = control
                         .terminate_and_wait(pid, timeout, poll_interval)
                         .await;
@@ -213,12 +238,7 @@ where
     pub(super) async fn next_event(&mut self) -> Option<ControlEvent> {
         loop {
             match self.tasks.join_next().await? {
-                Ok(event) => {
-                    if matches!(event, ControlEvent::TerminateFinished { .. }) {
-                        self.in_flight_terminates = self.in_flight_terminates.saturating_sub(1);
-                    }
-                    return Some(event);
-                }
+                Ok(event) => return Some(event),
                 Err(join_err) if join_err.is_cancelled() => continue,
                 Err(join_err) => {
                     tracing::error!(%join_err, "control executor task panicked");
@@ -232,7 +252,6 @@ where
         self.tasks.abort_all();
 
         while self.tasks.join_next().await.is_some() {}
-        self.in_flight_terminates = 0;
     }
 
     async fn fetch_drain_blockers(
@@ -291,5 +310,84 @@ where
                 dependence::AccessFootprint::opaque()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgsim_core::fault;
+
+    use super::*;
+
+    struct PanicTerminateControl;
+
+    impl pg_control::ControlBackend for PanicTerminateControl {
+        fn doctor(
+            &self,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::DoctorReport, error::ProxyError>>
+        {
+            Box::pin(async {
+                Ok(pg_control::DoctorReport::new(
+                    Vec::new(),
+                    fault::IsolationLevel::ReadCommitted,
+                ))
+            })
+        }
+
+        fn blocking_pids(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<Vec<cancel::BackendPid>, error::ProxyError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn step_locks(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::LockSnapshot, error::ProxyError>>
+        {
+            Box::pin(async { Ok(pg_control::LockSnapshot::default()) })
+        }
+
+        fn terminate_and_wait(
+            &self,
+            _pid: cancel::BackendPid,
+            _timeout: Duration,
+            _poll_interval: Duration,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+            Box::pin(async {
+                panic!("simulated terminate_and_wait panic");
+            })
+        }
+
+        fn reset_sql<'a>(
+            &'a self,
+            _sql: &'a str,
+        ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn panicked_terminate_task_decrements_in_flight_terminates_to_zero() {
+        let mut exec = ControlExecutor::new(
+            Arc::new(PanicTerminateControl),
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        );
+        let (reply_tx, _reply_rx) = oneshot::channel();
+
+        exec.spawn(BrokerEffect::TerminateBackend {
+            conn: ids::ConnectionId(1),
+            worker: ids::WorkerId(1),
+            pid: cancel::BackendPid(42),
+            reply: reply_tx,
+        });
+        assert!(exec.has_in_flight_terminates());
+
+        let event = exec.next_event().await;
+        assert!(matches!(event, Some(ControlEvent::TaskPanicked(_))));
+        assert!(!exec.has_in_flight_terminates());
+        assert_eq!(exec.in_flight_terminates.load(Ordering::Acquire), 0);
     }
 }

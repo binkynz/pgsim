@@ -175,7 +175,12 @@ pub enum FrontendView<'a> {
     },
     /// Session termination (`'X'`).
     Terminate,
-    /// Unparsed or legacy frontend message (for example `FunctionCall` `'F'`).
+    /// Legacy `FunctionCall` (`'F'`); payload remains raw in `raw_payload`.
+    FunctionCall {
+        /// Raw `FunctionCall` wire payload bytes.
+        raw_payload: &'a [u8],
+    },
+    /// Unparsed or unrecognized frontend message preserved verbatim.
     Other {
         /// Original 1-byte message tag.
         tag: u8,
@@ -280,6 +285,9 @@ impl<'a> FrontendView<'a> {
 
                 Ok(Self::Terminate)
             }
+            FE_FUNCTION_CALL => Ok(Self::FunctionCall {
+                raw_payload: payload,
+            }),
             tag => Ok(Self::Other { tag, payload }),
         }
     }
@@ -301,6 +309,7 @@ impl<'a> FrontendView<'a> {
             Self::CopyFail { .. } => FE_COPY_FAIL,
             Self::Password { .. } => FE_PASSWORD,
             Self::Terminate => FE_TERMINATE,
+            Self::FunctionCall { .. } => FE_FUNCTION_CALL,
             Self::Other { tag, .. } => *tag,
         }
     }

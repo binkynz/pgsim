@@ -38,8 +38,16 @@ func checkCLIEnvelope(subcommand string, stdout, stderr []byte, exitCode int) (m
 	}
 
 	schemaVersion, err := reqUint32(fields, "schema_version", "pgsim "+subcommand)
-	if err != nil || schemaVersion != CLISchemaVersion {
-		return nil, nil, "", 0, fmt.Errorf("pgsim %s: missing or unsupported schema_version (expected %d)", subcommand, CLISchemaVersion)
+	if err != nil {
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: missing or invalid schema_version (expected %d): %w", subcommand, CLISchemaVersion, err)
+	}
+	if schemaVersion != CLISchemaVersion {
+		verErr := &ProtocolVersionError{
+			ServerVersion:   schemaVersion,
+			ExpectedVersion: CLISchemaVersion,
+			Source:          "cli " + subcommand,
+		}
+		return nil, nil, "", 0, fmt.Errorf("pgsim %s: %w", subcommand, verErr)
 	}
 	command, err := reqString(fields, "command", "pgsim "+subcommand, true)
 	if err != nil || command != subcommand {
@@ -656,6 +664,19 @@ func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string)
 	return stdoutTail, stderrTail, exitCode, nextCmds, shrunk, nil
 }
 
+func validateOutcomeExitCode(ctx, outcome, passOutcome string, exitCode int) error {
+	if outcome == passOutcome {
+		if exitCode != 0 {
+			return fmt.Errorf("%s: outcome %q expects exit code 0, got %d", ctx, outcome, exitCode)
+		}
+		return nil
+	}
+	if exitCode == 0 {
+		return fmt.Errorf("%s: outcome %q expects non-zero exit code, got 0", ctx, outcome)
+	}
+	return nil
+}
+
 func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, error) {
 	const ctx = "pgsim explore"
 	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("explore", stdout, stderr, exitCode)
@@ -664,6 +685,9 @@ func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, err
 	}
 	if outcome != "all_passed" && outcome != "failure_found" {
 		return ExploreResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	if err := validateOutcomeExitCode(ctx, outcome, "all_passed", exitCode); err != nil {
+		return ExploreResult{}, err
 	}
 	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
 	if err != nil {
@@ -743,6 +767,9 @@ func parseSweepResult(stdout, stderr []byte, exitCode int) (SweepResult, error) 
 	}
 	if outcome != "all_passed" && outcome != "baseline_failed" && outcome != "failure_found" {
 		return SweepResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	if err := validateOutcomeExitCode(ctx, outcome, "all_passed", exitCode); err != nil {
+		return SweepResult{}, err
 	}
 	faultsTested, err := reqMinInt(fields, "faults_tested", ctx, 0)
 	if err != nil {
@@ -830,6 +857,9 @@ func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
 	}
 	if outcome != "all_passed" && outcome != "failure_found" {
 		return FuzzResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	if err := validateOutcomeExitCode(ctx, outcome, "all_passed", exitCode); err != nil {
+		return FuzzResult{}, err
 	}
 	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
 	if err != nil {
@@ -926,6 +956,9 @@ func parseShrinkResult(stdout, stderr []byte, exitCode int) (ShrinkResult, error
 	if outcome != "reproduced" && outcome != "not_reproduced" {
 		return ShrinkResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
+	if err := validateOutcomeExitCode(ctx, outcome, "reproduced", exitCode); err != nil {
+		return ShrinkResult{}, err
+	}
 	initialSize, err := reqMinInt(fields, "initial_size", ctx, 0)
 	if err != nil {
 		return ShrinkResult{}, err
@@ -1010,6 +1043,9 @@ func parseReplayResult(stdout, stderr []byte, exitCode int) (ReplayResult, error
 	if outcome != "passed" && outcome != "failed" {
 		return ReplayResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
+	if err := validateOutcomeExitCode(ctx, outcome, "passed", exitCode); err != nil {
+		return ReplayResult{}, err
+	}
 	observedSiteCount, err := reqMinInt(fields, "observed_site_count", ctx, 0)
 	if err != nil {
 		return ReplayResult{}, err
@@ -1031,9 +1067,6 @@ func parseReplayResult(stdout, stderr []byte, exitCode int) (ReplayResult, error
 		return ReplayResult{}, err
 	}
 	if outcome == "passed" {
-		if exitCode != 0 {
-			return ReplayResult{}, fmt.Errorf("%s: outcome 'passed' expects exit code 0, got %d", ctx, exitCode)
-		}
 		return ReplayResult{
 			OK:                true,
 			ExitCode:          exitCode,
@@ -1048,9 +1081,6 @@ func parseReplayResult(stdout, stderr []byte, exitCode int) (ReplayResult, error
 			CoverageFeatures:  coverageFeatures,
 			Raw:               bytes.Clone(trimmed),
 		}, nil
-	}
-	if exitCode == 0 {
-		return ReplayResult{}, fmt.Errorf("%s: outcome 'failed' expects non-zero exit code, got 0", ctx)
 	}
 	reason, err := reqString(fields, "reason", ctx, false)
 	if err != nil {

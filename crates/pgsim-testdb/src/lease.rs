@@ -421,49 +421,75 @@ impl LeaseSession {
         }
     }
 
-    async fn reacquire_locks(&mut self, prev_owned: BTreeSet<IsolatedDbName>) {
-        if prev_owned.is_empty() {
-            return;
-        }
-
-        let deadline = tokio::time::Instant::now() + LOCK_REACQUIRE_TIMEOUT;
-
-        for db_name in prev_owned {
+    async fn reacquire_locks(
+        &mut self,
+        prev_owned: BTreeSet<IsolatedDbName>,
+    ) -> BTreeSet<IsolatedDbName> {
+        let client = &self.client;
+        let (acquired, failed) = reacquire_locks_with(prev_owned, |db_name| async move {
             let db_str = db_name.as_str();
-            let mut acquired = false;
+            client
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                    &[&db_str],
+                )
+                .await
+                .map(|row| row.get::<_, bool>(0))
+        })
+        .await;
+        self.owned_dbs.extend(acquired);
 
-            loop {
-                match self
-                    .client
-                    .query_one(
-                        "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
-                        &[&db_str],
-                    )
-                    .await
-                {
-                    Ok(row) if row.get::<_, bool>(0) => {
-                        self.owned_dbs.insert(db_name.clone());
-                        acquired = true;
+        failed
+    }
+}
+
+/// Attempts to re-acquire advisory locks for `prev_owned`, returning `(acquired, failed)`.
+async fn reacquire_locks_with<F, Fut, E>(
+    prev_owned: BTreeSet<IsolatedDbName>,
+    mut try_lock: F,
+) -> (BTreeSet<IsolatedDbName>, BTreeSet<IsolatedDbName>)
+where
+    F: FnMut(IsolatedDbName) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, E>>,
+{
+    let mut reacquired = BTreeSet::new();
+    let mut failed = BTreeSet::new();
+    if prev_owned.is_empty() {
+        return (reacquired, failed);
+    }
+
+    let deadline = tokio::time::Instant::now() + LOCK_REACQUIRE_TIMEOUT;
+
+    for db_name in prev_owned {
+        let mut acquired = false;
+
+        loop {
+            match try_lock(db_name.clone()).await {
+                Ok(true) => {
+                    reacquired.insert(db_name.clone());
+                    acquired = true;
+                    break;
+                }
+                Ok(false) => {
+                    if tokio::time::Instant::now() >= deadline {
                         break;
                     }
-                    Ok(_) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            break;
-                        }
-                        tokio::time::sleep(LOCK_REACQUIRE_RETRY_INTERVAL).await;
-                    }
-                    Err(_) => break,
+                    tokio::time::sleep(LOCK_REACQUIRE_RETRY_INTERVAL).await;
                 }
-            }
-
-            if !acquired {
-                tracing::warn!(
-                    %db_name,
-                    "failed to re-acquire advisory lock after lease reconnect"
-                );
+                Err(_) => break,
             }
         }
+
+        if !acquired {
+            tracing::warn!(
+                %db_name,
+                "failed to re-acquire advisory lock after lease reconnect"
+            );
+            failed.insert(db_name);
+        }
     }
+
+    (reacquired, failed)
 }
 
 impl Drop for LeaseSession {
@@ -745,7 +771,8 @@ impl LeaseManager {
             {
                 Ok(Ok(mut fresh)) => {
                     let pending = std::mem::take(lost_dbs);
-                    fresh.reacquire_locks(pending).await;
+                    let unacquired = fresh.reacquire_locks(pending).await;
+                    lost_dbs.extend(unacquired);
                     return Ok(fresh);
                 }
                 Ok(Err(err)) => {
@@ -801,7 +828,8 @@ impl LeaseManager {
                 reply.send(res);
                 if health == SessionHealth::Healthy {
                     let pending = std::mem::take(lost_dbs);
-                    one_shot.reacquire_locks(pending).await;
+                    let unacquired = one_shot.reacquire_locks(pending).await;
+                    lost_dbs.extend(unacquired);
                     Some(one_shot)
                 } else {
                     None
@@ -930,5 +958,31 @@ mod tests {
             !matches!(err, error::TestPostgresError::LeaseClosed),
             "expected connect error instead of LeaseClosed, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn reacquire_locks_returns_unacquired_dbs_for_retry() {
+        let ok_db = IsolatedDbName::new("pgsim_test_1_ok").unwrap();
+        let err_db = IsolatedDbName::new("pgsim_test_2_err").unwrap();
+        let mut prev_owned = BTreeSet::new();
+        prev_owned.insert(ok_db.clone());
+        prev_owned.insert(err_db.clone());
+
+        let (acquired, failed) = reacquire_locks_with(prev_owned, |db| {
+            let ok_db = ok_db.clone();
+            async move {
+                if db == ok_db {
+                    Ok(true)
+                } else {
+                    Err("transient lock query failure")
+                }
+            }
+        })
+        .await;
+
+        assert!(acquired.contains(&ok_db));
+        assert!(!acquired.contains(&err_db));
+        assert!(!failed.contains(&ok_db));
+        assert!(failed.contains(&err_db));
     }
 }

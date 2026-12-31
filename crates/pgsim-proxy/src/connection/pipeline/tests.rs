@@ -767,3 +767,552 @@ fn push_pending_rejects_overflow_instead_of_evicting() {
     );
     assert_eq!(catalog.pending.len(), 4096);
 }
+
+#[test]
+fn autocommit_copy_buffers_only_copy_in_not_copy_out() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+
+    // COPY ... FROM STDIN (CopyIn) in autocommit mode is a write and must buffer as AutocommitDml.
+    let copy_in_sql = "COPY items FROM STDIN";
+    let copy_in_fp = trace::SqlFingerprint::from_sql(copy_in_sql);
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr(copy_in_sql),
+        },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_IN_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    send_fe(&mut pipe, &frontend::FrontendView::CopyDone);
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 2\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+            assert_eq!(event.site().sql_fingerprint, Some(copy_in_fp));
+        }
+        _ => panic!("expected CommitSite for autocommit COPY FROM STDIN"),
+    }
+
+    // COPY ... TO STDOUT (CopyOut) in autocommit mode is read-only and must stream immediately.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("COPY items TO STDOUT"),
+        },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_OUT_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_DONE, b""))
+        .unwrap();
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 2\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            ..
+        }
+    ));
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pipeline_keeps_invariants_across_function_call_round_trip() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+    let fc = frontend::FrontendView::FunctionCall {
+        raw_payload: &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    };
+
+    const PROBE_DELAY: Duration = Duration::from_millis(10);
+
+    let plan = pipe.plan_frontend(&fc);
+    let FrontendPlan::Injectable(inj @ InjectablePlan::FunctionCall) = plan else {
+        panic!("expected InjectablePlan::FunctionCall");
+    };
+    pipe.commit_injectable(
+        &fc,
+        inj,
+        StepOwnership::BrokerGranted,
+        WaitProbe::Armed {
+            next_delay: PROBE_DELAY,
+        },
+    )
+    .unwrap();
+    assert_eq!(pipe.session.pending_ready_for_queries(), 1);
+    assert_eq!(pipe.units.len(), 1);
+    assert_eq!(pipe.armed_poll_delay(), Some(PROBE_DELAY));
+
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(
+            backend::BE_FUNCTION_CALL_RESPONSE,
+            &[0, 0, 0, 4, 0, 0, 0, 1],
+        ))
+        .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            ..
+        }
+    ));
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            disposition: Some(UnitDisposition::BrokerGranted(_)),
+            ..
+        }
+    ));
+    assert_eq!(pipe.session.pending_ready_for_queries(), 0);
+    assert_eq!(pipe.units.len(), 0);
+}
+
+#[test]
+fn autocommit_server_side_copy_from_file_buffers_as_dml() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+    let sql = "COPY items FROM '/tmp/items.csv'";
+    let fp = trace::SqlFingerprint::from_sql(sql);
+
+    send_fe(&mut pipe, &frontend::FrontendView::Query { sql: wstr(sql) });
+    // PostgreSQL emits no CopyInResponse or CopyOutResponse for server-side COPY FROM file.
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 5\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+            assert_eq!(event.site().sql_fingerprint, Some(fp));
+        }
+        _ => panic!("expected CommitSite for server-side COPY FROM file"),
+    }
+}
+
+#[test]
+fn extended_and_pipelined_copy_track_direction_per_command() {
+    let mut pipe = ready_pipeline(limits_with_depth(8));
+    let copy_in_sql = "COPY items FROM STDIN";
+    let copy_out_sql = "COPY items TO STDOUT";
+    let insert_sql = "INSERT INTO items VALUES (1)";
+    let copy_in_fp = trace::SqlFingerprint::from_sql(copy_in_sql);
+
+    for (stmt, portal, sql) in [
+        ("s_in", "p_in", copy_in_sql),
+        ("s_out", "p_out", copy_out_sql),
+        ("s_ins", "p_ins", insert_sql),
+    ] {
+        send_fe(
+            &mut pipe,
+            &frontend::FrontendView::Parse {
+                statement: wstr(stmt),
+                sql: wstr(sql),
+                param_count: 0,
+                raw_param_types: &[],
+            },
+        );
+        send_fe(
+            &mut pipe,
+            &frontend::FrontendView::Bind {
+                portal: wstr(portal),
+                statement: wstr(stmt),
+                raw_payload: &[],
+            },
+        );
+    }
+    send_fe(&mut pipe, &frontend::FrontendView::Sync);
+    for _ in 0..3 {
+        let _ = pipe
+            .on_backend(&raw_frame(backend::BE_PARSE_COMPLETE, b""))
+            .unwrap();
+        let _ = pipe
+            .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+            .unwrap();
+    }
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap();
+
+    // Extended COPY FROM STDIN (Bind + Execute + Sync) buffers as AutocommitDml with fingerprint.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Bind {
+            portal: wstr("p_in"),
+            statement: wstr("s_in"),
+            raw_payload: &[],
+        },
+    );
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Execute {
+            portal: wstr("p_in"),
+            max_rows: 0,
+        },
+    );
+    send_fe(&mut pipe, &frontend::FrontendView::Sync);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_IN_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    send_fe(&mut pipe, &frontend::FrontendView::CopyDone);
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 1\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+            assert_eq!(event.site().sql_fingerprint, Some(copy_in_fp));
+        }
+        _ => panic!("expected CommitSite for extended COPY FROM STDIN"),
+    }
+
+    // Re-bind and pipeline COPY TO STDOUT followed by INSERT in the same extended batch.
+    for (stmt, portal) in [("s_out", "p_out"), ("s_ins", "p_ins")] {
+        send_fe(
+            &mut pipe,
+            &frontend::FrontendView::Bind {
+                portal: wstr(portal),
+                statement: wstr(stmt),
+                raw_payload: &[],
+            },
+        );
+    }
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Execute {
+            portal: wstr("p_out"),
+            max_rows: 0,
+        },
+    );
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Execute {
+            portal: wstr("p_ins"),
+            max_rows: 0,
+        },
+    );
+    send_fe(&mut pipe, &frontend::FrontendView::Sync);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_OUT_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_DONE, b""))
+        .unwrap();
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 1\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            ..
+        }
+    ));
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"INSERT 0 1\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+        }
+        _ => panic!("expected CommitSite for pipelined INSERT after COPY TO STDOUT"),
+    }
+}
+
+#[test]
+fn multi_statement_simple_query_copy_resets_direction_between_statements() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("COPY items TO STDOUT; COPY items FROM STDIN; COPY items TO STDOUT;"),
+        },
+    );
+
+    // First statement: COPY TO STDOUT streams immediately.
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_OUT_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_DONE, b""))
+        .unwrap();
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 1\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::Current,
+            ..
+        }
+    ));
+
+    // Second statement: COPY FROM STDIN must not inherit stale CopyOut; buffers as AutocommitDml.
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_IN_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    send_fe(&mut pipe, &frontend::FrontendView::CopyDone);
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 2\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+
+    // Third statement: COPY TO STDOUT must still be buffered once AutocommitDml already opened.
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_OUT_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_DONE, b""))
+        .unwrap();
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 3\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+        }
+        _ => panic!("expected CommitSite for multi-statement simple query containing COPY IN"),
+    }
+}
+
+#[test]
+fn mid_copy_error_resets_copy_direction() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("COPY items TO STDOUT"),
+        },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COPY_OUT_RESPONSE, &[0, 0, 1, 0, 0]))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_ERROR_RESPONSE, b"C42P01\0\0"))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap();
+
+    // Next server-side COPY FROM file must buffer as AutocommitDml, not inherit stale CopyOut.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("COPY items FROM '/tmp/items.csv'"),
+        },
+    );
+    assert!(matches!(
+        pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COPY 1\0"))
+            .unwrap(),
+        BackendOutcome::Continue {
+            emit: FrameEmit::None,
+            ..
+        }
+    ));
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap()
+    {
+        BackendOutcome::CommitSite(event) => {
+            assert_eq!(event.site().kind, fault::SiteKind::AutocommitDml);
+        }
+        _ => panic!("expected CommitSite after mid-COPY ErrorResponse reset"),
+    }
+}
+
+#[test]
+fn function_call_preserves_unnamed_portal_handles_error_pipelines_and_rejects_unsynced() {
+    let mut pipe = ready_pipeline(limits_with_depth(8));
+    let fc = frontend::FrontendView::FunctionCall {
+        raw_payload: &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    };
+
+    // Enter explicit transaction and bind unnamed portal "".
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query { sql: wstr("BEGIN") },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"BEGIN\0"))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"T"))
+        .unwrap();
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Parse {
+            statement: wstr("s_named"),
+            sql: wstr("SELECT 42"),
+            param_count: 0,
+            raw_param_types: &[],
+        },
+    );
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Bind {
+            portal: wstr(""),
+            statement: wstr("s_named"),
+            raw_payload: &[],
+        },
+    );
+    send_fe(&mut pipe, &frontend::FrontendView::Flush);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_PARSE_COMPLETE, b""))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+        .unwrap();
+    send_fe(&mut pipe, &frontend::FrontendView::Sync);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"T"))
+        .unwrap();
+
+    // Re-bind unnamed portal after Sync, then run FunctionCall via ErrorResponse and happy path.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Bind {
+            portal: wstr(""),
+            statement: wstr("s_named"),
+            raw_payload: &[],
+        },
+    );
+    send_fe(&mut pipe, &frontend::FrontendView::Flush);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_BIND_COMPLETE, b""))
+        .unwrap();
+    assert!(pipe.catalog.portals.get("").is_some());
+
+    // Unsynced extended depth rejects FunctionCall.
+    let plan = pipe.plan_frontend(&fc);
+    let FrontendPlan::Injectable(inj) = plan else {
+        panic!("expected InjectablePlan::FunctionCall");
+    };
+    let err =
+        match pipe.commit_injectable(&fc, inj, StepOwnership::BrokerGranted, WaitProbe::Disarmed) {
+            Ok(_) => panic!("expected FunctionCall rejection during unsynced extended batch"),
+            Err(err) => err,
+        };
+    assert!(matches!(
+        err,
+        error::ProxyError::Wire(pgwire_core::error::WireError::InvalidProtocolState {
+            event: "FunctionCall",
+            ..
+        })
+    ));
+
+    // Close the extended batch with Sync, re-bind unnamed portal, then verify FunctionCall
+    // doesn't hide or clear it on ReadyForQuery('T') when pipelining two FunctionCalls.
+    send_fe(&mut pipe, &frontend::FrontendView::Sync);
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"T"))
+        .unwrap();
+    pipe.catalog.portals.insert(
+        "",
+        catalog::PreparedMeta {
+            fingerprint: trace::SqlFingerprint::from_sql("SELECT 42"),
+            tx_control: fault::TxControlSite::Regular,
+            effects: Vec::new(),
+        },
+    );
+
+    send_fe(&mut pipe, &fc);
+    send_fe(&mut pipe, &fc);
+    assert_eq!(pipe.session.pending_ready_for_queries(), 2);
+    assert_eq!(pipe.units.len(), 2);
+    assert!(pipe.catalog.resolve_portal("").is_some());
+
+    // First FunctionCall fails with ErrorResponse.
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_ERROR_RESPONSE, b"C42883\0\0"))
+        .unwrap();
+    match pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"E"))
+        .unwrap()
+    {
+        BackendOutcome::Continue {
+            disposition: Some(UnitDisposition::BrokerGranted(completion)),
+            ..
+        } => {
+            assert!(
+                completion
+                    .wire_signals
+                    .sqlstates()
+                    .contains(&sqlstate::SqlState::from_bytes(b"42883").unwrap())
+            );
+        }
+        _ => panic!("expected BrokerGranted completion for failed FunctionCall"),
+    }
+    assert!(pipe.catalog.portals.get("").is_some());
+
+    // Second pipelined FunctionCall completes.
+    let _ = pipe
+        .on_backend(&raw_frame(
+            backend::BE_FUNCTION_CALL_RESPONSE,
+            &[0, 0, 0, 4, 0, 0, 0, 1],
+        ))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"E"))
+        .unwrap();
+    assert!(pipe.catalog.portals.get("").is_some());
+    assert_eq!(pipe.units.len(), 0);
+}

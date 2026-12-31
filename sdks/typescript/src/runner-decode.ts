@@ -675,12 +675,38 @@ function parseDataExtras(
   };
 }
 
+function assertOutcomeExitCode(
+  command: RunnerCommand,
+  outcome: string,
+  passOutcome: string,
+  exec: ExecResult,
+): void {
+  if (outcome === passOutcome) {
+    if (exec.exitCode !== 0) {
+      throw protocolError(
+        command,
+        `outcome '${outcome}' expects exit code 0, got ${exec.exitCode}`,
+        exec,
+      );
+    }
+    return;
+  }
+  if (exec.exitCode === 0) {
+    throw protocolError(
+      command,
+      `outcome '${outcome}' expects non-zero exit code, got 0`,
+      exec,
+    );
+  }
+}
+
 export function parseExploreResult(exec: ExecResult): ExploreResult {
   const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "explore");
   if (outcome !== "all_passed" && outcome !== "failure_found") {
     throw protocolError("explore", `unexpected outcome '${outcome}'`, exec);
   }
   const typedOutcome: ExploreOutcome = outcome;
+  assertOutcomeExitCode("explore", typedOutcome, "all_passed", exec);
 
   const prunedBranches = optionalNonNegativeInt(data, "pruned_branches", "explore", exec);
   const divergedBranches = optionalNonNegativeInt(data, "diverged_branches", "explore", exec);
@@ -716,6 +742,7 @@ export function parseSweepResult(exec: ExecResult): SweepResult {
     throw protocolError("sweep", `unexpected outcome '${outcome}'`, exec);
   }
   const typedOutcome: SweepOutcome = outcome;
+  assertOutcomeExitCode("sweep", typedOutcome, "all_passed", exec);
 
   const reason = optionalString(data, "reason", "sweep", exec);
   const fault =
@@ -753,6 +780,7 @@ export function parseFuzzResult(exec: ExecResult): FuzzResult {
     throw protocolError("fuzz", `unexpected outcome '${outcome}'`, exec);
   }
   const typedOutcome: FuzzOutcome = outcome;
+  assertOutcomeExitCode("fuzz", typedOutcome, "all_passed", exec);
 
   const corpusSize = optionalNonNegativeInt(data, "corpus_size", "fuzz", exec);
   const runIndex = optionalNonNegativeInt(data, "run_index", "fuzz", exec);
@@ -790,6 +818,7 @@ export function parseShrinkResult(exec: ExecResult): ShrinkResult {
   if (outcome !== "reproduced" && outcome !== "not_reproduced") {
     throw protocolError("shrink", `unexpected outcome '${outcome}'`, exec);
   }
+  assertOutcomeExitCode("shrink", outcome, "reproduced", exec);
 
   const initialSize = requireNonNegativeInt(data, "initial_size", "shrink", exec);
   const evaluations = requireNonNegativeInt(data, "evaluations", "shrink", exec);
@@ -841,6 +870,7 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
   if (outcome !== "passed" && outcome !== "failed") {
     throw protocolError("replay", `unexpected outcome '${outcome}'`, exec);
   }
+  assertOutcomeExitCode("replay", outcome, "passed", exec);
 
   const observedSiteCount = requireNonNegativeInt(data, "observed_site_count", "replay", exec);
   const faultsFired = parseScheduledFaultArray(data.faults_fired, "faults_fired", "replay", exec);
@@ -850,14 +880,6 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
   const raw = freezeRawEnvelope(envelope, "replay", exec);
 
   if (outcome === "passed") {
-    if (exec.exitCode !== 0) {
-      throw protocolError(
-        "replay",
-        `outcome 'passed' expects exit code 0, got ${exec.exitCode}`,
-        exec,
-      );
-    }
-
     return {
       ok: true,
       exitCode: exec.exitCode,
@@ -873,9 +895,6 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
     };
   }
 
-  if (exec.exitCode === 0) {
-    throw protocolError("replay", "outcome 'failed' expects non-zero exit code, got 0", exec);
-  }
   const reason = data.reason;
   if (typeof reason !== "string") {
     throw protocolError("replay", "reason must be a string", exec);

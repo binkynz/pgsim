@@ -459,6 +459,7 @@ type ExploreOptions struct {
 	MaxSteps       int
 	Divergence     ExploreDivergence
 	AutoShrink     bool
+	Dir            string
 	Env            []string
 	ExtraArgs      []string
 }
@@ -508,6 +509,7 @@ type SweepOptions struct {
 	Sampling         SamplingStrategy
 	IncludeTxControl bool
 	AutoShrink       bool
+	Dir              string
 	Env              []string
 	ExtraArgs        []string
 }
@@ -553,6 +555,7 @@ type FuzzOptions struct {
 	MaxPreemptions *uint32
 	YieldBudget    int
 	AutoShrink     bool
+	Dir            string
 	Env            []string
 	ExtraArgs      []string
 }
@@ -594,6 +597,7 @@ type ShrinkOptions struct {
 	TraceOut    string
 	YieldBudget int
 	FaultPolicy FaultPolicy
+	Dir         string
 	Env         []string
 	ExtraArgs   []string
 }
@@ -630,6 +634,7 @@ type ReplayOptions struct {
 	TraceOut    string
 	Divergence  DivergenceMode
 	FaultPolicy FaultPolicy
+	Dir         string
 	Env         []string
 	ExtraArgs   []string
 }

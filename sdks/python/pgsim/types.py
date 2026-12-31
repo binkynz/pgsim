@@ -46,7 +46,7 @@ def _redact_kv_credentials(text: str) -> str:
     i = 0
     n = len(text)
     while i < n:
-        at_boundary = i == 0 or text[i - 1] in " \t\r\n?&;,"
+        at_boundary = i == 0 or text[i - 1] in " \t\r\n?&;,([{\"'"
         if at_boundary:
             matched_key: str | None = None
             lower_slice = text[i : i + 12].lower()
@@ -78,7 +78,7 @@ def _redact_kv_credentials(text: str) -> str:
                         i += 1
                     out.append(f"{quote_char}***{quote_char}")
                 else:
-                    while i < n and text[i] not in " \t\r\n&;":
+                    while i < n and text[i] not in " \t\r\n&;,)]}\"'":
                         i += 1
                     out.append("***")
                 continue
@@ -94,64 +94,127 @@ def _redact_url_userinfo(segment: str) -> str:
     return f"{user}:***"
 
 
+def _redact_query_suffix(suffix: str) -> str:
+    q_idx = suffix.find("?")
+    if q_idx == -1:
+        return suffix
+    before_query = suffix[: q_idx + 1]
+    after_qmark = suffix[q_idx + 1 :]
+    if "#" in after_qmark:
+        query_part, frag_part = after_qmark.split("#", 1)
+        return f"{before_query}{_redact_query_credentials(query_part)}#{frag_part}"
+    return f"{before_query}{_redact_query_credentials(after_qmark)}"
+
+
+def _first_delim_index(text: str, delims: str = "/?#") -> int:
+    end = len(text)
+    for sep in delims:
+        idx = text.find(sep)
+        if idx != -1 and idx < end:
+            end = idx
+    return end
+
+
+def _is_host_port_like(segment: str) -> bool:
+    if segment.startswith("["):
+        close_idx = segment.find("]")
+        if close_idx == -1:
+            return False
+        rest = segment[close_idx + 1 :]
+        if not rest:
+            return True
+        return rest.startswith(":") and len(rest) > 1 and rest[1:].isascii() and rest[1:].isdigit()
+    if ":" not in segment:
+        return False
+    host, port = segment.rsplit(":", 1)
+    return bool(host) and bool(port) and port.isascii() and port.isdigit()
+
+
+def _after_looks_like_host_target(after: str) -> bool:
+    delim = _first_delim_index(after)
+    auth = after[:delim]
+    return _is_host_port_like(auth) or (delim < len(after) and after[delim] == "/")
+
+
+def _should_skip_userinfo_candidate(rest: str, at_pos: int) -> bool:
+    before = rest[:at_pos]
+    after = rest[at_pos + 1 :]
+    if _after_looks_like_host_target(after):
+        return False
+
+    search_end = len(before)
+    while True:
+        prev_at = before.rfind("@", 0, search_end)
+        if prev_at == -1:
+            break
+        search_end = prev_at
+        if ":" not in rest[:prev_at]:
+            continue
+        between = rest[prev_at + 1 : at_pos]
+        q_pos = between.find("?")
+        h_pos = between.find("#")
+        if q_pos != -1 and (h_pos == -1 or q_pos < h_pos) and "=" in between[q_pos + 1 :]:
+            return True
+        if h_pos != -1:
+            before_hash = between[:h_pos]
+            if "/" in before_hash or _is_host_port_like(before_hash):
+                return True
+    return False
+
+
+def _find_userinfo_at_pos(rest: str) -> int | None:
+    authority_end = _first_delim_index(rest)
+    authority = rest[:authority_end]
+    suffix = rest[authority_end:]
+    if "@" in authority and "@" not in suffix:
+        at_idx = authority.rfind("@")
+        if ":" in authority[:at_idx]:
+            return at_idx
+
+    search_end = len(rest)
+    while True:
+        at_pos = rest.rfind("@", 0, search_end)
+        if at_pos == -1:
+            return None
+        search_end = at_pos
+        if ":" not in rest[:at_pos]:
+            continue
+        if _should_skip_userinfo_candidate(rest, at_pos):
+            continue
+        return at_pos
+
+
+def _redact_schemeless_token(token: str) -> str:
+    at_pos = _find_userinfo_at_pos(token)
+    if at_pos is None:
+        return token
+    userinfo = token[:at_pos]
+    after_at = _redact_query_suffix(token[at_pos + 1 :])
+    return f"{_redact_url_userinfo(userinfo)}@{after_at}"
+
+
 def _redact_url_credentials(url: str) -> str:
     """Redact passwords from PostgreSQL URLs, malformed URLs, or libpq conninfo strings."""
     if "://" in url:
         scheme, rest = url.split("://", 1)
-        if "#" in rest:
-            before_frag, frag = rest.split("#", 1)
-            fragment_suffix = f"#{frag}"
-        else:
-            before_frag, fragment_suffix = rest, ""
-
-        auth_end = len(before_frag)
-        for sep in ("/", "?"):
-            idx = before_frag.find(sep)
-            if idx != -1 and idx < auth_end:
-                auth_end = idx
-        normal_auth = before_frag[:auth_end]
-        if "@" in normal_auth:
-            userinfo, host_port = normal_auth.rsplit("@", 1)
-            rest_after_auth = before_frag[auth_end:]
-            if "?" in rest_after_auth:
-                path_part, query_part = rest_after_auth.split("?", 1)
-                rest_after_auth = f"{path_part}?{_redact_query_credentials(query_part)}"
-            return (
-                f"{scheme}://{_redact_url_userinfo(userinfo)}@{host_port}"
-                f"{rest_after_auth}{fragment_suffix}"
-            )
-
-        # Malformed URL with unencoded '/' or '?' inside userinfo before the last '@'.
-        if "@" in before_frag:
-            userinfo, after_at = before_frag.rsplit("@", 1)
-            if "?" in after_at:
-                path_part, query_part = after_at.split("?", 1)
-                after_at = f"{path_part}?{_redact_query_credentials(query_part)}"
-            return f"{scheme}://{_redact_url_userinfo(userinfo)}@{after_at}{fragment_suffix}"
-
-        if "?" in before_frag:
-            path_part, query_part = before_frag.split("?", 1)
-            before_frag = f"{path_part}?{_redact_query_credentials(query_part)}"
-        return f"{scheme}://{before_frag}{fragment_suffix}"
+        at_pos = _find_userinfo_at_pos(rest)
+        if at_pos is not None:
+            userinfo = rest[:at_pos]
+            after_at = _redact_query_suffix(rest[at_pos + 1 :])
+            return f"{scheme}://{_redact_url_userinfo(userinfo)}@{after_at}"
+        return f"{scheme}://{_redact_query_suffix(rest)}"
 
     # Missing '://': redact libpq key=value passwords first, then any user:pass@host token.
     redacted = _redact_kv_credentials(url)
     if "@" not in redacted or ":" not in redacted:
         return redacted
 
-    if "=" not in redacted:
-        before_at, after_at = redacted.rsplit("@", 1)
-        if ":" in before_at:
-            return f"{_redact_url_userinfo(before_at)}@{after_at}"
-        return redacted
+    if not any(ch.isspace() for ch in redacted):
+        return _redact_schemeless_token(redacted)
 
     parts = re.split(r"(\s+)", redacted)
     for idx in range(0, len(parts), 2):
-        token = parts[idx]
-        if "@" in token:
-            before_at, after_at = token.rsplit("@", 1)
-            if ":" in before_at:
-                parts[idx] = f"{_redact_url_userinfo(before_at)}@{after_at}"
+        parts[idx] = _redact_schemeless_token(parts[idx])
     return "".join(parts)
 
 __all__ = [

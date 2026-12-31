@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import time
 from collections.abc import Sequence
 from types import TracebackType
@@ -20,6 +21,14 @@ from ._protocol import (
     ReadyEvent,
     SidecarEvent,
     parse_sidecar_event_line,
+)
+from ._runner_exec import (
+    _PROCESS_GROUP_POLL_INTERVAL_SECONDS,
+    _is_process_group_alive,
+    _register_process_group,
+    _signal_pgid,
+    _signal_process_group,
+    _unregister_process_group,
 )
 from ._sidecar_common import (
     SidecarConfig,
@@ -65,36 +74,70 @@ async def _reap_async_process(
     graceful: bool,
     shutdown_deadline: float,
 ) -> None:
-    if proc.returncode is not None:
-        return
-    exited = False
-    if graceful:
-        remaining = max(0.0, shutdown_deadline - time.monotonic())
-        if remaining > 0:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=remaining)
-                exited = True
-            except asyncio.TimeoutError:
-                pass
-    if not exited:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
+    pgid = getattr(proc, "pid", 0)
+    try:
+        if graceful and proc.returncode is None:
+            remaining = max(0.0, shutdown_deadline - time.monotonic())
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+
+        if os.name == "posix" and pgid > 0:
+            if _is_process_group_alive(pgid):
+                if not _signal_pgid(pgid, signal.SIGTERM) and proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                term_deadline = time.monotonic() + DEFAULT_TERMINATE_GRACE_SECONDS
+                while _is_process_group_alive(pgid):
+                    if proc.returncode is None:
+                        try:
+                            await asyncio.wait_for(
+                                proc.wait(),
+                                timeout=min(
+                                    _PROCESS_GROUP_POLL_INTERVAL_SECONDS,
+                                    max(0.001, term_deadline - time.monotonic()),
+                                ),
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(
+                            min(
+                                _PROCESS_GROUP_POLL_INTERVAL_SECONDS,
+                                max(0.0, term_deadline - time.monotonic()),
+                            )
+                        )
+                    if time.monotonic() >= term_deadline:
+                        break
+                if _is_process_group_alive(pgid):
+                    if not _signal_pgid(pgid, signal.SIGKILL) and proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+            if proc.returncode is None:
+                await proc.wait()
+            return
+
+        if proc.returncode is not None:
+            return
+        _signal_process_group(proc, signal.SIGTERM)
         try:
             await asyncio.wait_for(
                 proc.wait(),
                 timeout=DEFAULT_TERMINATE_GRACE_SECONDS,
             )
-            exited = True
+            return
         except asyncio.TimeoutError:
             pass
-    if not exited:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+        _signal_process_group(proc, signal.SIGKILL)
         await proc.wait()
+    finally:
+        _unregister_process_group(pgid)
 
 
 class AsyncProxySidecar(_BaseProxySidecar):
@@ -138,16 +181,20 @@ class AsyncProxySidecar(_BaseProxySidecar):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=DEFAULT_MAX_LINE_BYTES + 2,
+                start_new_session=(os.name == "posix"),
             )
+            _register_process_group(getattr(proc, "pid", 0))
         except OSError as exc:
             raise SidecarStartupError(f"failed to spawn pgsim proxy: {exc}") from exc
 
         stdout_pipe = proc.stdout
         stderr_pipe = proc.stderr
         if stdout_pipe is None or stderr_pipe is None:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
+            await _reap_async_process(
+                proc,
+                graceful=False,
+                shutdown_deadline=time.monotonic() + config.shutdown_timeout,
+            )
             raise SidecarStartupError("pgsim proxy subprocess did not expose stdout/stderr pipes")
 
         loop = asyncio.get_running_loop()

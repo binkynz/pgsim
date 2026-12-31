@@ -57,6 +57,7 @@ impl<'a> ScenarioShrink<'a> {
         Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
         InvFut: Future<Output = check::CheckResult> + Send,
     {
+        super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
         let upstream = self.scenario.config.proxy.upstream.clone();
@@ -417,5 +418,32 @@ mod tests {
         assert_eq!(outcome.minimal().workers(), &BTreeSet::from([w1]));
         assert!(outcome.minimal().faults().is_empty());
         assert_eq!(outcome.trace(), Some(&sample_trace));
+    }
+
+    #[tokio::test]
+    async fn scenario_shrink_rejects_unknown_workers_before_setup_sql() {
+        let scenario = super::super::Scenario::connect("postgres://postgres@127.0.0.1:1/postgres")
+            .unwrap()
+            .setup_sql("CREATE TABLE should_not_run (id int);")
+            .worker_at(1u32, |_| async { Ok(()) })
+            .unwrap();
+        let recorded = trace::Trace::new(
+            ids::Seed(7),
+            policy::ExplorationMode::Scripted,
+            vec![ids::WorkerId(1), ids::WorkerId(2)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let err = scenario
+            .shrink(&recorded)
+            .check(|_| async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            error::SimError::Core(core_error::CoreError::UnknownWorker(ids::WorkerId(2)))
+        ));
     }
 }

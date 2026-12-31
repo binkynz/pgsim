@@ -5,7 +5,6 @@ import {
   parseCheckpointLabel,
   parseChoiceDomain,
   parseHostPort,
-  parsePostgresEndpoint,
   parseWorkerId,
   workerApplicationName,
 } from "./types.ts";
@@ -133,7 +132,7 @@ export class Worker {
       throw new ParseError("Worker has no proxy endpoint configured", "proxyEndpoint");
     }
 
-    const parsed = typeof baseUrl === "string" ? parsePostgresEndpoint(baseUrl) : baseUrl;
+    const parsed = resolveUpstreamEndpoint(baseUrl, "baseUrl");
     return formatPostgresEndpoint(
       rewritePostgresEndpoint(parsed, this.proxyEndpoint, this.applicationName),
     );

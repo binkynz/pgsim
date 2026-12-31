@@ -6,7 +6,7 @@ use std::{
     path::PathBuf, pin::Pin, sync::Arc, time::Duration,
 };
 
-use pgsim_core::{fault, ids, policy::pct, trace};
+use pgsim_core::{error as core_error, fault, ids, policy::pct, trace};
 use pgsim_proxy::{
     config as proxy_config,
     pg_control::{self, ControlBackend as _},
@@ -447,6 +447,27 @@ impl Scenario<Ready> {
 
         Ok(outcome)
     }
+}
+
+/// Validates that every worker ID recorded in a trace is registered on a [`Scenario`].
+///
+/// # Errors
+///
+/// Returns [`error::SimError::Core`] with [`core_error::CoreError::UnknownWorker`] for the first
+/// missing worker ID.
+pub(super) fn validate_replay_workers(
+    recorded: &[ids::WorkerId],
+    registered: &[(ids::WorkerId, SharedWorkerFactory)],
+) -> Result<(), error::SimError> {
+    let available: BTreeSet<ids::WorkerId> = registered.iter().map(|(id, _)| *id).collect();
+
+    if let Some(&missing) = recorded.iter().find(|id| !available.contains(id)) {
+        return Err(error::SimError::Core(core_error::CoreError::UnknownWorker(
+            missing,
+        )));
+    }
+
+    Ok(())
 }
 
 /// Whether automatic delta-debugging shrinking runs after a failure.

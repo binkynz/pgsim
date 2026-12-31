@@ -21,6 +21,14 @@ import {
   shrink,
   sweep,
 } from "../src/index.ts";
+import type {
+  ExploreOutcome,
+  FuzzOutcome,
+  NonEmptyCommand,
+  ShrinkOutcome,
+  SqlFingerprint,
+  SweepOutcome,
+} from "../src/index.ts";
 import {
   buildExploreArgs,
   buildFuzzArgs,
@@ -28,7 +36,14 @@ import {
   buildShrinkArgs,
   buildSweepArgs,
 } from "../src/runner-args.ts";
-import { parseEnvelope, parseReplayResult } from "../src/runner-decode.ts";
+import {
+  parseEnvelope,
+  parseExploreResult,
+  parseFuzzResult,
+  parseReplayResult,
+  parseShrinkResult,
+  parseSweepResult,
+} from "../src/runner-decode.ts";
 import { redactUrlCredentials } from "../src/url.ts";
 import {
   CLI_SCHEMA_VERSION,
@@ -2674,6 +2689,411 @@ process.stdout.write(JSON.stringify({
         }
       }
     }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("slice 3: leading-dash tracePath guard, exitCode/outcome checks, Worker endpoint validation, and re-exports", () => {
+  // Compile-time check for newly re-exported types from src/index.ts.
+  const _eo: ExploreOutcome = "all_passed";
+  const _so: SweepOutcome = "baseline_failed";
+  const _fo: FuzzOutcome = "failure_found";
+  const _sho: ShrinkOutcome = "not_reproduced";
+  let _fp: SqlFingerprint | undefined;
+  let _cmd: NonEmptyCommand | undefined;
+  assert.equal(_eo, "all_passed");
+  assert.equal(_so, "baseline_failed");
+  assert.equal(_fo, "failure_found");
+  assert.equal(_sho, "not_reproduced");
+  assert.equal(_fp, undefined);
+  assert.equal(_cmd, undefined);
+
+  // Leading-dash tracePath guarded to './<path>' in shrink and replay arg builders.
+  const upstream = "postgres://postgres@127.0.0.1:5432/db";
+  const shrinkArgs = buildShrinkArgs("-odd.trace", ["app"], { upstream });
+  assert.equal(shrinkArgs[1], "./-odd.trace");
+  const replayArgs = buildReplayArgs("-odd.trace", ["app"], { upstream });
+  assert.equal(replayArgs[1], "./-odd.trace");
+  const normalArgs = buildReplayArgs("dir/ok.trace", ["app"], { upstream });
+  assert.equal(normalArgs[1], "dir/ok.trace");
+
+  // Contradictory (exitCode, outcome) rejected across all 5 verbs.
+  const mkExec = (exitCode: number, payload: unknown) => ({
+    exitCode,
+    stdout: JSON.stringify(payload),
+    stderr: "",
+  });
+  assert.throws(
+    () =>
+      parseExploreResult(
+        mkExec(1, {
+          schema_version: 1,
+          command: "explore",
+          outcome: "all_passed",
+          duration_ms: 1,
+          data: { runs_executed: 1, choices: [], observed_site_count: 0, deadlocks: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseExploreResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "explore",
+          outcome: "failure_found",
+          duration_ms: 1,
+          data: { runs_executed: 1, choices: [], observed_site_count: 0, deadlocks: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseSweepResult(
+        mkExec(1, {
+          schema_version: 1,
+          command: "sweep",
+          outcome: "all_passed",
+          duration_ms: 1,
+          data: { faults_tested: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseSweepResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "sweep",
+          outcome: "baseline_failed",
+          duration_ms: 1,
+          data: { faults_tested: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseSweepResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "sweep",
+          outcome: "failure_found",
+          duration_ms: 1,
+          data: { faults_tested: 1, observed_site_count: 0, faults_fired: [], deadlocks: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseFuzzResult(
+        mkExec(1, {
+          schema_version: 1,
+          command: "fuzz",
+          outcome: "all_passed",
+          duration_ms: 1,
+          data: { runs_executed: 1, runs_attempted: 1, coverage_features: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], choices: [] },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseFuzzResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "fuzz",
+          outcome: "failure_found",
+          duration_ms: 1,
+          data: { runs_executed: 1, runs_attempted: 1, coverage_features: 0, observed_site_count: 0, faults_fired: [], deadlocks: [], choices: [] },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseShrinkResult(
+        mkExec(1, {
+          schema_version: 1,
+          command: "shrink",
+          outcome: "reproduced",
+          duration_ms: 1,
+          data: { initial_size: 1, final_size: 1, evaluations: 1, workers: [], faults: [], preemptions: [], choices: [] },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseShrinkResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "shrink",
+          outcome: "not_reproduced",
+          duration_ms: 1,
+          data: { initial_size: 1, evaluations: 1 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseReplayResult(
+        mkExec(1, {
+          schema_version: 1,
+          command: "replay",
+          outcome: "passed",
+          duration_ms: 1,
+          data: { observed_site_count: 0, faults_fired: [], deadlocks: [], choices: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+  assert.throws(
+    () =>
+      parseReplayResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "replay",
+          outcome: "failed",
+          duration_ms: 1,
+          data: { reason: "boom", observed_site_count: 0, faults_fired: [], deadlocks: [], choices: [], coverage_features: 0 },
+        }),
+      ),
+    SidecarError,
+  );
+
+  // Worker.connectionUrl validates PostgresEndpoint objects instead of skipping validation.
+  const worker = new Worker(1, {} as ControlRpcClient, { proxyAddr: "127.0.0.1:6432" });
+  const validEp = parsePostgresEndpoint("postgres://postgres@127.0.0.1:5432/app");
+  assert.equal(
+    worker.connectionUrl(validEp),
+    "postgres://postgres@127.0.0.1:6432/app?application_name=pgsim:1",
+  );
+  assert.throws(
+    () =>
+      worker.connectionUrl({
+        ...validEp,
+        scheme: "http" as unknown as "postgres",
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      worker.connectionUrl({
+        ...validEp,
+        hostPort: { host: "", port: 5432 } as unknown as typeof validEp.hostPort,
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      worker.connectionUrl({
+        ...validEp,
+        hostPort: { host: "127.0.0.1", port: 70000 } as unknown as typeof validEp.hostPort,
+      }),
+    ParseError,
+  );
+});
+
+test("sidecar forced shutdown isolates POSIX process group and escalates SIGTERM to SIGKILL", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-sidecar-pg-"));
+  const pidFile = path.join(tmpDir, "gc.pid");
+  const script = path.join(tmpDir, "stubborn_sidecar.sh");
+
+  const rpcServer = net.createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const nl = buf.indexOf("\n");
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        const req = JSON.parse(line) as { op?: string };
+        if (req.op === "hello") {
+          socket.write(
+            JSON.stringify({
+              status: "hello",
+              protocol_version: 1,
+              pgsim_version: "0.1.0-dev",
+              capabilities: [],
+            }) + "\n",
+          );
+        } else {
+          socket.write(JSON.stringify({ status: "ok" }) + "\n");
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => rpcServer.listen(0, "127.0.0.1", resolve));
+  const rpcAddrObj = rpcServer.address();
+  assert(rpcAddrObj !== null && typeof rpcAddrObj === "object");
+  const rpcAddr = `127.0.0.1:${rpcAddrObj.port}`;
+
+  fs.writeFileSync(
+    script,
+    `#!/bin/sh
+trap '' TERM
+(trap '' TERM; sleep 30) &
+echo "$!" > "${pidFile}"
+printf '{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"${rpcAddr}"}\\n'
+while true; do sleep 1; done
+`,
+    { mode: 0o755 },
+  );
+
+  let gcPid: number | undefined;
+  try {
+    const sidecar = await ProxySidecar.start("postgres://postgres@127.0.0.1:5432/db", {
+      binary: script,
+      startupTimeoutMs: 5_000,
+      shutdownTimeoutMs: 100,
+    });
+    gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+    assert(Number.isInteger(gcPid) && gcPid > 0);
+    await sidecar.close();
+
+    const deadline = Date.now() + 2_000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(gcPid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(alive, false, `grandchild pid ${gcPid} survived sidecar process-group shutdown`);
+  } finally {
+    if (gcPid !== undefined && gcPid > 0) {
+      try {
+        process.kill(gcPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    rpcServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("redactUrlCredentials handles #, @, query @, and parens/commas without leaks", async () => {
+  const { redactUrlCredentials } = await import("../src/url.ts");
+  assert.equal(
+    redactUrlCredentials("postgres://alice:pa#ss@127.0.0.1:5432/db"),
+    "postgres://alice:***@127.0.0.1:5432/db",
+  );
+  assert.equal(
+    redactUrlCredentials("postgres://alice:p@ss#word@127.0.0.1:5432/db"),
+    "postgres://alice:***@127.0.0.1:5432/db",
+  );
+  assert.equal(
+    redactUrlCredentials("postgres://alice:pa#ss@127.0.0.1:5432/db?email=a@b"),
+    "postgres://alice:***@127.0.0.1:5432/db?email=a@b",
+  );
+  assert.equal(
+    redactUrlCredentials("alice:p#ss@127.0.0.1:5432/db"),
+    "alice:***@127.0.0.1:5432/db",
+  );
+  assert.equal(
+    redactUrlCredentials("(password=s3cr3t)"),
+    "(password=***)",
+  );
+  assert.equal(
+    redactUrlCredentials("password=s3cr3t,host=127.0.0.1"),
+    "password=***,host=127.0.0.1",
+  );
+});
+
+test("sidecar kills surviving grandchild when leader exits before close", { skip: process.platform === "win32" }, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-pgid-exit-"));
+  const pidFile = path.join(tmpDir, "gc.pid");
+  const script = path.join(tmpDir, "exiting_sidecar.sh");
+
+  const rpcServer = net.createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as { op?: string };
+        if (req.op === "hello") {
+          socket.write(
+            JSON.stringify({
+              status: "hello",
+              protocol_version: 1,
+              pgsim_version: "0.1.0-dev",
+              capabilities: [],
+            }) + "\n",
+          );
+        } else {
+          socket.write(JSON.stringify({ status: "ok" }) + "\n");
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => rpcServer.listen(0, "127.0.0.1", resolve));
+  const rpcAddrObj = rpcServer.address();
+  assert(rpcAddrObj !== null && typeof rpcAddrObj === "object");
+  const rpcAddr = `127.0.0.1:${rpcAddrObj.port}`;
+
+  fs.writeFileSync(
+    script,
+    `#!/bin/sh
+(trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 &
+echo "$!" > "${pidFile}"
+printf '{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"${rpcAddr}"}\\n'
+sleep 0.1
+exit 0
+`,
+    { mode: 0o755 },
+  );
+
+  let gcPid: number | undefined;
+  try {
+    const sidecar = await ProxySidecar.start("postgres://postgres@127.0.0.1:5432/db", {
+      binary: script,
+      startupTimeoutMs: 5_000,
+      shutdownTimeoutMs: 1_000,
+    });
+    gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+    assert(Number.isInteger(gcPid) && gcPid > 0);
+    await new Promise((r) => setTimeout(r, 200));
+    await sidecar.close();
+
+    const deadline = Date.now() + 3_000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(gcPid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(alive, false, `grandchild pid ${gcPid} survived leader exit before close`);
+  } finally {
+    if (gcPid !== undefined && gcPid > 0) {
+      try {
+        process.kill(gcPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    rpcServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

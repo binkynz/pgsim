@@ -254,6 +254,10 @@ export function buildFuzzArgs(
   return args;
 }
 
+function positionalTracePathArg(tracePath: string): string {
+  return tracePath.startsWith("-") ? `./${tracePath}` : tracePath;
+}
+
 export function buildShrinkArgs(
   tracePath: string,
   command: NonEmptyCommand | readonly string[],
@@ -262,7 +266,7 @@ export function buildShrinkArgs(
   const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
   const parsedCommand = parseNonEmptyCommand(command);
   const upstreamUrl = parseCommonOptions(options);
-  const args: string[] = ["shrink", validatedTracePath];
+  const args: string[] = ["shrink", positionalTracePathArg(validatedTracePath)];
 
   if (options.yieldBudget !== undefined) {
     pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
@@ -285,7 +289,7 @@ export function buildReplayArgs(
   const validatedTracePath = parseNonEmptyPath(tracePath, "tracePath");
   const parsedCommand = parseNonEmptyCommand(command);
   const upstreamUrl = parseCommonOptions(options);
-  const args: string[] = ["replay", validatedTracePath];
+  const args: string[] = ["replay", positionalTracePathArg(validatedTracePath)];
 
   if (options.divergence !== undefined) {
     args.push("--divergence", parseReplayDivergence(options.divergence));

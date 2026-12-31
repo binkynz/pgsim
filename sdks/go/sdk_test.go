@@ -3456,7 +3456,7 @@ wait
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, _, _, err := runCLICommand(ctx, "explore", script, []string{}, nil)
+			_, _, _, err := runCLICommand(ctx, "explore", script, "", []string{}, nil)
 			done <- err
 		}()
 
@@ -3511,6 +3511,197 @@ wait
 			if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", grandchildPID)); statErr == nil {
 				t.Fatalf("grandchild pid %d still alive after process-group cancel", grandchildPID)
 			}
+		}
+	})
+
+	t.Run("runner_leading_dash_trace_path_guarded", func(t *testing.T) {
+		const upstream = "postgres://postgres@127.0.0.1:5432/db"
+		shrinkArgs, err := buildShrinkArgs("-weird.trace", []string{"app"}, ShrinkOptions{Upstream: upstream})
+		if err != nil {
+			t.Fatalf("buildShrinkArgs: %v", err)
+		}
+		if shrinkArgs[1] != "./-weird.trace" {
+			t.Fatalf("shrink trace arg = %q, want %q", shrinkArgs[1], "./-weird.trace")
+		}
+		replayArgs, err := buildReplayArgs("-weird.trace", []string{"app"}, ReplayOptions{Upstream: upstream})
+		if err != nil {
+			t.Fatalf("buildReplayArgs: %v", err)
+		}
+		if replayArgs[1] != "./-weird.trace" {
+			t.Fatalf("replay trace arg = %q, want %q", replayArgs[1], "./-weird.trace")
+		}
+		normalArgs, err := buildReplayArgs("sub/ok.trace", []string{"app"}, ReplayOptions{Upstream: upstream})
+		if err != nil {
+			t.Fatalf("buildReplayArgs normal: %v", err)
+		}
+		if normalArgs[1] != "sub/ok.trace" {
+			t.Fatalf("normal replay trace arg = %q, want %q", normalArgs[1], "sub/ok.trace")
+		}
+	})
+
+	t.Run("runner_dir_forwarded_to_subprocess", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test")
+		}
+		dir := t.TempDir()
+		workDir := filepath.Join(dir, "work")
+		if err := os.Mkdir(workDir, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		pwdFile := filepath.Join(dir, "pwd.txt")
+		script := filepath.Join(dir, "fake_cli.sh")
+		body := fmt.Sprintf(`#!/bin/sh
+pwd > "%s"
+case "$1" in
+  explore) echo '{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}' ;;
+  sweep)   echo '{"schema_version":1,"command":"sweep","outcome":"all_passed","duration_ms":1,"data":{"faults_tested":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}}' ;;
+  fuzz)    echo '{"schema_version":1,"command":"fuzz","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"runs_attempted":1,"coverage_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}' ;;
+  shrink)  echo '{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":1,"data":{"initial_size":1,"final_size":1,"evaluations":1,"workers":[],"faults":[],"preemptions":[],"choices":[]}}' ;;
+  replay)  echo '{"schema_version":1,"command":"replay","outcome":"passed","duration_ms":1,"data":{"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}}' ;;
+esac
+`, pwdFile)
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		resolvedWorkDir, err := filepath.EvalSymlinks(workDir)
+		if err != nil {
+			resolvedWorkDir = workDir
+		}
+		checkPwd := func(name string) {
+			t.Helper()
+			gotBytes, err := os.ReadFile(pwdFile)
+			if err != nil {
+				t.Fatalf("%s: ReadFile pwd: %v", name, err)
+			}
+			got := strings.TrimSpace(string(gotBytes))
+			if resolvedGot, err := filepath.EvalSymlinks(got); err == nil {
+				got = resolvedGot
+			}
+			if got != resolvedWorkDir {
+				t.Fatalf("%s: cmd.Dir = %q, want %q", name, got, resolvedWorkDir)
+			}
+		}
+		const upstream = "postgres://postgres@127.0.0.1:5432/db"
+		if _, err := Explore(context.Background(), []string{"app"}, ExploreOptions{Upstream: upstream, Binary: script, Dir: workDir}); err != nil {
+			t.Fatalf("Explore: %v", err)
+		}
+		checkPwd("explore")
+		if _, err := Sweep(context.Background(), []string{"app"}, SweepOptions{Upstream: upstream, Binary: script, Dir: workDir}); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		checkPwd("sweep")
+		if _, err := Fuzz(context.Background(), []string{"app"}, FuzzOptions{Upstream: upstream, Binary: script, Dir: workDir}); err != nil {
+			t.Fatalf("Fuzz: %v", err)
+		}
+		checkPwd("fuzz")
+		if _, err := Shrink(context.Background(), "t.trace", []string{"app"}, ShrinkOptions{Upstream: upstream, Binary: script, Dir: workDir}); err != nil {
+			t.Fatalf("Shrink: %v", err)
+		}
+		checkPwd("shrink")
+		if _, err := Replay(context.Background(), "t.trace", []string{"app"}, ReplayOptions{Upstream: upstream, Binary: script, Dir: workDir}); err != nil {
+			t.Fatalf("Replay: %v", err)
+		}
+		checkPwd("replay")
+	})
+
+	t.Run("check_cli_envelope_returns_protocol_version_error", func(t *testing.T) {
+		raw := []byte(`{"schema_version":99,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{}}`)
+		_, err := parseExploreResult(raw, nil, 0)
+		var protoErr *ProtocolVersionError
+		if !errors.As(err, &protoErr) {
+			t.Fatalf("expected wrapped *ProtocolVersionError, got %T: %v", err, err)
+		}
+		if protoErr.ServerVersion != 99 || protoErr.ExpectedVersion != CLISchemaVersion {
+			t.Fatalf("unexpected ProtocolVersionError: %+v", protoErr)
+		}
+	})
+
+	t.Run("sidecar_connection_url_rejected_after_close", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test")
+		}
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			return map[string]any{"status": "ok"}
+		})
+		defer srv.close()
+
+		dir := t.TempDir()
+		script := filepath.Join(dir, "mock_sidecar.sh")
+		body := fmt.Sprintf(`#!/bin/sh
+printf '{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"%s"}\n'
+sleep 5
+`, srv.addr().String())
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		sc, err := StartSidecar(
+			context.Background(),
+			"postgres://postgres@127.0.0.1:5432/db",
+			WithBinary(script),
+			WithStartupTimeout(5*time.Second),
+			WithShutdownTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		base := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db")
+		if got := sc.ConnectionURL(base, "pgsim:1"); !strings.Contains(got.String(), "127.0.0.1:54321") {
+			t.Fatalf("ConnectionURL before Close = %q, want proxy endpoint", got)
+		}
+		_ = sc.Close()
+		if _, err := sc.Worker(context.Background(), 1); !errors.Is(err, ErrSidecarClosed) {
+			t.Fatalf("Worker after Close err = %v, want ErrSidecarClosed", err)
+		}
+	})
+
+	t.Run("runner_decode_rejects_contradictory_exit_code_and_outcome", func(t *testing.T) {
+		explorePass := []byte(`{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`)
+		exploreFail := []byte(`{"schema_version":1,"command":"explore","outcome":"failure_found","duration_ms":1,"data":{"runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`)
+		if _, err := parseExploreResult(explorePass, nil, 1); err == nil {
+			t.Fatal("expected explore all_passed with exit 1 to fail")
+		}
+		if _, err := parseExploreResult(exploreFail, nil, 0); err == nil {
+			t.Fatal("expected explore failure_found with exit 0 to fail")
+		}
+
+		sweepPass := []byte(`{"schema_version":1,"command":"sweep","outcome":"all_passed","duration_ms":1,"data":{"faults_tested":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`)
+		sweepBaseFail := []byte(`{"schema_version":1,"command":"sweep","outcome":"baseline_failed","duration_ms":1,"data":{"faults_tested":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`)
+		sweepFail := []byte(`{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"data":{"faults_tested":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`)
+		if _, err := parseSweepResult(sweepPass, nil, 1); err == nil {
+			t.Fatal("expected sweep all_passed with exit 1 to fail")
+		}
+		if _, err := parseSweepResult(sweepBaseFail, nil, 0); err == nil {
+			t.Fatal("expected sweep baseline_failed with exit 0 to fail")
+		}
+		if _, err := parseSweepResult(sweepFail, nil, 0); err == nil {
+			t.Fatal("expected sweep failure_found with exit 0 to fail")
+		}
+
+		fuzzPass := []byte(`{"schema_version":1,"command":"fuzz","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"runs_attempted":1,"coverage_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`)
+		fuzzFail := []byte(`{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"data":{"runs_executed":1,"runs_attempted":1,"coverage_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`)
+		if _, err := parseFuzzResult(fuzzPass, nil, 1); err == nil {
+			t.Fatal("expected fuzz all_passed with exit 1 to fail")
+		}
+		if _, err := parseFuzzResult(fuzzFail, nil, 0); err == nil {
+			t.Fatal("expected fuzz failure_found with exit 0 to fail")
+		}
+
+		shrinkRepro := []byte(`{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":1,"data":{"initial_size":1,"final_size":1,"evaluations":1,"workers":[],"faults":[],"preemptions":[],"choices":[]}}`)
+		shrinkNotRepro := []byte(`{"schema_version":1,"command":"shrink","outcome":"not_reproduced","duration_ms":1,"data":{"initial_size":1,"evaluations":1}}`)
+		if _, err := parseShrinkResult(shrinkRepro, nil, 1); err == nil {
+			t.Fatal("expected shrink reproduced with exit 1 to fail")
+		}
+		if _, err := parseShrinkResult(shrinkNotRepro, nil, 0); err == nil {
+			t.Fatal("expected shrink not_reproduced with exit 0 to fail")
+		}
+
+		replayPass := []byte(`{"schema_version":1,"command":"replay","outcome":"passed","duration_ms":1,"data":{"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}}`)
+		replayFail := []byte(`{"schema_version":1,"command":"replay","outcome":"failed","duration_ms":1,"data":{"reason":"boom","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}}`)
+		if _, err := parseReplayResult(replayPass, nil, 1); err == nil {
+			t.Fatal("expected replay passed with exit 1 to fail")
+		}
+		if _, err := parseReplayResult(replayFail, nil, 0); err == nil {
+			t.Fatal("expected replay failed with exit 0 to fail")
 		}
 	})
 }

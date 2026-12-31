@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,24 +129,33 @@ func launchSidecar(ctx context.Context, common commonSidecarConfig, mode sidecar
 		},
 	}
 
-	cmd := exec.Command(binary, args...)
+	cmd := exec.CommandContext(context.Background(), binary, args...)
+	configureCommandProcessGroup(cmd)
 	cmd.Stdout = stdoutWriter
 	cmd.Stderr = s.stderr
-	cmd.WaitDelay = defaultTerminateGrace
 	if len(common.env) > 0 {
 		cmd.Env = append(os.Environ(), common.env...)
 	}
 
-	if err := cmd.Start(); err != nil {
-		return nil, newSidecarError("start", fmt.Sprintf("start %q: %v", binary, err), "", err)
-	}
-	s.cmd = cmd
-
+	// Keep cmd.Start and cmd.Wait on the same locked OS thread so Linux Pdeathsig fires only
+	// when the parent process exits, never when a transient goroutine's thread exits.
+	startErrCh := make(chan error, 1)
 	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cmd.Start(); err != nil {
+			startErrCh <- err
+			return
+		}
+		startErrCh <- nil
 		err := cmd.Wait()
 		stdoutWriter.finish()
 		s.waitCh <- err
 	}()
+	if err := <-startErrCh; err != nil {
+		return nil, newSidecarError("start", fmt.Sprintf("start %q: %v", binary, err), "", err)
+	}
+	s.cmd = cmd
 
 	startupDeadline := time.Now().Add(common.startupTimeout)
 	waitCtx, cancel := context.WithDeadline(ctx, startupDeadline)
@@ -262,17 +272,27 @@ func (s *ProxySidecar) Worker(ctx context.Context, id WorkerID) (*Worker, error)
 	return w, nil
 }
 
+func (s *ProxySidecar) processGroupID() int {
+	if s.cmd != nil && s.cmd.Process != nil {
+		return s.cmd.Process.Pid
+	}
+	return 0
+}
+
 func (s *ProxySidecar) forceKillAndWait() {
+	pgid := s.processGroupID()
 	select {
 	case <-s.waitCh:
+		reapProcessGroup(pgid, 0)
 		return
 	default:
 	}
 
 	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+		_ = killProcess(s.cmd.Process)
 	}
 	<-s.waitCh
+	reapProcessGroup(pgid, 0)
 }
 
 func (s *ProxySidecar) recordExitErr(graceful bool, waitErr error) {
@@ -320,6 +340,7 @@ func (s *ProxySidecar) Close() error {
 			_ = rpc.Close()
 		}
 
+		pgid := s.processGroupID()
 		if graceful {
 			remaining := time.Until(shutdownDeadline)
 			if remaining > 0 {
@@ -328,6 +349,7 @@ func (s *ProxySidecar) Close() error {
 
 				select {
 				case err := <-s.waitCh:
+					reapProcessGroup(pgid, defaultTerminateGrace)
 					s.recordExitErr(true, err)
 					return
 				case <-timer.C:
@@ -335,6 +357,7 @@ func (s *ProxySidecar) Close() error {
 			} else {
 				select {
 				case err := <-s.waitCh:
+					reapProcessGroup(pgid, defaultTerminateGrace)
 					s.recordExitErr(true, err)
 					return
 				default:
@@ -343,6 +366,7 @@ func (s *ProxySidecar) Close() error {
 		} else {
 			select {
 			case err := <-s.waitCh:
+				reapProcessGroup(pgid, defaultTerminateGrace)
 				s.recordExitErr(false, err)
 				return
 			default:
@@ -358,15 +382,17 @@ func (s *ProxySidecar) Close() error {
 
 		select {
 		case err := <-s.waitCh:
+			reapProcessGroup(pgid, defaultTerminateGrace)
 			s.recordExitErr(graceful, err)
 			return
 		case <-termTimer.C:
 		}
 
 		if s.cmd != nil && s.cmd.Process != nil {
-			_ = s.cmd.Process.Kill()
+			_ = killProcess(s.cmd.Process)
 		}
 		err := <-s.waitCh
+		reapProcessGroup(pgid, 0)
 		s.recordExitErr(graceful, err)
 	})
 	return s.closeErr

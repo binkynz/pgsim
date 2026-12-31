@@ -4,7 +4,7 @@ import type { ChildProcess } from "node:child_process";
 import { resolveBinary } from "./binary.ts";
 import { SidecarError } from "./errors.ts";
 import { LineFrameDecoder } from "./framing.ts";
-import { joinStdio, terminateAndWait } from "./process.ts";
+import { joinStdio, registerProcessGroup, terminateAndWait } from "./process.ts";
 import { parseSidecarEvent } from "./protocol.ts";
 import type { CompletedEvent, ErrorEvent, ReadyEvent } from "./protocol.ts";
 import { ControlRpcClient } from "./rpc.ts";
@@ -246,7 +246,9 @@ export class ProxySidecar {
     const startupDeadline = Date.now() + startupTimeoutMs;
     const proc = spawn(binary, args, {
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
+    registerProcessGroup(proc.pid);
 
     const exitPromise = new Promise<number | null>((resolve) => {
       proc.once("exit", (code) => resolve(code));

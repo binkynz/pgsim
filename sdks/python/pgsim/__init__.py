@@ -15,6 +15,7 @@ from .rpc import AsyncControlRpcClient, ControlRpcClient
 from .runner import (
     ChoiceDecision,
     EvolutionInput,
+    ExploreDivergence,
     ExploreResult,
     FuzzResult,
     NextCommands,
@@ -43,6 +44,7 @@ __all__ = [
     "ControlRpcClient",
     "ControlRpcError",
     "EvolutionInput",
+    "ExploreDivergence",
     "ExploreResult",
     "FuzzResult",
     "Harness",

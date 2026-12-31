@@ -263,7 +263,12 @@ pub(crate) struct NextCommandsJson {
 impl NextCommandsJson {
     /// Builds follow-up commands pointing at `trace_path` with redacted upstream credentials.
     pub(crate) fn for_trace(trace_path: &str, upstream: &proxy_config::UpstreamEndpoint) -> Self {
-        let quoted_path = shell_quote(trace_path);
+        let cli_path = if trace_path.starts_with('-') {
+            format!("./{trace_path}")
+        } else {
+            trace_path.to_owned()
+        };
+        let quoted_path = shell_quote(&cli_path);
         let redacted = shell_quote(&upstream.redacted_url());
 
         Self {
@@ -1121,6 +1126,25 @@ mod tests {
         assert!(next.replay.contains(
             "'postgres://alice:***@127.0.0.1:5432/app?sslmode=disable&application_name=a'"
         ));
+    }
+
+    #[test]
+    fn next_commands_prefixes_leading_dash_trace_path() {
+        let ep = proxy_config::UpstreamEndpoint::parse(
+            "postgres://alice:secret@127.0.0.1:5432/app?sslmode=disable",
+        )
+        .unwrap();
+        let next = NextCommandsJson::for_trace("-fail.trace", &ep);
+
+        assert_eq!(next.inspect, "pgsim inspect ./-fail.trace");
+        assert_eq!(
+            next.replay,
+            "pgsim replay ./-fail.trace --upstream 'postgres://alice:***@127.0.0.1:5432/app?sslmode=disable' -- <cmd>"
+        );
+        assert_eq!(
+            next.shrink,
+            "pgsim shrink ./-fail.trace --upstream 'postgres://alice:***@127.0.0.1:5432/app?sslmode=disable' -- <cmd>"
+        );
     }
 
     #[test]

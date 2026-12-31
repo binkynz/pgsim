@@ -266,12 +266,30 @@ function isKvBoundaryChar(ch: string): boolean {
     ch === "?" ||
     ch === "&" ||
     ch === ";" ||
-    ch === ","
+    ch === "," ||
+    ch === "(" ||
+    ch === "[" ||
+    ch === "{" ||
+    ch === '"' ||
+    ch === "'"
   );
 }
 
 function isUnquotedStopChar(ch: string): boolean {
-  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "&" || ch === ";";
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\r" ||
+    ch === "\n" ||
+    ch === "&" ||
+    ch === ";" ||
+    ch === "," ||
+    ch === ")" ||
+    ch === "]" ||
+    ch === "}" ||
+    ch === '"' ||
+    ch === "'"
+  );
 }
 
 function redactKvCredentials(text: string): string {
@@ -348,50 +366,141 @@ function redactSuffixQuery(suffix: string): string {
   if (qIdx === -1) {
     return suffix;
   }
-  return `${suffix.slice(0, qIdx)}?${redactQueryCredentials(suffix.slice(qIdx + 1))}`;
+  const beforeQuery = suffix.slice(0, qIdx + 1);
+  const afterQmark = suffix.slice(qIdx + 1);
+  const hashIdx = afterQmark.indexOf("#");
+  if (hashIdx !== -1) {
+    const queryPart = afterQmark.slice(0, hashIdx);
+    const fragPart = afterQmark.slice(hashIdx);
+    return `${beforeQuery}${redactQueryCredentials(queryPart)}${fragPart}`;
+  }
+  return `${beforeQuery}${redactQueryCredentials(afterQmark)}`;
+}
+
+function firstDelimIndex(text: string): number {
+  let end = text.length;
+  for (const sep of ["/", "?", "#"]) {
+    const idx = text.indexOf(sep);
+    if (idx !== -1 && idx < end) {
+      end = idx;
+    }
+  }
+  return end;
+}
+
+function isHostPortLike(segment: string): boolean {
+  if (segment.startsWith("[")) {
+    const closeIdx = segment.indexOf("]");
+    if (closeIdx === -1) {
+      return false;
+    }
+    const rest = segment.slice(closeIdx + 1);
+    if (rest === "") {
+      return true;
+    }
+    return rest.startsWith(":") && rest.length > 1 && /^[0-9]+$/.test(rest.slice(1));
+  }
+  const colonIdx = segment.lastIndexOf(":");
+  if (colonIdx <= 0 || colonIdx === segment.length - 1) {
+    return false;
+  }
+  return /^[0-9]+$/.test(segment.slice(colonIdx + 1));
+}
+
+function afterLooksLikeHostTarget(after: string): boolean {
+  const delim = firstDelimIndex(after);
+  const auth = after.slice(0, delim);
+  return isHostPortLike(auth) || (delim < after.length && after[delim] === "/");
+}
+
+function shouldSkipUserinfoCandidate(rest: string, atPos: number): boolean {
+  const before = rest.slice(0, atPos);
+  const after = rest.slice(atPos + 1);
+  if (afterLooksLikeHostTarget(after)) {
+    return false;
+  }
+
+  let searchEnd = before.length;
+  while (true) {
+    const prevAt = before.lastIndexOf("@", searchEnd - 1);
+    if (prevAt === -1) {
+      break;
+    }
+    searchEnd = prevAt;
+    if (!rest.slice(0, prevAt).includes(":")) {
+      continue;
+    }
+    const between = rest.slice(prevAt + 1, atPos);
+    const qPos = between.indexOf("?");
+    const hPos = between.indexOf("#");
+    if (qPos !== -1 && (hPos === -1 || qPos < hPos) && between.slice(qPos + 1).includes("=")) {
+      return true;
+    }
+    if (hPos !== -1) {
+      const beforeHash = between.slice(0, hPos);
+      if (beforeHash.includes("/") || isHostPortLike(beforeHash)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findUserinfoAtPos(rest: string): number {
+  const authEnd = firstDelimIndex(rest);
+  const authority = rest.slice(0, authEnd);
+  const suffix = rest.slice(authEnd);
+  if (authority.includes("@") && !suffix.includes("@")) {
+    const atIdx = authority.lastIndexOf("@");
+    if (authority.slice(0, atIdx).includes(":")) {
+      return atIdx;
+    }
+  }
+
+  let searchEnd = rest.length;
+  while (true) {
+    const atPos = rest.lastIndexOf("@", searchEnd - 1);
+    if (atPos === -1) {
+      return -1;
+    }
+    searchEnd = atPos;
+    if (!rest.slice(0, atPos).includes(":")) {
+      continue;
+    }
+    if (shouldSkipUserinfoCandidate(rest, atPos)) {
+      continue;
+    }
+    return atPos;
+  }
+}
+
+function redactSchemelessToken(token: string): string {
+  const atPos = findUserinfoAtPos(token);
+  if (atPos === -1) {
+    return token;
+  }
+  const userinfo = token.slice(0, atPos);
+  const afterAt = redactSuffixQuery(token.slice(atPos + 1));
+  return `${redactUserinfoSegment(userinfo)}@${afterAt}`;
 }
 
 /**
- * Redact passwords from PostgreSQL URLs, malformed URLs (including unencoded `/` or `?`
- * before the last `@`), query parameters (`password`/`sslpassword`), and libpq conninfo strings.
+ * Redact passwords from PostgreSQL URLs, malformed URLs (including unencoded `/`, `?`, `#`,
+ * or `@` inside userinfo), query parameters (`password`/`sslpassword`), and libpq conninfo strings.
  */
 export function redactUrlCredentials(raw: string): string {
   const schemeSep = raw.indexOf("://");
   if (schemeSep !== -1) {
     const scheme = raw.slice(0, schemeSep);
     const rest = raw.slice(schemeSep + 3);
-    const hashIdx = rest.indexOf("#");
-    const beforeFrag = hashIdx === -1 ? rest : rest.slice(0, hashIdx);
-    const fragmentSuffix = hashIdx === -1 ? "" : rest.slice(hashIdx);
-
-    let authEnd = beforeFrag.length;
-    const slashIdx = beforeFrag.indexOf("/");
-    const queryIdx = beforeFrag.indexOf("?");
-    if (slashIdx !== -1 && slashIdx < authEnd) {
-      authEnd = slashIdx;
-    }
-    if (queryIdx !== -1 && queryIdx < authEnd) {
-      authEnd = queryIdx;
+    const atPos = findUserinfoAtPos(rest);
+    if (atPos !== -1) {
+      const userinfo = rest.slice(0, atPos);
+      const afterAt = redactSuffixQuery(rest.slice(atPos + 1));
+      return `${scheme}://${redactUserinfoSegment(userinfo)}@${afterAt}`;
     }
 
-    const normalAuth = beforeFrag.slice(0, authEnd);
-    const normalAt = normalAuth.lastIndexOf("@");
-    if (normalAt !== -1) {
-      const userinfo = normalAuth.slice(0, normalAt);
-      const hostPort = normalAuth.slice(normalAt + 1);
-      const suffix = redactSuffixQuery(beforeFrag.slice(authEnd));
-      return `${scheme}://${redactUserinfoSegment(userinfo)}@${hostPort}${suffix}${fragmentSuffix}`;
-    }
-
-    // Malformed URL with unencoded '/' or '?' inside userinfo before the last '@'.
-    const anyAt = beforeFrag.lastIndexOf("@");
-    if (anyAt !== -1) {
-      const userinfo = beforeFrag.slice(0, anyAt);
-      const afterAt = redactSuffixQuery(beforeFrag.slice(anyAt + 1));
-      return `${scheme}://${redactUserinfoSegment(userinfo)}@${afterAt}${fragmentSuffix}`;
-    }
-
-    return `${scheme}://${redactSuffixQuery(beforeFrag)}${fragmentSuffix}`;
+    return `${scheme}://${redactSuffixQuery(rest)}`;
   }
 
   // Missing '://': redact libpq key=value passwords first, then any user:pass@host token.
@@ -400,25 +509,13 @@ export function redactUrlCredentials(raw: string): string {
     return redacted;
   }
 
-  if (!redacted.includes("=")) {
-    const atIdx = redacted.lastIndexOf("@");
-    const beforeAt = redacted.slice(0, atIdx);
-    if (beforeAt.includes(":")) {
-      return `${redactUserinfoSegment(beforeAt)}@${redacted.slice(atIdx + 1)}`;
-    }
-    return redacted;
+  if (!/\s/.test(redacted)) {
+    return redactSchemelessToken(redacted);
   }
 
   const parts = redacted.split(/(\s+)/);
   for (let i = 0; i < parts.length; i += 2) {
-    const token = parts[i]!;
-    const atIdx = token.lastIndexOf("@");
-    if (atIdx !== -1) {
-      const beforeAt = token.slice(0, atIdx);
-      if (beforeAt.includes(":")) {
-        parts[i] = `${redactUserinfoSegment(beforeAt)}@${token.slice(atIdx + 1)}`;
-      }
-    }
+    parts[i] = redactSchemelessToken(parts[i]!);
   }
   return parts.join("");
 }

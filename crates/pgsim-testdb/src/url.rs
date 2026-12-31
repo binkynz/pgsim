@@ -115,5 +115,20 @@ mod tests {
         let err = parse_tcp_addr("postgres://alice:topsecret@127.0.0.1:notaport/db").unwrap_err();
         assert!(!err.to_string().contains("topsecret"));
         assert!(err.to_string().contains("alice:***"));
+
+        for raw_url in [
+            "postgres://alice:pa#ss@127.0.0.1:5432/db",
+            "postgres://alice:pa#ss@127.0.0.1:badport/db",
+            "postgres://alice:pa#ss@127.0.0.1:99999/db#realfrag",
+        ] {
+            let err = parse_tcp_addr(raw_url).unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.contains("pa#ss"), "leaked pa#ss in {msg}");
+            assert!(!msg.contains("pa"), "leaked pa in {msg}");
+            assert!(
+                msg.contains("alice:***"),
+                "expected redacted userinfo: {msg}"
+            );
+        }
     }
 }

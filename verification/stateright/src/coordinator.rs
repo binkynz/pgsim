@@ -145,6 +145,17 @@ impl SimCoord {
         }
     }
 
+    fn mark_teardown_parked(
+        &mut self,
+        worker: ids::WorkerId,
+    ) -> Result<(), pgsim_core::error::CoreError> {
+        match self {
+            Self::Pct(c) => c.mark_teardown_parked(worker),
+            Self::RoundRobin(c) => c.mark_teardown_parked(worker),
+            Self::Sticky(c) => c.mark_teardown_parked(worker),
+        }
+    }
+
     fn record_wakeup_ready(
         &mut self,
         worker: ids::WorkerId,
@@ -200,6 +211,8 @@ pub enum SimAction {
     BeginTerminate(ids::WorkerId),
     /// Confirm backend teardown for a terminating worker.
     ConfirmTerminated(ids::WorkerId),
+    /// Confirm transient backend teardown for a terminating worker, returning it to `Parked`.
+    ConfirmTeardownParked(ids::WorkerId),
     /// Observe a drained waiter ready to run.
     WakeupReady(ids::WorkerId),
     /// Observe a drained waiter re-blocked on `blocker`.
@@ -455,6 +468,10 @@ impl CoordinatorModel {
                 next.last_decision = None;
                 next.coord.mark_terminated(worker).ok()?;
             }
+            SimAction::ConfirmTeardownParked(worker) => {
+                next.last_decision = None;
+                next.coord.mark_teardown_parked(worker).ok()?;
+            }
             SimAction::WakeupReady(worker) => {
                 next.last_decision = None;
                 next.coord.record_wakeup_ready(worker).ok()?;
@@ -584,6 +601,7 @@ impl Model for CoordinatorModel {
                 }
                 Some(coordinator::WorkerState::Terminating) => {
                     actions.push(SimAction::ConfirmTerminated(worker));
+                    actions.push(SimAction::ConfirmTeardownParked(worker));
                 }
                 Some(coordinator::WorkerState::Blocked) => {
                     actions.push(SimAction::Park(worker));

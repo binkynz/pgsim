@@ -17,12 +17,16 @@ from ._protocol import (
     DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
     DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS,
-    DEFAULT_TERMINATE_GRACE_SECONDS,
     ErrorEvent,
     MAX_STDERR_TAIL_BYTES,
     ReadyEvent,
     SidecarEvent,
     parse_sidecar_event_line,
+)
+from ._runner_exec import (
+    _register_process_group,
+    _terminate_process_group,
+    _wait_leader_without_reap_sync,
 )
 from ._sidecar_common import (
     SidecarConfig,
@@ -68,30 +72,11 @@ def _reap_sync_process(
     graceful: bool,
     shutdown_deadline: float,
 ) -> None:
-    def _wait(timeout: float) -> bool:
-        try:
-            proc.wait(timeout=timeout)
-            return True
-        except subprocess.TimeoutExpired:
-            return False
-
-    if proc.poll() is not None:
-        return
-
-    remaining_grace = max(0.0, shutdown_deadline - time.monotonic())
-    exited = _wait(remaining_grace) if graceful and remaining_grace > 0 else False
-    if not exited:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
-        exited = _wait(DEFAULT_TERMINATE_GRACE_SECONDS)
-    if not exited:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        proc.wait()
+    if graceful and proc.poll() is None:
+        remaining_grace = max(0.0, shutdown_deadline - time.monotonic())
+        if remaining_grace > 0:
+            _wait_leader_without_reap_sync(proc, remaining_grace)
+    _terminate_process_group(proc)
 
 
 def _join_sync_threads(stdout_thread: threading.Thread, stderr_thread: threading.Thread) -> None:
@@ -369,7 +354,9 @@ class ProxySidecar(_BaseProxySidecar):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                start_new_session=(os.name == "posix"),
             )
+            _register_process_group(proc.pid)
         except OSError as exc:
             with self._state_lock:
                 self._state = _SidecarClosed(completed_event=None)

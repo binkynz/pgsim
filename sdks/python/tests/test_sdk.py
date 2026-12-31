@@ -2962,7 +2962,8 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim
         import pgsim.protocol as protocol_mod
 
-        self.assertEqual(len(pgsim.__all__), 33)
+        self.assertEqual(len(pgsim.__all__), 34)
+        self.assertIn("ExploreDivergence", pgsim.__all__)
         self.assertNotIn("encode_request_line", pgsim.__all__)
         self.assertNotIn("WorkerId", pgsim.__all__)
         self.assertNotIn("SweepSampling", pgsim.__all__)
@@ -3671,6 +3672,493 @@ class SegmentBRegressionTests(unittest.TestCase):
             self.assertIsNone(passed.trace_out)
             self.assertIsNone(passed.next_commands)
             self.assertIsNone(passed.harness_exit_code)
+
+    def test_slice3_exports_redaction_setup_sql_trace_path_and_exit_code_checks(self) -> None:
+        import pgsim
+        from pgsim.pytest_helpers import make_sidecar_fixture, pgsim_sidecar
+
+        # 1. ExploreDivergence re-exported in top-level package and __all__.
+        self.assertIn("ExploreDivergence", pgsim.__all__)
+        self.assertIs(pgsim.ExploreDivergence, ExploreDivergence)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Redaction of URL and libpq credentials in SidecarProtocolError message.
+            bad_json_bin = Path(tmp) / "bad_json.py"
+            bad_json_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stdout.write('bad postgres://alice:s3cr3t@127.0.0.1:5432/db postgres://bob:pw2@127.0.0.1/d2')\n"
+                "sys.stderr.write(\"conninfo password=libpqsecret sslpassword='ssl secret'\")\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            bad_json_bin.chmod(0o755)
+            with self.assertRaises(SidecarProtocolError) as ctx:
+                explore(
+                    ["app"],
+                    upstream="postgres://postgres@127.0.0.1:5432/db",
+                    binary=str(bad_json_bin),
+                )
+            msg = str(ctx.exception)
+            for secret in ("s3cr3t", "pw2", "libpqsecret", "ssl secret"):
+                self.assertNotIn(secret, msg)
+            self.assertIn("alice:***", msg)
+            self.assertIn("bob:***", msg)
+
+            # 3. setup_sql forwarded by pgsim_sidecar and make_sidecar_fixture.
+            captured_kwargs: list[dict[str, Any]] = []
+
+            class _FakeSidecar:
+                def __init__(self, upstream: str, **kwargs: Any) -> None:
+                    captured_kwargs.append({"upstream": upstream, **kwargs})
+
+                def __enter__(self) -> _FakeSidecar:
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            with patch("pgsim.pytest_helpers.ProxySidecar", _FakeSidecar):
+                with pgsim_sidecar(
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    setup_sql="CREATE TABLE t (id int);",
+                ):
+                    pass
+            self.assertEqual(captured_kwargs[-1]["setup_sql"], "CREATE TABLE t (id int);")
+
+            fake_pytest = types.ModuleType("pytest")
+
+            def _fake_fixture(*, scope: str = "function") -> Callable[[Any], Any]:
+                def _wrap(fn: Any) -> Any:
+                    return fn
+                return _wrap
+
+            fake_pytest.fixture = _fake_fixture  # type: ignore[attr-defined]
+            with (
+                patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar),
+                patch.object(pytest_helpers.importlib, "import_module", return_value=fake_pytest),
+            ):
+                fix_fn = make_sidecar_fixture(
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    setup_sql="CREATE TABLE t2 (id int);",
+                )
+                gen = fix_fn()
+                next(gen)
+                with self.assertRaises(StopIteration):
+                    next(gen)
+            self.assertEqual(captured_kwargs[-1]["setup_sql"], "CREATE TABLE t2 (id int);")
+
+            # 4. Leading-'-' trace_path guarded to './<path>' in shrink and replay.
+            args_file = Path(tmp) / "argv.json"
+            record_bin = Path(tmp) / "record.py"
+            record_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['OUT'], 'w', encoding='utf-8') as f:\n"
+                "    json.dump(sys.argv[1:], f)\n"
+                "if sys.argv[1] == 'shrink':\n"
+                "    print(json.dumps({'schema_version':1,'command':'shrink','outcome':'reproduced','duration_ms':1,'data':{'initial_size':1,'final_size':1,'evaluations':1,'workers':[],'faults':[],'preemptions':[],'choices':[]}}))\n"
+                "else:\n"
+                "    print(json.dumps({'schema_version':1,'command':'replay','outcome':'passed','duration_ms':1,'data':{'observed_site_count':0,'faults_fired':[],'deadlocks':[],'choices':[],'coverage_features':0}}))\n",
+                encoding="utf-8",
+            )
+            record_bin.chmod(0o755)
+            shrink(
+                "-odd.trace",
+                ["app"],
+                upstream="postgres://postgres@127.0.0.1:5432/db",
+                binary=str(record_bin),
+                env={"OUT": str(args_file)},
+            )
+            shrink_argv = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertIn("./-odd.trace", shrink_argv)
+            self.assertNotIn("-odd.trace", shrink_argv)
+
+            replay(
+                "-odd.trace",
+                ["app"],
+                upstream="postgres://postgres@127.0.0.1:5432/db",
+                binary=str(record_bin),
+                env={"OUT": str(args_file)},
+            )
+            replay_argv = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertIn("./-odd.trace", replay_argv)
+            self.assertNotIn("-odd.trace", replay_argv)
+
+            # 5. Contradictory (exit_code, outcome) pairs rejected across all 5 verbs.
+            emit_bin = Path(tmp) / "emit.py"
+            emit_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "sys.stdout.write(os.environ['PAYLOAD'])\n"
+                "sys.exit(int(os.environ['EXIT_CODE']))\n",
+                encoding="utf-8",
+            )
+            emit_bin.chmod(0o755)
+            cases: list[tuple[Callable[[], Any], int, dict[str, Any]]] = [
+                (
+                    lambda: explore(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "1", "PAYLOAD": json.dumps({"schema_version": 1, "command": "explore", "outcome": "all_passed", "duration_ms": 1, "data": {"runs_executed": 1, "choices": [], "observed_site_count": 0, "deadlocks": [], "coverage_features": 0}})}),
+                    1,
+                    {},
+                ),
+                (
+                    lambda: explore(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "0", "PAYLOAD": json.dumps({"schema_version": 1, "command": "explore", "outcome": "failure_found", "duration_ms": 1, "data": {"runs_executed": 1, "choices": [], "observed_site_count": 0, "deadlocks": [], "coverage_features": 0}})}),
+                    0,
+                    {},
+                ),
+                (
+                    lambda: sweep(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "1", "PAYLOAD": json.dumps({"schema_version": 1, "command": "sweep", "outcome": "all_passed", "duration_ms": 1, "data": {"faults_tested": 0, "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "coverage_features": 0}})}),
+                    1,
+                    {},
+                ),
+                (
+                    lambda: sweep(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "0", "PAYLOAD": json.dumps({"schema_version": 1, "command": "sweep", "outcome": "baseline_failed", "duration_ms": 1, "data": {"faults_tested": 0, "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "coverage_features": 0}})}),
+                    0,
+                    {},
+                ),
+                (
+                    lambda: sweep(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "0", "PAYLOAD": json.dumps({"schema_version": 1, "command": "sweep", "outcome": "failure_found", "duration_ms": 1, "data": {"faults_tested": 1, "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "coverage_features": 0}})}),
+                    0,
+                    {},
+                ),
+                (
+                    lambda: fuzz(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "1", "PAYLOAD": json.dumps({"schema_version": 1, "command": "fuzz", "outcome": "all_passed", "duration_ms": 1, "data": {"runs_executed": 1, "runs_attempted": 1, "coverage_features": 0, "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "choices": []}})}),
+                    1,
+                    {},
+                ),
+                (
+                    lambda: fuzz(["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "0", "PAYLOAD": json.dumps({"schema_version": 1, "command": "fuzz", "outcome": "failure_found", "duration_ms": 1, "data": {"runs_executed": 1, "runs_attempted": 1, "coverage_features": 0, "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "choices": []}})}),
+                    0,
+                    {},
+                ),
+                (
+                    lambda: shrink("t.trace", ["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "1", "PAYLOAD": json.dumps({"schema_version": 1, "command": "shrink", "outcome": "reproduced", "duration_ms": 1, "data": {"initial_size": 1, "final_size": 1, "evaluations": 1, "workers": [], "faults": [], "preemptions": [], "choices": []}})}),
+                    1,
+                    {},
+                ),
+                (
+                    lambda: shrink("t.trace", ["app"], upstream="postgres://postgres@127.0.0.1:5432/db", binary=str(emit_bin), env={"EXIT_CODE": "0", "PAYLOAD": json.dumps({"schema_version": 1, "command": "shrink", "outcome": "not_reproduced", "duration_ms": 1, "data": {"initial_size": 1, "evaluations": 1}})}),
+                    0,
+                    {},
+                ),
+            ]
+            for fn, _, _ in cases:
+                with self.assertRaises(SidecarProtocolError):
+                    fn()
+
+    def test_sidecar_sync_and_async_process_group_isolation_and_kill(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX process-group test")
+
+        import signal
+
+        def _make_stubborn_sidecar(dir_path: Path, pid_file: Path, rpc_addr: str) -> Path:
+            script = dir_path / "stubborn_sidecar.sh"
+            script.write_text(
+                "#!/bin/sh\n"
+                "trap '' TERM\n"
+                "(trap '' TERM; sleep 30) &\n"
+                f'echo "$!" > "{pid_file}"\n'
+                f'printf \'{{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"{rpc_addr}"}}\\n\'\n'
+                "while true; do sleep 1; done\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            return script
+
+        def _wait_dead(pid: int) -> None:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.fail(f"grandchild pid {pid} survived process-group shutdown")
+
+        def _serve_noop_rpc(sock: socket.socket) -> None:
+            conn, _ = sock.accept()
+            with conn:
+                while True:
+                    line = conn.recv(4096)
+                    if not line:
+                        break
+                    req = json.loads(line.decode("utf-8").splitlines()[0])
+                    if req.get("op") == "hello":
+                        conn.sendall(
+                            (
+                                json.dumps(
+                                    {
+                                        "status": "hello",
+                                        "protocol_version": 1,
+                                        "pgsim_version": "0.1.0-dev",
+                                        "capabilities": [],
+                                    }
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                    else:
+                        conn.sendall(b'{"status":"ok"}\n')
+                        if req.get("op") == "shutdown":
+                            break
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Sync sidecar
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            rpc_addr = f"127.0.0.1:{srv_sock.getsockname()[1]}"
+            t = threading.Thread(target=_serve_noop_rpc, args=(srv_sock,), daemon=True)
+            t.start()
+            pid_file = Path(tmp) / "sync_gc.pid"
+            script = _make_stubborn_sidecar(Path(tmp), pid_file, rpc_addr)
+            sc = ProxySidecar(
+                "postgres://postgres@127.0.0.1:5432/db",
+                binary=str(script),
+                startup_timeout=5.0,
+                shutdown_timeout=0.1,
+            )
+            sc.start()
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            sc.close()
+            srv_sock.close()
+            t.join(timeout=1.0)
+            _wait_dead(gc_pid)
+
+            # Async sidecar
+            srv_sock2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock2.bind(("127.0.0.1", 0))
+            srv_sock2.listen(1)
+            rpc_addr2 = f"127.0.0.1:{srv_sock2.getsockname()[1]}"
+            t2 = threading.Thread(target=_serve_noop_rpc, args=(srv_sock2,), daemon=True)
+            t2.start()
+            pid_file2 = Path(tmp) / "async_gc.pid"
+            script2 = _make_stubborn_sidecar(Path(tmp), pid_file2, rpc_addr2)
+
+            async def _run_async() -> int:
+                asc = await AsyncProxySidecar.start(
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    binary=str(script2),
+                    startup_timeout=5.0,
+                    shutdown_timeout=0.1,
+                )
+                pid = int(pid_file2.read_text(encoding="utf-8").strip())
+                await asc.close()
+                return pid
+
+            gc_pid2 = asyncio.run(_run_async())
+            srv_sock2.close()
+            t2.join(timeout=1.0)
+            _wait_dead(gc_pid2)
+
+    def test_redaction_handles_hash_at_parens_and_protocol_timeout_errors(self) -> None:
+        from pgsim._runner_exec import _decode_stderr_tail, _redact_tail_credentials, _run_cli_json
+
+        cases = [
+            (
+                "postgres://alice:pa#ss@127.0.0.1:5432/db",
+                "postgres://alice:***@127.0.0.1:5432/db",
+            ),
+            (
+                "postgres://alice:p@ss#word@127.0.0.1:5432/db",
+                "postgres://alice:***@127.0.0.1:5432/db",
+            ),
+            (
+                "postgres://alice:pa#ss@127.0.0.1:5432/db?email=a@b",
+                "postgres://alice:***@127.0.0.1:5432/db?email=a@b",
+            ),
+            (
+                "(password=s3cr3t)",
+                "(password=***)",
+            ),
+            (
+                "password=s3cr3t,host=127.0.0.1",
+                "password=***,host=127.0.0.1",
+            ),
+            (
+                "postgres://alice:pa)ss@127.0.0.1:5432/db",
+                "postgres://alice:***@127.0.0.1:5432/db",
+            ),
+            (
+                "alice:p#ss@127.0.0.1:5432/db",
+                "alice:***@127.0.0.1:5432/db",
+            ),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(_redact_tail_credentials(raw), expected)
+
+        self.assertEqual(
+            _decode_stderr_tail(b"fail postgres://alice:p@ss#word@127.0.0.1:5432/db (password=s3cr3t)"),
+            "fail postgres://alice:***@127.0.0.1:5432/db (password=***)",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json_script = Path(tmp) / "bad_json.sh"
+            bad_json_script.write_text(
+                "#!/bin/sh\n"
+                "echo 'auth fail postgres://alice:p@ss#word@127.0.0.1:5432/db (password=s3cr3t)' >&2\n"
+                "echo 'not-json'\n",
+                encoding="utf-8",
+            )
+            bad_json_script.chmod(0o755)
+            with self.assertRaises(SidecarProtocolError) as ctx:
+                _run_cli_json([str(bad_json_script)], env=None, cwd=None, timeout=5.0)
+            self.assertNotIn("p@ss#word", ctx.exception.stderr)
+            self.assertNotIn("ss#word", ctx.exception.stderr)
+            self.assertNotIn("s3cr3t", ctx.exception.stderr)
+            self.assertIn("postgres://alice:***@127.0.0.1:5432/db", ctx.exception.stderr)
+            self.assertIn("(password=***)", ctx.exception.stderr)
+
+            if os.name == "posix":
+                timeout_script = Path(tmp) / "timeout.sh"
+                timeout_script.write_text(
+                    "#!/bin/sh\n"
+                    "echo 'dial postgres://alice:pa#ss@127.0.0.1:5432/db (password=s3cr3t)' >&2\n"
+                    "sleep 5\n",
+                    encoding="utf-8",
+                )
+                timeout_script.chmod(0o755)
+                with self.assertRaises(SidecarError) as tctx:
+                    _run_cli_json([str(timeout_script)], env=None, cwd=None, timeout=0.15)
+                self.assertNotIn("pa#ss", tctx.exception.stderr)
+                self.assertNotIn("s3cr3t", tctx.exception.stderr)
+                self.assertIn("postgres://alice:***@127.0.0.1:5432/db", tctx.exception.stderr)
+                self.assertIn("(password=***)", tctx.exception.stderr)
+
+    @unittest.skipIf(os.name != "posix", "POSIX process group cleanup test")
+    def test_surviving_grandchild_killed_when_leader_exits_normally(self) -> None:
+        from pgsim._runner_exec import _run_cli_json
+
+        def _wait_dead(pid: int, timeout: float = 2.5) -> None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if Path(f"/proc").is_dir():
+                    if not Path(f"/proc/{pid}").exists():
+                        return
+                else:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        return
+                time.sleep(0.02)
+            self.fail(f"grandchild pid {pid} survived normal leader exit")
+
+        def _serve_noop_rpc(sock: socket.socket) -> None:
+            conn, _ = sock.accept()
+            with conn:
+                while True:
+                    line = conn.recv(4096)
+                    if not line:
+                        break
+                    req = json.loads(line.decode("utf-8").splitlines()[0])
+                    if req.get("op") == "hello":
+                        conn.sendall(
+                            (
+                                json.dumps(
+                                    {
+                                        "status": "hello",
+                                        "protocol_version": 1,
+                                        "pgsim_version": "0.1.0-dev",
+                                        "capabilities": [],
+                                    }
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                    else:
+                        conn.sendall(b'{"status":"ok"}\n')
+                        if req.get("op") == "shutdown":
+                            break
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # CLI leader exits immediately with valid JSON while grandchild ignores TERM.
+            cli_pid_file = Path(tmp) / "cli_gc.pid"
+            cli_script = Path(tmp) / "cli_spawn_gc.sh"
+            cli_script.write_text(
+                f"""#!/bin/sh
+(trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 &
+echo "$!" > "{cli_pid_file}"
+sleep 0.05
+echo '{{}}'
+exit 0
+""",
+                encoding="utf-8",
+            )
+            cli_script.chmod(0o755)
+            code, parsed, _ = _run_cli_json([str(cli_script)], env=None, cwd=None, timeout=5.0)
+            self.assertEqual(code, 0)
+            self.assertEqual(parsed, {})
+            cli_gc_pid = int(cli_pid_file.read_text(encoding="utf-8").strip())
+            _wait_dead(cli_gc_pid)
+
+            # Sidecar leader exits cleanly inside shutdown_timeout while grandchild ignores TERM.
+            def _make_exiting_sidecar(path: Path, pid_file: Path, rpc_addr: str) -> Path:
+                path.write_text(
+                    f"""#!/bin/sh
+(trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 &
+echo "$!" > "{pid_file}"
+printf '{{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"{rpc_addr}"}}\\n'
+sleep 0.1
+exit 0
+""",
+                    encoding="utf-8",
+                )
+                path.chmod(0o755)
+                return path
+
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            rpc_addr = f"127.0.0.1:{srv_sock.getsockname()[1]}"
+            t = threading.Thread(target=_serve_noop_rpc, args=(srv_sock,), daemon=True)
+            t.start()
+            pid_file = Path(tmp) / "sync_exit_gc.pid"
+            script = _make_exiting_sidecar(Path(tmp) / "sync_exit.sh", pid_file, rpc_addr)
+            sc = ProxySidecar(
+                "postgres://postgres@127.0.0.1:5432/db",
+                binary=str(script),
+                startup_timeout=5.0,
+                shutdown_timeout=1.0,
+            )
+            sc.start()
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.2)  # Leader already exited before close()
+            sc.close()
+            srv_sock.close()
+            t.join(timeout=1.0)
+            _wait_dead(gc_pid)
+
+            # Async sidecar leader exits before close().
+            srv_sock2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock2.bind(("127.0.0.1", 0))
+            srv_sock2.listen(1)
+            rpc_addr2 = f"127.0.0.1:{srv_sock2.getsockname()[1]}"
+            t2 = threading.Thread(target=_serve_noop_rpc, args=(srv_sock2,), daemon=True)
+            t2.start()
+            pid_file2 = Path(tmp) / "async_exit_gc.pid"
+            script2 = _make_exiting_sidecar(Path(tmp) / "async_exit.sh", pid_file2, rpc_addr2)
+
+            async def _run_async() -> int:
+                asc = await AsyncProxySidecar.start(
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    binary=str(script2),
+                    startup_timeout=5.0,
+                    shutdown_timeout=1.0,
+                )
+                pid = int(pid_file2.read_text(encoding="utf-8").strip())
+                await asyncio.sleep(0.2)
+                await asc.close()
+                return pid
+
+            gc_pid2 = asyncio.run(_run_async())
+            srv_sock2.close()
+            t2.join(timeout=1.0)
+            _wait_dead(gc_pid2)
 
 
 if __name__ == "__main__":

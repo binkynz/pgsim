@@ -333,10 +333,16 @@ impl<'a> StartupParams<'a> {
         }
     }
 
-    /// Returns the first parameter value matching `key`, if present.
+    /// Returns the last parameter value matching `key`, if present.
+    ///
+    /// Uses last-wins semantics matching PostgreSQL startup processing and
+    /// [`Self::to_btree_map`].
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&'a str> {
-        self.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        self.iter()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .last()
     }
 
     /// Returns the `application_name` parameter, if present.
@@ -826,5 +832,43 @@ mod tests {
                 Err(err) => assert_eq!(decoded, Err(err.clone())),
             }
         }
+    }
+
+    #[test]
+    fn startup_params_get_uses_last_wins_matching_to_btree_map() {
+        let mut raw = BytesMut::new();
+        for (k, v) in [
+            ("application_name", "first-app"),
+            ("user", "first-user"),
+            ("database", "first-db"),
+            ("application_name", "second-app"),
+            ("user", "second-user"),
+            ("database", "second-db"),
+            ("custom", "only-value"),
+        ] {
+            raw.extend_from_slice(k.as_bytes());
+            raw.put_u8(0);
+            raw.extend_from_slice(v.as_bytes());
+            raw.put_u8(0);
+        }
+        raw.put_u8(0);
+
+        let params = StartupParams::parse(&raw).unwrap();
+        let map = params.to_btree_map();
+
+        assert_eq!(params.application_name(), Some("second-app"));
+        assert_eq!(params.user(), Some("second-user"));
+        assert_eq!(params.database(), Some("second-db"));
+        assert_eq!(
+            params.get("application_name"),
+            map.get("application_name").map(String::as_str)
+        );
+        assert_eq!(params.get("user"), map.get("user").map(String::as_str));
+        assert_eq!(
+            params.get("database"),
+            map.get("database").map(String::as_str)
+        );
+        assert_eq!(params.get("custom"), map.get("custom").map(String::as_str));
+        assert_eq!(params.get("missing"), None);
     }
 }

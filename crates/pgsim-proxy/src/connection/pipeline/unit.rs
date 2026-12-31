@@ -61,6 +61,17 @@ pub(in crate::connection) enum WaitProbe {
     Armed { next_delay: Duration },
 }
 
+/// Direction of the most recent `COPY` response observed for the current command in a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyDirection {
+    /// No `COPY` response observed yet for the current command.
+    None,
+    /// `CopyInResponse` (`'G'`): `COPY ... FROM STDIN` (write).
+    CopyIn,
+    /// `CopyOutResponse` (`'H'`): `COPY ... TO STDOUT` (read-only).
+    CopyOut,
+}
+
 /// Distinguishes explicit `COMMIT` buffering from single-statement autocommit-DML buffering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BufferedKind {
@@ -190,6 +201,7 @@ pub(super) struct UnitTxTracker {
     pub(super) effective_status: backend::TransactionStatus,
     boundary: CommitBoundary,
     activity: TxActivity,
+    copy_direction: CopyDirection,
 }
 
 impl UnitTxTracker {
@@ -198,6 +210,7 @@ impl UnitTxTracker {
             effective_status,
             boundary: CommitBoundary::Observing,
             activity: TxActivity::Normal,
+            copy_direction: CopyDirection::None,
         }
     }
 
@@ -209,6 +222,8 @@ impl UnitTxTracker {
         pre_cmd_isolation: Option<fault::IsolationLevel>,
         frame: &frame::RawFrame,
     ) -> pipeline::FrameEmit {
+        let copy_direction = std::mem::replace(&mut self.copy_direction, CopyDirection::None);
+
         match &mut self.boundary {
             CommitBoundary::Buffered {
                 kind: BufferedKind::Commit,
@@ -279,8 +294,13 @@ impl UnitTxTracker {
                     self.effective_status = backend::TransactionStatus::Idle;
                     return pipeline::FrameEmit::Current;
                 }
-                if cmd_kind.is_dml_write()
-                    && matches!(self.effective_status, backend::TransactionStatus::Idle)
+                let is_write_dml = match cmd_kind {
+                    command_tag::CommandKind::Copy { .. } => {
+                        !matches!(copy_direction, CopyDirection::CopyOut)
+                    }
+                    other => other.is_dml_write(),
+                };
+                if is_write_dml && matches!(self.effective_status, backend::TransactionStatus::Idle)
                 {
                     self.boundary = CommitBoundary::Buffered {
                         kind: BufferedKind::AutocommitDml,
@@ -406,6 +426,16 @@ impl ClientUnit {
         }
     }
 
+    /// Records that the backend started a `COPY ... FROM STDIN` (`CopyInResponse`).
+    pub(super) const fn record_copy_in(&mut self) {
+        self.tx.copy_direction = CopyDirection::CopyIn;
+    }
+
+    /// Records that the backend started a `COPY ... TO STDOUT` (`CopyOutResponse`).
+    pub(super) const fn record_copy_out(&mut self) {
+        self.tx.copy_direction = CopyDirection::CopyOut;
+    }
+
     pub(super) fn record_command_complete(
         &mut self,
         cmd_kind: command_tag::CommandKind,
@@ -452,6 +482,7 @@ impl ClientUnit {
         &mut self,
         sqlstate: Option<sqlstate::SqlState>,
     ) -> Option<Vec<frame::RawFrame>> {
+        self.tx.copy_direction = CopyDirection::None;
         if let Some(failed_fp) = self.protocol.peek_fingerprint_slot() {
             self.last_sql_fingerprint = failed_fp;
         }

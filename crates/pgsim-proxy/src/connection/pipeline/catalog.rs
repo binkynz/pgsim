@@ -38,7 +38,17 @@ impl<V> BoundedFifoMap<V> {
         self.entries.get(name)
     }
 
+    #[cfg(not(test))]
     fn insert(&mut self, name: &str, value: V) {
+        self.insert_inner(name, value);
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, name: &str, value: V) {
+        self.insert_inner(name, value);
+    }
+
+    fn insert_inner(&mut self, name: &str, value: V) {
         if let Some(existing) = self.entries.get_mut(name) {
             *existing = value;
             return;
@@ -110,6 +120,9 @@ pub(super) enum PendingOp {
     SimpleQuery {
         statements: VecDeque<Vec<sql_scan::StmtEffect>>,
     },
+    /// Legacy fast-path `FunctionCall` (`'F'`), which ends in `ReadyForQuery` without closing
+    /// the unnamed statement or portal.
+    FunctionCall,
     SyncBoundary,
 }
 
@@ -207,6 +220,7 @@ impl PreparedCatalog {
                 PendingOp::Parse { .. }
                 | PendingOp::Bind { .. }
                 | PendingOp::Close { .. }
+                | PendingOp::FunctionCall
                 | PendingOp::SyncBoundary => {}
             }
         }
@@ -273,7 +287,7 @@ impl PreparedCatalog {
 
     pub(super) fn on_error(&mut self) -> bool {
         while let Some(front) = self.pending.front_mut() {
-            if matches!(front, PendingOp::SyncBoundary) {
+            if matches!(front, PendingOp::SyncBoundary | PendingOp::FunctionCall) {
                 return false;
             }
             if let PendingOp::SimpleQuery { statements } = front {
@@ -292,6 +306,9 @@ impl PreparedCatalog {
                 PendingOp::SimpleQuery { .. } => {
                     self.statements.remove("");
                     self.portals.remove("");
+                    break;
+                }
+                PendingOp::FunctionCall => {
                     break;
                 }
                 PendingOp::SyncBoundary => {

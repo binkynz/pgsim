@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -26,7 +27,7 @@ func Explore(ctx context.Context, command []string, opts ExploreOptions) (Explor
 		return ExploreResult{}, err
 	}
 
-	stdout, stderr, exitCode, err := runCLICommand(ctx, "explore", opts.Binary, args, opts.Env)
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "explore", opts.Binary, opts.Dir, args, opts.Env)
 	if err != nil {
 		return ExploreResult{}, err
 	}
@@ -46,7 +47,7 @@ func Sweep(ctx context.Context, command []string, opts SweepOptions) (SweepResul
 		return SweepResult{}, err
 	}
 
-	stdout, stderr, exitCode, err := runCLICommand(ctx, "sweep", opts.Binary, args, opts.Env)
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "sweep", opts.Binary, opts.Dir, args, opts.Env)
 	if err != nil {
 		return SweepResult{}, err
 	}
@@ -66,7 +67,7 @@ func Fuzz(ctx context.Context, command []string, opts FuzzOptions) (FuzzResult, 
 		return FuzzResult{}, err
 	}
 
-	stdout, stderr, exitCode, err := runCLICommand(ctx, "fuzz", opts.Binary, args, opts.Env)
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "fuzz", opts.Binary, opts.Dir, args, opts.Env)
 	if err != nil {
 		return FuzzResult{}, err
 	}
@@ -87,7 +88,7 @@ func Shrink(ctx context.Context, tracePath string, command []string, opts Shrink
 		return ShrinkResult{}, err
 	}
 
-	stdout, stderr, exitCode, err := runCLICommand(ctx, "shrink", opts.Binary, args, opts.Env)
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "shrink", opts.Binary, opts.Dir, args, opts.Env)
 	if err != nil {
 		return ShrinkResult{}, err
 	}
@@ -107,7 +108,7 @@ func Replay(ctx context.Context, tracePath string, command []string, opts Replay
 		return ReplayResult{}, err
 	}
 
-	stdout, stderr, exitCode, err := runCLICommand(ctx, "replay", opts.Binary, args, opts.Env)
+	stdout, stderr, exitCode, err := runCLICommand(ctx, "replay", opts.Binary, opts.Dir, args, opts.Env)
 	if err != nil {
 		return ReplayResult{}, err
 	}
@@ -351,6 +352,13 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	return appendCommonRunnerArgs(args, common), nil
 }
 
+func normalizeTracePathArg(tracePath string) string {
+	if strings.HasPrefix(tracePath, "-") {
+		return "./" + tracePath
+	}
+	return tracePath
+}
+
 func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]string, error) {
 	if strings.TrimSpace(tracePath) == "" {
 		return nil, errors.New("pgsim shrink: trace_path must not be empty")
@@ -366,7 +374,7 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 		return nil, fmt.Errorf("pgsim shrink: invalid fault policy %q: expected %q or %q", opts.FaultPolicy, FaultPolicyStrict, FaultPolicyPermissive)
 	}
 
-	args := []string{"shrink", tracePath, "--upstream", common.upstream.String()}
+	args := []string{"shrink", normalizeTracePathArg(tracePath), "--upstream", common.upstream.String()}
 	if opts.YieldBudget > 0 {
 		args = append(args, "--yield-budget", strconv.Itoa(opts.YieldBudget))
 	}
@@ -391,7 +399,7 @@ func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]
 		return nil, fmt.Errorf("pgsim replay: invalid fault policy %q: expected %q or %q", opts.FaultPolicy, FaultPolicyStrict, FaultPolicyPermissive)
 	}
 
-	args := []string{"replay", tracePath, "--upstream", common.upstream.String()}
+	args := []string{"replay", normalizeTracePathArg(tracePath), "--upstream", common.upstream.String()}
 	if opts.Divergence != "" {
 		args = append(args, "--divergence", opts.Divergence.String())
 	}
@@ -401,7 +409,7 @@ func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]
 	return appendCommonRunnerArgs(args, common), nil
 }
 
-func runCLICommand(ctx context.Context, subcommand, explicitBin string, args, env []string) ([]byte, []byte, int, error) {
+func runCLICommand(ctx context.Context, subcommand, explicitBin, dir string, args, env []string) ([]byte, []byte, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, fmt.Errorf("pgsim %s: %w", subcommand, err)
 	}
@@ -413,6 +421,9 @@ func runCLICommand(ctx context.Context, subcommand, explicitBin string, args, en
 
 	cmd := exec.CommandContext(ctx, binary, args...)
 	configureCommandProcessGroup(cmd)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -421,7 +432,13 @@ func runCLICommand(ctx context.Context, subcommand, explicitBin string, args, en
 	}
 
 	exitCode := 0
-	if runErr := cmd.Run(); runErr != nil {
+	runtime.LockOSThread()
+	runErr := cmd.Run()
+	runtime.UnlockOSThread()
+	if cmd.Process != nil {
+		reapProcessGroup(cmd.Process.Pid, defaultTerminateGrace)
+	}
+	if runErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, 0, fmt.Errorf("pgsim %s: %w", subcommand, ctxErr)
 		}

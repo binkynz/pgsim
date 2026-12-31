@@ -177,10 +177,11 @@ impl ClusterDir {
 
 impl Drop for ClusterDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
         if let Some(lock_file) = self.lock_file.take() {
             let _ = lock_file.unlock();
+            drop(lock_file);
         }
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 

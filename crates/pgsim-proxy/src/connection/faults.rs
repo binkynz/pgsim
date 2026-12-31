@@ -632,6 +632,7 @@ async fn drain_to_pipeline_boundary(
             }
             | frontend::FrontendView::Execute { .. }
             | frontend::FrontendView::Query { .. }
+            | frontend::FrontendView::FunctionCall { .. }
             | frontend::FrontendView::Password { .. }
             | frontend::FrontendView::CopyData { .. }
             | frontend::FrontendView::CopyDone

@@ -2,13 +2,12 @@
 //! [`super::Scenario`].
 
 use std::{
-    collections::BTreeSet,
     future::{Future, IntoFuture},
     pin::Pin,
 };
 
 use pgsim_core::{
-    choice, error as core_error, ids,
+    choice,
     policy::{self, pct, scripted},
     trace,
 };
@@ -72,7 +71,7 @@ impl<'a> ScenarioReplay<'a> {
     }
 
     async fn execute(self) -> Result<sim::SimOutcome, error::SimError> {
-        validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
+        super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
         let steps = self.recorded.to_scripted_steps();
@@ -114,21 +113,6 @@ impl<'a> ScenarioReplay<'a> {
     }
 }
 
-fn validate_replay_workers(
-    recorded: &[ids::WorkerId],
-    registered: &[(ids::WorkerId, super::SharedWorkerFactory)],
-) -> Result<(), error::SimError> {
-    let available: BTreeSet<ids::WorkerId> = registered.iter().map(|(id, _)| *id).collect();
-
-    if let Some(&missing) = recorded.iter().find(|id| !available.contains(id)) {
-        return Err(error::SimError::Core(core_error::CoreError::UnknownWorker(
-            missing,
-        )));
-    }
-
-    Ok(())
-}
-
 impl<'a> IntoFuture for ScenarioReplay<'a> {
     type Output = Result<sim::SimOutcome, error::SimError>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
@@ -140,7 +124,7 @@ impl<'a> IntoFuture for ScenarioReplay<'a> {
 
 #[cfg(test)]
 mod tests {
-    use pgsim_core::policy;
+    use pgsim_core::{error as core_error, ids, policy};
 
     use super::*;
 
@@ -152,10 +136,15 @@ mod tests {
                 .worker_at(1u32, |_| async { Ok(()) })
                 .unwrap();
 
-        assert!(validate_replay_workers(&[ids::WorkerId(1)], &scenario.workers).is_ok());
+        assert!(
+            super::super::validate_replay_workers(&[ids::WorkerId(1)], &scenario.workers).is_ok()
+        );
 
-        let err = validate_replay_workers(&[ids::WorkerId(1), ids::WorkerId(9)], &scenario.workers)
-            .unwrap_err();
+        let err = super::super::validate_replay_workers(
+            &[ids::WorkerId(1), ids::WorkerId(9)],
+            &scenario.workers,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             error::SimError::Core(core_error::CoreError::UnknownWorker(ids::WorkerId(9)))
