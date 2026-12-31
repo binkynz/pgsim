@@ -5410,22 +5410,29 @@ func TestExternalFaultSidecarAndRunnerArgs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseExternalFaultSpec colon label: %v", err)
 		}
-		if colonSpec.Worker != 1 || !colonSpec.HasLabel || colonSpec.Label.String() != "stripe:charge" || colonSpec.Occurrence != 0 || colonSpec.Fault != ExternalFaultTimeout || colonSpec.String() != "w1:stripe:charge:0:timeout" {
+		colonLabel, colonHasLabel := colonSpec.Label()
+		if colonSpec.Worker() != 1 || !colonHasLabel || colonLabel.String() != "stripe:charge" || colonSpec.Occurrence() != 0 || colonSpec.Fault() != ExternalFaultTimeout || colonSpec.String() != "w1:stripe:charge:0:timeout" {
 			t.Fatalf("unexpected colonSpec: %+v", colonSpec)
 		}
 		unlabeledSpec, err := ParseExternalFaultSpec("1:0:unavailable")
 		if err != nil {
 			t.Fatalf("ParseExternalFaultSpec unlabeled: %v", err)
 		}
-		if unlabeledSpec.Worker != 1 || unlabeledSpec.HasLabel || unlabeledSpec.Occurrence != 0 || unlabeledSpec.Fault != ExternalFaultUnavailable || unlabeledSpec.String() != "1:0:unavailable" {
+		_, unlabeledHasLabel := unlabeledSpec.Label()
+		if unlabeledSpec.Worker() != 1 || unlabeledHasLabel || unlabeledSpec.Occurrence() != 0 || unlabeledSpec.Fault() != ExternalFaultUnavailable || unlabeledSpec.String() != "1:0:unavailable" {
 			t.Fatalf("unexpected unlabeledSpec: %+v", unlabeledSpec)
 		}
 		labeledSpec, err := ParseExternalFaultSpec("w2:refund:3:ambiguous_outcome")
 		if err != nil {
 			t.Fatalf("ParseExternalFaultSpec labeled: %v", err)
 		}
-		if labeledSpec.Worker != 2 || !labeledSpec.HasLabel || labeledSpec.Label.String() != "refund" || labeledSpec.Occurrence != 3 || labeledSpec.Fault != ExternalFaultAmbiguousOutcome || labeledSpec.String() != "w2:refund:3:ambiguous_outcome" {
+		labeledLabel, labeledHasLabel := labeledSpec.Label()
+		if labeledSpec.Worker() != 2 || !labeledHasLabel || labeledLabel.String() != "refund" || labeledSpec.Occurrence() != 3 || labeledSpec.Fault() != ExternalFaultAmbiguousOutcome || labeledSpec.String() != "w2:refund:3:ambiguous_outcome" {
 			t.Fatalf("unexpected labeledSpec: %+v", labeledSpec)
+		}
+		var zeroSpec ExternalFaultSpec
+		if zeroSpec.String() != "" {
+			t.Fatalf("expected zero ExternalFaultSpec.String() == \"\", got %q", zeroSpec.String())
 		}
 
 		// WithExternalFaults must validate all entries without partially mutating config.

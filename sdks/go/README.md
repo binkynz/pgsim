@@ -2,7 +2,7 @@
 
 Zero-dependency Go 1.22+ SDK (`go.mod` has no external requirements) for deterministic simulation testing against real PostgreSQL. Run your normal `pgx` code through the `pgsim` proxy to control concurrency, inject faults, shrink failures, and replay redacted `.trace` files.
 
-The SDK locates `pgsim` from an explicit path, `PGSIM_BIN`, a cached release binary, or `PATH`. `EnsureBinary` can download a verified release binary on Linux/macOS; during `0.1.0-dev` (or on Windows), build `pgsim` from source and set `PGSIM_BIN`.
+The SDK locates `pgsim` from an explicit path, `PGSIM_BIN`, a cached release binary, or `PATH`. `EnsureBinary` can download a verified release binary on Linux/macOS; on Windows, build `pgsim` from source and set `PGSIM_BIN`.
 
 ## Quickstart (`StartSidecar`)
 

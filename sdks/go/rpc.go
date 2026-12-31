@@ -18,7 +18,7 @@ const (
 	// ProtocolVersion is the Control RPC protocol version negotiated by Hello.
 	ProtocolVersion uint32 = 1
 	// SDKVersion is the version string advertised by the Go SDK.
-	SDKVersion = "0.1.0-dev"
+	SDKVersion = "0.1.0"
 	// MaxCheckpointLabelBytes caps validated checkpoint labels in UTF-8 bytes.
 	MaxCheckpointLabelBytes = 128
 	// MaxEffectLabelBytes caps validated external effect labels in UTF-8 bytes.

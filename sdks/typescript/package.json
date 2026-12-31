@@ -1,6 +1,6 @@
 {
   "name": "@pgsim/sdk",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "description": "Zero-dependency TypeScript SDK for pgsim deterministic PostgreSQL simulation",
   "type": "module",
   "main": "./dist/index.js",

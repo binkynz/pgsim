@@ -10,7 +10,7 @@ Drivers like `pg` are optional. Built ESM output and `.d.ts` files ship in `dist
 cd sdks/typescript && npm install && npm run build && npm run typecheck && npm run typecheck:dist && npm test
 ```
 
-The SDK resolves `pgsim` from an explicit `binary` option, `PGSIM_BIN`, an optional `@pgsim/cli-<os>-<arch>` package, or `PATH`. During `0.1.0-dev` (or on Windows), build `pgsim` from source and set `PGSIM_BIN`.
+The SDK resolves `pgsim` from an explicit `binary` option, `PGSIM_BIN`, an optional `@pgsim/cli-<os>-<arch>` package, or `PATH`. On Windows, build `pgsim` from source and set `PGSIM_BIN`.
 
 ## Quickstart (`ProxySidecar`)
 

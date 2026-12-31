@@ -4,7 +4,7 @@ members = ["crates/*", "examples/rust"]
 exclude = ["verification/*"]
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -26,11 +26,11 @@ too_many_arguments = "deny"
 type_complexity = "deny"
 
 [workspace.dependencies]
-pgwire-core = { version = "0.1.0-dev", path = "crates/pgwire-core" }
-pgsim-core = { version = "0.1.0-dev", path = "crates/pgsim-core" }
-pgsim-proxy = { version = "0.1.0-dev", path = "crates/pgsim-proxy" }
-pgsim = { version = "0.1.0-dev", path = "crates/pgsim" }
-pgsim-testdb = { version = "0.1.0-dev", path = "crates/pgsim-testdb" }
+pgwire-core = { version = "0.1.0", path = "crates/pgwire-core" }
+pgsim-core = { version = "0.1.0", path = "crates/pgsim-core" }
+pgsim-proxy = { version = "0.1.0", path = "crates/pgsim-proxy" }
+pgsim = { version = "0.1.0", path = "crates/pgsim" }
+pgsim-testdb = { version = "0.1.0", path = "crates/pgsim-testdb" }
 
 bolero = "0.13"
 bytes = "1"

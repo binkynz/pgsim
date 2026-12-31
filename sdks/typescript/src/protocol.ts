@@ -1,4 +1,4 @@
-export const SDK_VERSION = "0.1.0-dev";
+export const SDK_VERSION = "0.1.0";
 
 export type { JsonArray, JsonObject, JsonPrimitive, JsonValue } from "./json.ts";
 export {

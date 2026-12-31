@@ -10,7 +10,7 @@ pip install -e "./sdks/python[bin]"      # prebuilt pgsim binary (tagged release
 pip install -e "./sdks/python[psycopg]"  # optional PostgreSQL driver
 ```
 
-The SDK locates the `pgsim` binary from an explicit argument, `PGSIM_BIN`, your venv/scripts folder, or `PATH`. During `0.1.0-dev`, build `pgsim` from source and set `PGSIM_BIN`.
+The SDK locates the `pgsim` binary from an explicit argument, `PGSIM_BIN`, your venv/scripts folder, or `PATH`. On Windows, build `pgsim` from source and set `PGSIM_BIN`.
 
 ## Quickstart (`ProxySidecar`)
 

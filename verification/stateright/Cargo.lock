@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "pgsim-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "pgwire-core",
  "rand_chacha 0.10.1",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "pgsim-stateright"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "pgsim-core",
  "stateright",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "pgwire-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "thiserror",

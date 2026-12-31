@@ -11,7 +11,7 @@ Your App / Tests  <──>  pgsim Proxy  <──>  Real PostgreSQL
 
 `pgsim` sits on the PostgreSQL wire protocol between your concurrent workers and a real database server. Because it sees every query boundary and lock wait as it happens, it can pause workers to force rare interleavings, inject realistic database and network failures, shrink a failing run to a tiny reproducer, and replay that exact bug from a redacted trace file.
 
-> **Status:** `0.1.0-dev` (pre-release). Public APIs, CLI output schemas, and trace formats may change before `0.1.0`.
+> **Status:** `0.1.0` (initial release). Public APIs, CLI output schemas, and trace formats may still evolve before `1.0`.
 
 ## What Bugs It Catches
 

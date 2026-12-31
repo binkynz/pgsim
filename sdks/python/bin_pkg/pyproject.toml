@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pgsim-bin"
-version = "0.1.0-dev"
+version = "0.1.0"
 description = "Prebuilt pgsim CLI binary for deterministic PostgreSQL simulation"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"

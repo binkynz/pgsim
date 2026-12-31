@@ -186,6 +186,18 @@ jobs:
       - run: cargo run -p pgsim-examples --example catch_shrink_replay
         env:
           DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo run -p pgsim-examples --example deadlock_order
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo run -p pgsim-examples --example pooled_http_race
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo run -p pgsim-examples --example lease_expiry
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
+      - run: cargo run -p pgsim-examples --example outbox_payment
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/pgsim_test
 
   test-sdks:
     runs-on: ubuntu-latest

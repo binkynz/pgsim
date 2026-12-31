@@ -479,14 +479,28 @@ func parseU32Digits(raw, context, fieldName string) (uint32, error) {
 
 // ExternalFaultSpec is a parsed --external-fault specification matching
 // <worker>:<occurrence>:<fault> or <worker>:<label>:<occurrence>:<fault>.
+// Fields are unexported so values can only be constructed through ParseExternalFaultSpec.
 type ExternalFaultSpec struct {
-	Worker     WorkerID
-	Label      EffectLabel
-	HasLabel   bool
-	Occurrence uint32
-	Fault      ExternalFault
+	worker     WorkerID
+	label      EffectLabel
+	hasLabel   bool
+	occurrence uint32
+	fault      ExternalFault
 	raw        string
 }
+
+// Worker returns the target worker ID.
+func (s ExternalFaultSpec) Worker() WorkerID { return s.worker }
+
+// Label returns the effect label and true when the spec targets a specific label,
+// or the zero EffectLabel and false when it matches any label at Occurrence.
+func (s ExternalFaultSpec) Label() (EffectLabel, bool) { return s.label, s.hasLabel }
+
+// Occurrence returns the zero-based per-worker external-step occurrence index.
+func (s ExternalFaultSpec) Occurrence() uint32 { return s.occurrence }
+
+// Fault returns the scheduled external fault class.
+func (s ExternalFaultSpec) Fault() ExternalFault { return s.fault }
 
 // ParseExternalFaultSpec parses <worker>:<occurrence>:<fault> or
 // <worker>:<label>:<occurrence>:<fault>, preserving colons inside label losslessly.
@@ -531,11 +545,11 @@ func ParseExternalFaultSpec(raw string) (ExternalFaultSpec, error) {
 	}
 
 	return ExternalFaultSpec{
-		Worker:     WorkerID(workerVal),
-		Label:      label,
-		HasLabel:   hasLabel,
-		Occurrence: occurrence,
-		Fault:      fault,
+		worker:     WorkerID(workerVal),
+		label:      label,
+		hasLabel:   hasLabel,
+		occurrence: occurrence,
+		fault:      fault,
 		raw:        raw,
 	}, nil
 }
@@ -545,10 +559,13 @@ func (s ExternalFaultSpec) String() string {
 	if s.raw != "" {
 		return s.raw
 	}
-	if s.HasLabel {
-		return fmt.Sprintf("w%d:%s:%d:%s", s.Worker, s.Label, s.Occurrence, s.Fault)
+	if !s.hasLabel && s.fault == "" {
+		return ""
 	}
-	return fmt.Sprintf("w%d:%d:%s", s.Worker, s.Occurrence, s.Fault)
+	if s.hasLabel {
+		return fmt.Sprintf("w%d:%s:%d:%s", s.worker, s.label, s.occurrence, s.fault)
+	}
+	return fmt.Sprintf("w%d:%d:%s", s.worker, s.occurrence, s.fault)
 }
 
 // ChoiceDomain is a validated positive choice domain size (n >= 1).

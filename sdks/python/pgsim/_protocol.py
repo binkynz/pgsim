@@ -32,7 +32,7 @@ from .types import (
 )
 
 PROTOCOL_VERSION: Final[int] = 1
-SDK_VERSION: Final[str] = "0.1.0-dev"
+SDK_VERSION: Final[str] = "0.1.0"
 CLI_SCHEMA_VERSION: Final[int] = 1
 DEFAULT_RPC_TIMEOUT_SECONDS: Final[float] = 30.0
 DEFAULT_CLOSE_TIMEOUT_SECONDS: Final[float] = 1.0
