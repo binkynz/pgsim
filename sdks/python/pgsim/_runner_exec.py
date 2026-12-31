@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ._protocol import _validate_timeout
+from ._protocol import (
+    DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS,
+    DEFAULT_TERMINATE_GRACE_SECONDS,
+    _validate_timeout,
+)
 from .binary import resolve_binary
 from .errors import SidecarError, SidecarProtocolError
 from .types import (
@@ -19,6 +25,7 @@ from .types import (
     SqlFingerprint,
     WorkerId,
     _CANONICAL_UINT_RE,
+    _redact_url_credentials,
 )
 
 
@@ -168,6 +175,71 @@ def _append_common_tail(
     cmd.extend(extra_args)
 
 
+_SENSITIVE_KV_RE = re.compile(r"\b(?:ssl)?password\s*=", re.IGNORECASE)
+
+
+def _redact_command(cmd: Sequence[str]) -> list[str]:
+    sanitized: list[str] = []
+    redact_next = False
+    for arg in cmd:
+        if redact_next:
+            sanitized.append(_redact_url_credentials(arg))
+            redact_next = False
+            continue
+        if arg == "--upstream":
+            sanitized.append(arg)
+            redact_next = True
+            continue
+        if arg.startswith("--upstream="):
+            value = arg[len("--upstream=") :]
+            sanitized.append(f"--upstream={_redact_url_credentials(value)}")
+            continue
+        if "://" in arg or _SENSITIVE_KV_RE.search(arg) is not None:
+            sanitized.append(_redact_url_credentials(arg))
+            continue
+        sanitized.append(arg)
+    return sanitized
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    def _send_signal(sig: int) -> None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+
+    if proc.poll() is not None:
+        return
+    _send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=DEFAULT_TERMINATE_GRACE_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _send_signal(signal.SIGKILL)
+    try:
+        proc.wait(timeout=DEFAULT_TERMINATE_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _decode_stderr_tail(raw_stderr: str | bytes | None) -> str:
+    if isinstance(raw_stderr, bytes):
+        return raw_stderr.decode("utf-8", errors="replace").strip()[-400:]
+    if isinstance(raw_stderr, str):
+        return raw_stderr.strip()[-400:]
+    return ""
+
+
 def _run_cli_json(
     cmd: Sequence[str],
     *,
@@ -181,38 +253,60 @@ def _run_cli_json(
         child_env.update(env)
     child_cwd = os.fspath(cwd) if cwd is not None else None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
             env=child_env,
             cwd=child_cwd,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=(os.name == "posix"),
         )
-    except subprocess.TimeoutExpired as exc:
-        raw_stderr = exc.stderr
-        if isinstance(raw_stderr, bytes):
-            err_tail = raw_stderr.decode("utf-8", errors="replace").strip()[-400:]
-        elif isinstance(raw_stderr, str):
-            err_tail = raw_stderr.strip()[-400:]
-        else:
-            err_tail = ""
-        raise SidecarError(
-            f"pgsim command timed out after {timeout}s: {' '.join(cmd)}",
-            stderr=err_tail,
-        ) from exc
     except OSError as exc:
         raise SidecarError(
             f"failed to execute pgsim binary {cmd[0]!r}: {exc}",
         ) from exc
 
-    stderr_text = proc.stderr or ""
     try:
-        parsed = json.loads(proc.stdout)
+        stdout_text, stderr_text = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raw_stderr: str | bytes | None = exc.stderr
+        try:
+            _, drained_stderr = proc.communicate(timeout=DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS)
+            if drained_stderr:
+                raw_stderr = drained_stderr
+        except subprocess.TimeoutExpired as drain_exc:
+            if drain_exc.stderr:
+                raw_stderr = drain_exc.stderr
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        err_tail = _decode_stderr_tail(raw_stderr)
+        safe_cmd = " ".join(_redact_command(cmd))
+        raise SidecarError(
+            f"pgsim command timed out after {timeout}s: {safe_cmd}",
+            stderr=err_tail,
+        ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+
+    stderr_text = stderr_text or ""
+    stdout_text = stdout_text or ""
+    try:
+        parsed = json.loads(stdout_text)
     except json.JSONDecodeError as exc:
         stderr_tail = stderr_text.strip()[-400:]
-        stdout_tail = (proc.stdout or "").strip()[-400:]
+        stdout_tail = stdout_text.strip()[-400:]
         raise SidecarProtocolError(
             f"pgsim returned invalid JSON (exit={proc.returncode}): {exc}; "
             f"stdout={stdout_tail!r}; stderr={stderr_tail!r}",

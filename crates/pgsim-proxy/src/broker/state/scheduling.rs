@@ -1,7 +1,7 @@
 //! Step-pumping, arrival-wait grace timer (prefix arrival and step quiescence), worker parking,
 //! decision dispatch, and status helpers for [`super::BrokerState`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use pgsim_core::{coordinator, error as core_error, fault, ids, observer, policy};
 
@@ -17,6 +17,14 @@ where
     F: fault::FaultInjector + Send + 'static,
 {
     pub(super) fn pump_decisions(&mut self, out: &mut Vec<broker::effects::BrokerEffect>) {
+        self.pump_decisions_with_drain_delay(out, None);
+    }
+
+    pub(super) fn pump_decisions_with_drain_delay(
+        &mut self,
+        out: &mut Vec<broker::effects::BrokerEffect>,
+        delayed_drain_worker: Option<ids::WorkerId>,
+    ) {
         loop {
             if !self.health.is_healthy() {
                 return;
@@ -65,7 +73,7 @@ where
                 }
             };
 
-            if !self.dispatch_decision(decision, out) {
+            if !self.dispatch_decision(decision, delayed_drain_worker, out) {
                 return;
             }
         }
@@ -203,6 +211,7 @@ where
     fn dispatch_decision(
         &mut self,
         decision: coordinator::Decision,
+        delayed_drain_worker: Option<ids::WorkerId>,
         out: &mut Vec<broker::effects::BrokerEffect>,
     ) -> bool {
         match decision {
@@ -215,8 +224,17 @@ where
                 }
 
                 let targets = self.connections.live_pids_for_worker(worker);
+                let delay = if delayed_drain_worker == Some(worker) {
+                    self.config.proxy.lock_poll_interval
+                } else {
+                    Duration::ZERO
+                };
                 self.connections.mark_drain_in_flight(worker);
-                out.push(broker::effects::BrokerEffect::DrainWaiter { worker, targets });
+                out.push(broker::effects::BrokerEffect::DrainWaiter {
+                    worker,
+                    targets,
+                    delay,
+                });
                 false
             }
             coordinator::Decision::Deadlock(cycle) => {

@@ -2,7 +2,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Instant,
@@ -10,11 +9,7 @@ use std::{
 
 use clap::Args;
 use pgsim::{
-    core::{
-        choice, coordinator, error as core_error, fault, ids,
-        policy::{self, coverage},
-        shrink, trace,
-    },
+    core::{choice, fault, ids, policy, shrink, trace},
     shrink as shrink_runner,
 };
 use pgsim_proxy::config as proxy_config;
@@ -71,92 +66,6 @@ enum InitialTraceState {
     NotWritten,
 }
 
-/// Scheduling strategy used while evaluating shrink candidates.
-///
-/// Traces emitted by `BoundedExhaustive` (DPOR) carry a dummy `Seed(0)` rather than a PCT seed,
-/// so evaluating them under [`coverage::CoveragePolicy`] injects unrelated PCT choices at step 0
-/// and between preemption overrides. The [`Self::Sticky`] variant deterministically starts on the
-/// trace's initial worker, applies explicit preemption overrides, and otherwise stays on the
-/// previous runnable worker without introducing unrequested preemptions.
-#[derive(Debug, Clone)]
-enum ShrinkSchedulePolicy {
-    /// Coverage-guided PCT fallback used for PCT / sweep / fuzz traces.
-    Coverage(Box<coverage::CoveragePolicy>),
-    /// Deterministic sticky override policy used for DPOR (`BoundedExhaustive`) traces.
-    Sticky {
-        /// First worker observed in the original failing trace, if any.
-        first_worker: Option<ids::WorkerId>,
-        /// Explicit per-step worker overrides retained in the candidate.
-        preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId>,
-    },
-}
-
-impl policy::Policy for ShrinkSchedulePolicy {
-    fn exploration_mode(&self) -> policy::ExplorationMode {
-        match self {
-            Self::Coverage(inner) => inner.exploration_mode(),
-            Self::Sticky { .. } => policy::ExplorationMode::Scripted,
-        }
-    }
-
-    fn on_worker_registered(&mut self, worker: ids::WorkerId) {
-        if let Self::Coverage(inner) = self {
-            inner.on_worker_registered(worker);
-        }
-    }
-
-    fn pick(
-        &mut self,
-        step: ids::StepIndex,
-        runnable: &coordinator::NonEmptyWorkers,
-        last_worker: Option<ids::WorkerId>,
-    ) -> Result<ids::WorkerId, core_error::CoreError> {
-        match self {
-            Self::Coverage(inner) => inner.pick(step, runnable, last_worker),
-            Self::Sticky {
-                first_worker,
-                preemption_overrides,
-            } => {
-                if let Some(&target) = preemption_overrides.get(&step)
-                    && runnable.contains(target)
-                {
-                    return Ok(target);
-                }
-
-                if let Some(last) = last_worker
-                    && runnable.contains(last)
-                {
-                    return Ok(last);
-                }
-
-                if step == ids::StepIndex(0)
-                    && let Some(first) = *first_worker
-                    && runnable.contains(first)
-                {
-                    return Ok(first);
-                }
-
-                Ok(runnable.first())
-            }
-        }
-    }
-
-    fn on_step_completed(&mut self, step: ids::StepIndex, worker: ids::WorkerId) {
-        if let Self::Coverage(inner) = self {
-            inner.on_step_completed(step, worker);
-        }
-    }
-}
-
-/// Strategy derived from the input trace mode for selecting [`ShrinkSchedulePolicy`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShrinkScheduleMode {
-    /// Use [`coverage::CoveragePolicy`] backed by the trace's PCT seed.
-    CoveragePct,
-    /// Use [`ShrinkSchedulePolicy::Sticky`] anchored on the first recorded step's worker.
-    StickyFromFirstWorker(Option<ids::WorkerId>),
-}
-
 struct ShrinkEvalCtx<'a> {
     session: &'a harness::HarnessSession,
     best_trace: &'a RefCell<Option<(usize, trace::Trace)>>,
@@ -164,7 +73,7 @@ struct ShrinkEvalCtx<'a> {
     yield_budget: ids::YieldBudget,
     fault_policy: fault::FaultPolicy,
     lock_observation: proxy_config::LockObservationMode,
-    schedule_mode: ShrinkScheduleMode,
+    schedule_mode: shrink::ShrinkScheduleMode,
 }
 
 /// Minimizes `recorded` against an existing `session` for `--auto-shrink` in `explore`, `sweep`,
@@ -227,25 +136,17 @@ async fn run_core(
     let initial_size = initial.size();
     let seed = recorded.seed();
     // Relation locks are only consulted when the input trace came from BoundedExhaustive.
-    // Because `evaluate_candidate` drives `CoveragePolicy` and records `ExplorationMode::Pct`,
-    // re-shrinking a previously shrunk trace intentionally drops back to `WaitOnly` (relation
-    // locks are not consumed by `CoveragePolicy`).
+    // `BoundedExhaustive` traces use `StickyFromFirstWorker` (recording
+    // `ExplorationMode::Scripted`), while other modes use `CoveragePolicy`
+    // (`ExplorationMode::Pct`). Re-shrinking a previously shrunk trace therefore drops back to
+    // `WaitOnly` (relation locks are not consumed by either shrink replay mode).
     let lock_observation = match recorded.mode() {
         policy::ExplorationMode::BoundedExhaustive => {
             proxy_config::LockObservationMode::WaitAndRelationLocks
         }
         _ => proxy_config::LockObservationMode::WaitOnly,
     };
-    let schedule_mode = match recorded.mode() {
-        policy::ExplorationMode::BoundedExhaustive => {
-            let first_worker = recorded.events().iter().find_map(|event| match event {
-                trace::TraceEvent::Step { worker, .. } => Some(*worker),
-                _ => None,
-            });
-            ShrinkScheduleMode::StickyFromFirstWorker(first_worker)
-        }
-        _ => ShrinkScheduleMode::CoveragePct,
-    };
+    let schedule_mode = shrink::ShrinkScheduleMode::from_trace(recorded);
     let best_trace: RefCell<Option<(usize, trace::Trace)>> = RefCell::new(None);
     let eval_ctx = ShrinkEvalCtx {
         session,
@@ -331,44 +232,12 @@ async fn evaluate_candidate(
     }
 
     let run_index = ctx.session.next_run_index();
-    let preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId> = candidate
-        .preemptions()
-        .iter()
-        .map(|pt| (pt.step, pt.next_worker))
-        .collect();
-    let (sched_policy, recorded_mode) = match ctx.schedule_mode {
-        ShrinkScheduleMode::CoveragePct => {
-            let max_preemptions = ids::PreemptionBound(
-                u32::try_from(candidate.preemptions().len()).unwrap_or(u32::MAX),
-            );
-            let choice_prefix: Vec<choice::ChoiceValue> =
-                candidate.choices().iter().map(|c| c.value()).collect();
-            let input = coverage::EvolutionInput::new(
-                ctx.seed,
-                max_preemptions,
-                ctx.yield_budget,
-                candidate.faults().to_vec(),
-                choice_prefix,
-                preemption_overrides,
-            );
-
-            (
-                ShrinkSchedulePolicy::Coverage(Box::new(coverage::CoveragePolicy::new(
-                    &input,
-                    ids::EstimatedSteps::DEFAULT,
-                ))),
-                // Recorded as `Pct` because `CoveragePolicy` does not consume relation locks.
-                policy::ExplorationMode::Pct,
-            )
-        }
-        ShrinkScheduleMode::StickyFromFirstWorker(first_worker) => (
-            ShrinkSchedulePolicy::Sticky {
-                first_worker,
-                preemption_overrides,
-            },
-            policy::ExplorationMode::Scripted,
-        ),
-    };
+    let (sched_policy, recorded_mode) = ctx.schedule_mode.build_policy(
+        ctx.seed,
+        ctx.yield_budget,
+        ids::EstimatedSteps::DEFAULT,
+        candidate,
+    );
     let fault_plan = fault::FaultPlan::new(candidate.faults().to_vec(), ctx.fault_policy);
     let choice_oracle = Some(Box::new(choice::SparseChoices::new(candidate.choices()))
         as Box<dyn choice::ChoiceOracle + Send>);

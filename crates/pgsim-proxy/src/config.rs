@@ -151,10 +151,19 @@ enum RedactMode {
 }
 
 /// Parsed authority userinfo (`user[:password]`) stored once at parse time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct UserInfo {
     user: String,
     password: Option<String>,
+}
+
+impl fmt::Debug for UserInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserInfo")
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl UserInfo {
@@ -253,10 +262,24 @@ impl EndpointTarget {
 }
 
 /// Single parsed `key` or `key=value` query pair retaining percent-encoded wire form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct QueryParam {
     key: String,
     value: Option<String>,
+}
+
+impl fmt::Debug for QueryParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_value = match self.value.as_deref() {
+            Some(_) if is_sensitive_param_key(&self.key) => Some("***"),
+            other => other,
+        };
+
+        f.debug_struct("QueryParam")
+            .field("key", &self.key)
+            .field("value", &masked_value)
+            .finish()
+    }
 }
 
 impl QueryParam {
@@ -272,17 +295,25 @@ impl QueryParam {
             },
         }
     }
+
+    fn fmt_with_mode(&self, f: &mut fmt::Formatter<'_>, mode: RedactMode) -> fmt::Result {
+        f.write_str(&self.key)?;
+
+        if let Some(value) = self.value.as_deref() {
+            if matches!(mode, RedactMode::Redact) && is_sensitive_param_key(&self.key) {
+                f.write_str("=***")?;
+            } else {
+                write!(f, "={value}")?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl fmt::Display for QueryParam {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.key)?;
-
-        if let Some(value) = self.value.as_deref() {
-            write!(f, "={value}")?;
-        }
-
-        Ok(())
+        self.fmt_with_mode(f, RedactMode::Verbatim)
     }
 }
 
@@ -364,10 +395,7 @@ impl QueryParams {
 
         self.0 = kept;
     }
-}
-
-impl fmt::Display for QueryParams {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_with_mode(&self, f: &mut fmt::Formatter<'_>, mode: RedactMode) -> fmt::Result {
         if self.0.is_empty() {
             return Ok(());
         }
@@ -378,10 +406,16 @@ impl fmt::Display for QueryParams {
             if idx > 0 {
                 f.write_str("&")?;
             }
-            write!(f, "{param}")?;
+            param.fmt_with_mode(f, mode)?;
         }
 
         Ok(())
+    }
+}
+
+impl fmt::Display for QueryParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_mode(f, RedactMode::Verbatim)
     }
 }
 
@@ -606,7 +640,7 @@ impl UpstreamEndpoint {
         }
 
         f.write_str(&self.path)?;
-        write!(f, "{}", self.query)
+        self.query.fmt_with_mode(f, mode)
     }
 
     fn parse_target(
@@ -679,22 +713,189 @@ impl UpstreamEndpoint {
     }
 }
 
-/// Redacts any password in `scheme://user:password@host...` for safe error reporting.
-pub(crate) fn redact_url_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, suffix) = rest.split_at(authority_end);
-    let Some((userinfo, host_port)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    let redacted_userinfo = userinfo.split_once(':').map_or_else(
+/// Returns `true` for connection-parameter keys whose values carry secrets.
+fn is_sensitive_param_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("password") || key.eq_ignore_ascii_case("sslpassword")
+}
+
+/// Redacts `user:password` authority info to `user:***`.
+fn redact_userinfo_segment(userinfo: &str) -> String {
+    userinfo.split_once(':').map_or_else(
         || userinfo.to_owned(),
         |(user, _pass)| format!("{user}:***"),
-    );
+    )
+}
 
-    format!("{scheme}://{redacted_userinfo}@{host_port}{suffix}")
+/// Redacts sensitive query parameters (`password=...`, `sslpassword=...`) in a URL suffix.
+fn redact_query_suffix(suffix: &str) -> String {
+    let Some(q_start) = suffix.find('?') else {
+        return suffix.to_owned();
+    };
+    let (before_query, after_qmark) = suffix.split_at(q_start + 1);
+    let (query, fragment) = match after_qmark.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (after_qmark, None),
+    };
+
+    let mut out = String::with_capacity(suffix.len());
+    out.push_str(before_query);
+
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((key, _val)) = pair.split_once('=')
+            && is_sensitive_param_key(key)
+        {
+            out.push_str(key);
+            out.push_str("=***");
+        } else {
+            out.push_str(pair);
+        }
+    }
+
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+
+    out
+}
+
+fn is_kv_boundary_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\r' | b'\n' | b'?' | b'&' | b';' | b','
+    )
+}
+
+fn is_unquoted_stop_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'&' | b';')
+}
+
+/// Redacts `password=`/`sslpassword=` libpq keyword/value parameters (allowing optional horizontal
+/// whitespace around `=`, `;`/`?`/`&`/`,` key boundaries, and single- or double-quoted values
+/// with backslash escapes).
+fn redact_libpq_kv_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+
+    while idx < bytes.len() {
+        let at_boundary = idx == 0 || is_kv_boundary_byte(bytes[idx - 1]);
+        if at_boundary {
+            let mut matched = false;
+            for candidate in ["sslpassword", "password"] {
+                let end = idx + candidate.len();
+                if end <= bytes.len() && bytes[idx..end].eq_ignore_ascii_case(candidate.as_bytes())
+                {
+                    let mut eq_idx = end;
+                    while eq_idx < bytes.len() && matches!(bytes[eq_idx], b' ' | b'\t') {
+                        eq_idx += 1;
+                    }
+                    if eq_idx < bytes.len() && bytes[eq_idx] == b'=' {
+                        let mut val_start = eq_idx + 1;
+                        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                            val_start += 1;
+                        }
+                        out.push_str(&input[idx..val_start]);
+                        idx = val_start;
+
+                        if idx < bytes.len() && matches!(bytes[idx], b'\'' | b'"') {
+                            let quote = bytes[idx];
+                            idx += 1;
+                            while idx < bytes.len() {
+                                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                                    idx += 2;
+                                } else if bytes[idx] == quote {
+                                    idx += 1;
+                                    break;
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                        } else {
+                            while idx < bytes.len() && !is_unquoted_stop_byte(bytes[idx]) {
+                                idx += 1;
+                            }
+                        }
+
+                        out.push_str("***");
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Redacts any password in URL userinfo, query parameters, malformed authorities containing
+/// unencoded `/` or `?` before `@`, or scheme-less libpq conninfo / `user:pass@host` strings.
+pub(crate) fn redact_url_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        let kv_redacted = redact_libpq_kv_secrets(url);
+        let (before_frag, frag) = match kv_redacted.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (kv_redacted.as_str(), None),
+        };
+        let (before_query, query_suffix) = match before_frag.find('?') {
+            Some(pos) => (&before_frag[..pos], &before_frag[pos..]),
+            None => (before_frag, ""),
+        };
+        let redacted_head = match before_query.rsplit_once('@') {
+            Some((userinfo, host_path)) if userinfo.contains(':') => {
+                format!("{}@{host_path}", redact_userinfo_segment(userinfo))
+            }
+            _ => before_query.to_owned(),
+        };
+        let redacted_query = redact_query_suffix(query_suffix);
+
+        return match frag {
+            Some(f) => format!("{redacted_head}{redacted_query}#{f}"),
+            None => format!("{redacted_head}{redacted_query}"),
+        };
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        let redacted_userinfo = redact_userinfo_segment(userinfo);
+        let redacted_suffix = redact_query_suffix(suffix);
+
+        return format!("{scheme}://{redacted_userinfo}@{host_port}{redacted_suffix}");
+    }
+
+    // Handle malformed URLs with unencoded `/` or `?` inside userinfo before `@`.
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (rest, None),
+    };
+    if let Some((before_at, after_at)) = before_frag.rsplit_once('@')
+        && before_at.contains(':')
+    {
+        let redacted_userinfo = redact_userinfo_segment(before_at);
+        let redacted_after = redact_query_suffix(after_at);
+
+        return match frag {
+            Some(f) => format!("{scheme}://{redacted_userinfo}@{redacted_after}#{f}"),
+            None => format!("{scheme}://{redacted_userinfo}@{redacted_after}"),
+        };
+    }
+
+    format!("{scheme}://{authority}{}", redact_query_suffix(suffix))
 }
 
 fn percent_encode_with(input: &str, should_encode: impl Fn(u8) -> bool) -> String {
@@ -946,5 +1147,118 @@ mod tests {
             empty_user.redacted_url(),
             "postgres://:***@127.0.0.1:5432/db"
         );
+    }
+
+    #[test]
+    fn upstream_endpoint_and_proxy_config_debug_mask_passwords() {
+        let ep = UpstreamEndpoint::parse(
+            "postgres://alice:ultra-secret@127.0.0.1:5432/db?password=query-secret&sslpassword=tls-secret",
+        )
+        .unwrap();
+        let cfg = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), ep.clone());
+
+        let ep_debug = format!("{ep:?}");
+        let cfg_debug = format!("{cfg:?}");
+        assert!(
+            !ep_debug.contains("ultra-secret"),
+            "Endpoint Debug leaked password: {ep_debug}"
+        );
+        assert!(
+            !ep_debug.contains("query-secret"),
+            "Endpoint Debug leaked query password: {ep_debug}"
+        );
+        assert!(
+            !ep_debug.contains("tls-secret"),
+            "Endpoint Debug leaked sslpassword: {ep_debug}"
+        );
+        assert!(
+            !cfg_debug.contains("ultra-secret"),
+            "ProxyConfig Debug leaked password: {cfg_debug}"
+        );
+        assert!(
+            !cfg_debug.contains("query-secret"),
+            "ProxyConfig Debug leaked query password: {cfg_debug}"
+        );
+        assert!(
+            !cfg_debug.contains("tls-secret"),
+            "ProxyConfig Debug leaked sslpassword: {cfg_debug}"
+        );
+        assert!(
+            ep_debug.contains("***"),
+            "expected masked password in Debug: {ep_debug}"
+        );
+
+        let redacted = ep.redacted_url();
+        assert!(
+            !redacted.contains("ultra-secret"),
+            "leaked userinfo: {redacted}"
+        );
+        assert!(
+            !redacted.contains("query-secret"),
+            "leaked password param: {redacted}"
+        );
+        assert!(
+            !redacted.contains("tls-secret"),
+            "leaked sslpassword param: {redacted}"
+        );
+        assert_eq!(
+            redacted,
+            "postgres://alice:***@127.0.0.1:5432/db?password=***&sslpassword=***"
+        );
+    }
+
+    #[test]
+    fn redact_url_credentials_handles_query_malformed_and_schemeless_inputs() {
+        let query = redact_url_credentials(
+            "postgres://alice@127.0.0.1:5432/db?sslmode=disable&password=qsecret&sslpassword=tsecret",
+        );
+        assert_eq!(
+            query,
+            "postgres://alice@127.0.0.1:5432/db?sslmode=disable&password=***&sslpassword=***"
+        );
+
+        let slash_in_pw = redact_url_credentials("postgres://alice:foo/bar@127.0.0.1:5432/db");
+        assert!(!slash_in_pw.contains("foo/bar"), "leaked: {slash_in_pw}");
+        assert!(
+            slash_in_pw.contains("alice:***@127.0.0.1:5432/db"),
+            "{slash_in_pw}"
+        );
+
+        let qmark_in_pw = redact_url_credentials("postgres://alice:foo?bar@127.0.0.1:5432/db");
+        assert!(!qmark_in_pw.contains("foo?bar"), "leaked: {qmark_in_pw}");
+        assert!(
+            qmark_in_pw.contains("alice:***@127.0.0.1:5432/db"),
+            "{qmark_in_pw}"
+        );
+
+        let kv = redact_url_credentials(
+            "host=127.0.0.1 user=alice password='my secret\\'s' sslpassword=tls-pw dbname=app",
+        );
+        assert!(!kv.contains("my secret"), "leaked: {kv}");
+        assert!(!kv.contains("tls-pw"), "leaked: {kv}");
+        assert_eq!(
+            kv,
+            "host=127.0.0.1 user=alice password=*** sslpassword=*** dbname=app"
+        );
+
+        let spaced_kv = redact_url_credentials("password = secret");
+        assert!(!spaced_kv.contains("secret"), "leaked: {spaced_kv}");
+        assert_eq!(spaced_kv, "password = ***");
+
+        let double_quoted_kv = redact_url_credentials(r#"password="my secret\"s" dbname=app"#);
+        assert!(
+            !double_quoted_kv.contains("my secret"),
+            "leaked: {double_quoted_kv}"
+        );
+        assert_eq!(double_quoted_kv, "password=*** dbname=app");
+
+        let semicolon_kv = redact_url_credentials("host=127.0.0.1;password=secret");
+        assert!(!semicolon_kv.contains("secret"), "leaked: {semicolon_kv}");
+        assert_eq!(semicolon_kv, "host=127.0.0.1;password=***");
+
+        let schemeless = redact_url_credentials("alice:s3cr3t@127.0.0.1:5432/db?password=qpw");
+        assert!(!schemeless.contains("s3cr3t"), "leaked: {schemeless}");
+        assert!(!schemeless.contains("qpw"), "leaked: {schemeless}");
+        assert_eq!(schemeless, "alice:***@127.0.0.1:5432/db?password=***");
     }
 }

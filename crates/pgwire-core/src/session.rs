@@ -549,7 +549,7 @@ impl ActiveExchange {
                 return Err(Self::unexpected_backend_error(self.exchange(), msg));
             }
             // The ONLY place tx_status is mutated.
-            backend::BackendView::ReadyForQuery { status } => self.on_ready_for_query(*status),
+            backend::BackendView::ReadyForQuery { status } => self.on_ready_for_query(*status)?,
             backend::BackendView::CommandComplete(tag) => BackendEvent::CommandComplete {
                 kind: tag.kind(),
                 tx_status_before: self.tx_status,
@@ -741,9 +741,18 @@ impl ActiveExchange {
         }
     }
 
-    fn on_ready_for_query(&mut self, status: backend::TransactionStatus) -> BackendEvent {
+    fn on_ready_for_query(
+        &mut self,
+        status: backend::TransactionStatus,
+    ) -> Result<BackendEvent, error::WireError> {
+        if self.queued.pop_front().is_none() {
+            return Err(error::WireError::InvalidProtocolState {
+                phase: self.exchange().as_str(),
+                event: "ReadyForQuery",
+            });
+        }
+
         self.tx_status = status;
-        let _ = self.queued.pop_front();
         self.substate = self.next_head_substate();
         let unit = if matches!(self.substate, ExchangeSubstate::Idle) {
             UnitCompletion::Completed
@@ -751,7 +760,7 @@ impl ActiveExchange {
             UnitCompletion::InProgress
         };
 
-        BackendEvent::ReadyForQuery { status, unit }
+        Ok(BackendEvent::ReadyForQuery { status, unit })
     }
 
     fn on_error_response(&mut self, fields: &backend::ErrorFields<'_>) -> BackendEvent {

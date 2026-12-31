@@ -98,6 +98,9 @@ export interface CommonRunnerOptions {
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cwd?: string;
+  /**
+   * Maximum execution time in milliseconds. Defaults to `DEFAULT_CLI_TIMEOUT_MS` (120,000ms).
+   */
   readonly timeoutMs?: number;
 }
 

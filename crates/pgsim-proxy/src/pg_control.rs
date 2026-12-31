@@ -479,30 +479,25 @@ impl ControlPg {
         })
     }
 
-    async fn run_terminate_and_wait(
-        &self,
+    async fn terminate_and_wait_loop<Term, TermFut, Alive, AliveFut>(
         pid: cancel::BackendPid,
         timeout: Duration,
         poll_interval: Duration,
-    ) -> Result<(), error::ProxyError> {
-        let _ = self
-            .client
-            .query("SELECT pg_terminate_backend($1)", &[&pid.0])
-            .await?;
-
+        mut terminate: Term,
+        mut is_alive: Alive,
+    ) -> Result<(), error::ProxyError>
+    where
+        Term: FnMut() -> TermFut,
+        TermFut: std::future::Future<Output = Result<(), error::ProxyError>>,
+        Alive: FnMut() -> AliveFut,
+        AliveFut: std::future::Future<Output = Result<bool, error::ProxyError>>,
+    {
         let deadline = Instant::now() + timeout;
 
         loop {
-            let row = self
-                .client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
-                    &[&pid.0],
-                )
-                .await?;
-            let still_alive: bool = row.get(0);
+            terminate().await?;
 
-            if !still_alive {
+            if !is_alive().await? {
                 return Ok(());
             }
 
@@ -512,6 +507,37 @@ impl ControlPg {
 
             sleep(poll_interval).await;
         }
+    }
+
+    async fn run_terminate_and_wait(
+        &self,
+        pid: cancel::BackendPid,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<(), error::ProxyError> {
+        Self::terminate_and_wait_loop(
+            pid,
+            timeout,
+            poll_interval,
+            || async {
+                let _ = self
+                    .client
+                    .query("SELECT pg_terminate_backend($1)", &[&pid.0])
+                    .await?;
+                Ok(())
+            },
+            || async {
+                let row = self
+                    .client
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                        &[&pid.0],
+                    )
+                    .await?;
+                Ok(row.get(0))
+            },
+        )
+        .await
     }
 
     async fn run_reset_sql(&self, sql: &str) -> Result<(), error::ProxyError> {
@@ -572,5 +598,32 @@ mod tests {
             ControlPg::parse_isolation("serializable"),
             fault::IsolationLevel::Serializable
         );
+    }
+
+    #[tokio::test]
+    async fn terminate_and_wait_retries_terminate_until_backend_exits() {
+        let pid = cancel::BackendPid(42);
+        let mut terminate_calls = 0usize;
+        let mut alive_calls = 0usize;
+
+        ControlPg::terminate_and_wait_loop(
+            pid,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            || {
+                terminate_calls += 1;
+                async { Ok(()) }
+            },
+            || {
+                alive_calls += 1;
+                let still_alive = alive_calls < 3;
+                async move { Ok(still_alive) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(terminate_calls, 3);
+        assert_eq!(alive_calls, 3);
     }
 }

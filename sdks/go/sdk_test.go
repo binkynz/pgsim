@@ -1739,11 +1739,12 @@ func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartSidecar: %v", err)
 		}
-		if err := sidecar.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
+		err = sidecar.Close()
+		var se *SidecarError
+		if !errors.As(err, &se) || !strings.Contains(se.Message, "trace must be a JSON object") {
+			t.Fatalf("expected Close() to return SidecarError for malformed completed event, got %T: %v", err, err)
 		}
 		_, err = sidecar.CompletedEvent()
-		var se *SidecarError
 		if !errors.As(err, &se) || !strings.Contains(se.Message, "trace must be a JSON object") {
 			t.Fatalf("expected SidecarError for malformed completed event, got %T: %v", err, err)
 		}
@@ -3165,6 +3166,251 @@ func TestProofCarryingDomainTypesAndSidecarModes(t *testing.T) {
 		}
 		if resp, poison, err := parseRPCResponse("x", []byte(`{"status":"future_status"}`)); err != nil || poison || resp.statusName() != "future_status" {
 			t.Fatalf("unexpected unknown status result: (%T, %v, %v)", resp, poison, err)
+		}
+	})
+}
+
+func TestSegmentBRegressions(t *testing.T) {
+	t.Run("url_parse_errors_redact_credentials", func(t *testing.T) {
+		cases := []struct {
+			raw    string
+			secret string
+		}{
+			{"postgres://alice:topsecret@127.0.0.1:99999/db", "topsecret"},
+			{"postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "pw1"},
+			{"postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "qpass"},
+			{"postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "spass"},
+			{"postgres://alice:pa/ss?w=1@127.0.0.1:99999/db", "pa/ss?w=1"},
+			{"postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "pa/ss"},
+			{"postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "CapSecret"},
+			{"postgres:/alice:noscheme_pw@127.0.0.1:5432/db", "noscheme_pw"},
+			{"alice:bare_pw@127.0.0.1:5432/db", "bare_pw"},
+			{"host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "kv_secret"},
+			{"host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "ssl secret"},
+		}
+		for _, tc := range cases {
+			if got := redactURLCredentials(tc.raw); strings.Contains(got, tc.secret) {
+				t.Errorf("redactURLCredentials(%q) leaked %q: %q", tc.raw, tc.secret, got)
+			}
+			_, err := ParseEndpoint(tc.raw)
+			if err == nil {
+				t.Fatalf("ParseEndpoint(%q) unexpectedly succeeded", tc.raw)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("ParseEndpoint(%q) error leaked %q: %v", tc.raw, tc.secret, err)
+			}
+		}
+		if got := redactURLCredentials("postgres://127.0.0.1:5432/db?sslmode=disable"); got != "postgres://127.0.0.1:5432/db?sslmode=disable" {
+			t.Errorf("benign URL changed: %q", got)
+		}
+	})
+
+	t.Run("rpc_read_bounded_line_exact_and_crlf", func(t *testing.T) {
+		const limit = 16
+		newClient := func(data string) *ControlRPCClient {
+			return &ControlRPCClient{reader: bufio.NewReaderSize(strings.NewReader(data), 8)}
+		}
+		exactLF := strings.Repeat("a", limit) + "\n"
+		if got, err := newClient(exactLF).readBoundedLine("op", limit); err != nil || len(got) != limit {
+			t.Fatalf("exact LF: got (%q, %v), want len=%d", got, err, limit)
+		}
+		exactCRLF := strings.Repeat("b", limit) + "\r\n"
+		if got, err := newClient(exactCRLF).readBoundedLine("op", limit); err != nil || len(got) != limit {
+			t.Fatalf("exact CRLF: got (%q, %v), want len=%d", got, err, limit)
+		}
+		overLF := strings.Repeat("c", limit+1) + "\n"
+		if _, err := newClient(overLF).readBoundedLine("op", limit); err == nil {
+			t.Fatal("expected error for limit+1 LF")
+		}
+		overCRLF := strings.Repeat("d", limit+1) + "\r\n"
+		if _, err := newClient(overCRLF).readBoundedLine("op", limit); err == nil {
+			t.Fatal("expected error for limit+1 CRLF")
+		}
+	})
+
+	t.Run("stdout_event_writer_exact_and_crlf", func(t *testing.T) {
+		ready := `{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:5000","rpc_listen":"127.0.0.1:5001"}`
+		limit := len(ready)
+
+		runWrite := func(chunks ...string) (readyResult, *SidecarError) {
+			readyCh := make(chan readyResult, 1)
+			var runtimeErr *SidecarError
+			w := &stdoutEventWriter{
+				maxLine: limit,
+				readyCh: readyCh,
+				onError: func(err *SidecarError) { runtimeErr = err },
+			}
+			for _, ch := range chunks {
+				_, _ = w.Write([]byte(ch))
+			}
+			w.finish()
+			return <-readyCh, runtimeErr
+		}
+
+		if res, err := runWrite(ready + "\n"); res.err != nil || err != nil {
+			t.Fatalf("exact LF failed: (%v, %v)", res.err, err)
+		}
+		if res, err := runWrite(ready + "\r\n"); res.err != nil || err != nil {
+			t.Fatalf("exact CRLF failed: (%v, %v)", res.err, err)
+		}
+		// Split right between '\r' and '\n'.
+		if res, err := runWrite(ready+"\r", "\n"); res.err != nil || err != nil {
+			t.Fatalf("split exact CRLF failed: (%v, %v)", res.err, err)
+		}
+		if res, _ := runWrite(ready + " \n"); res.err == nil {
+			t.Fatal("expected error for limit+1 LF")
+		}
+		if res, _ := runWrite(ready + " \r\n"); res.err == nil {
+			t.Fatal("expected error for limit+1 CRLF")
+		}
+		if res, _ := runWrite(ready + "\r"); res.err == nil {
+			t.Fatal("expected error for limit+1 trailing CR at EOF")
+		}
+	})
+
+	t.Run("rpc_malformed_responses_poison", func(t *testing.T) {
+		poisonCases := []string{
+			`{"status":null}`,
+			`{"status":123}`,
+			`{"status":""}`,
+			`{"status":"error","message":null}`,
+			`{"status":"hello","pgsim_version":"0.1.0","capabilities":[]}`,
+			`{"status":"hello","protocol_version":null,"pgsim_version":"0.1.0","capabilities":[]}`,
+			`{"status":"hello","protocol_version":999,"pgsim_version":"0.1.0","capabilities":[]}`,
+			`{"status":"hello","protocol_version":1,"capabilities":[]}`,
+			`{"status":"hello","protocol_version":1,"pgsim_version":"0.1.0"}`,
+			`{"status":"hello","protocol_version":1,"pgsim_version":"0.1.0","capabilities":[null]}`,
+			`{"status":"choice"}`,
+			`{"status":"choice","value":null}`,
+			`{"status":"status","step":0}`,
+			`{"status":"status","workers":null,"step":0}`,
+			`{"status":"status","workers":{}}`,
+			`{"status":"status","workers":{},"step":null}`,
+			`{"status":"status","workers":{"01":"runnable"},"step":0}`,
+			`{"status":"status","workers":{"99999999999":"runnable"},"step":0}`,
+			`{"status":"status","workers":{"1":"bogus_state"},"step":0}`,
+		}
+		for _, raw := range poisonCases {
+			_, poison, err := parseRPCResponse("op", []byte(raw))
+			if err == nil || !poison {
+				t.Errorf("parseRPCResponse(%s) = (poison=%v, err=%v), want (poison=true, err!=nil)", raw, poison, err)
+			}
+		}
+	})
+
+	t.Run("sidecar_close_surfaces_malformed_completed_event", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test")
+		}
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			return map[string]any{"status": "ok"}
+		})
+		defer srv.close()
+
+		dir := t.TempDir()
+		script := filepath.Join(dir, "bad_completed.sh")
+		body := fmt.Sprintf(`#!/bin/sh
+printf '{"schema_version":1,"event":"ready","protocol_version":1,"pgsim_version":"0.1.0-dev","proxy_listen":"127.0.0.1:54321","rpc_listen":"%s"}\n'
+printf '{"schema_version":1,"event":"completed","trace":"not-an-object","observed_sites":[],"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"duration_ms":1}\n'
+sleep 0.1
+exit 0
+`, srv.addr().String())
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		sc, err := StartSidecar(
+			context.Background(),
+			"postgres://postgres@127.0.0.1:5432/db",
+			WithBinary(script),
+			WithStartupTimeout(5*time.Second),
+			WithShutdownTimeout(2*time.Second),
+		)
+		if err != nil {
+			t.Fatalf("StartSidecar: %v", err)
+		}
+		closeErr := sc.Close()
+		var se *SidecarError
+		if !errors.As(closeErr, &se) || se.Op != "completed" {
+			t.Fatalf("Close() err = %T (%v), want *SidecarError with Op=completed", closeErr, closeErr)
+		}
+	})
+
+	t.Run("runner_cancel_terminates_process_group", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test")
+		}
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "grandchild.pid")
+		termFile := filepath.Join(dir, "got_term")
+		script := filepath.Join(dir, "hang_pg.sh")
+		body := fmt.Sprintf(`#!/bin/sh
+trap 'echo term > "%s"; exit 143' TERM
+(sleep 30) &
+echo "$!" > "%s"
+wait
+`, termFile, pidFile)
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, _, _, err := runCLICommand(ctx, "explore", script, []string{}, nil)
+			done <- err
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		var pidBytes []byte
+		for time.Now().Before(deadline) {
+			data, err := os.ReadFile(pidFile)
+			if err == nil && strings.TrimSpace(string(data)) != "" {
+				pidBytes = data
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if len(pidBytes) == 0 {
+			cancel()
+			t.Fatal("grandchild pid file was not written")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("runCLICommand err = %v, want context.Canceled", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("runCLICommand did not terminate after context cancel")
+		}
+
+		if _, err := os.Stat(termFile); err != nil {
+			t.Fatalf("expected parent to receive SIGTERM from process-group cancel: %v", err)
+		}
+		var grandchildPID int
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(pidBytes)), "%d", &grandchildPID); err != nil {
+			t.Fatalf("parse grandchild pid %q: %v", string(pidBytes), err)
+		}
+		reapDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(reapDeadline) {
+			proc, err := os.FindProcess(grandchildPID)
+			if err != nil {
+				break
+			}
+			if runtime.GOOS == "linux" {
+				if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", grandchildPID)); statErr != nil {
+					return
+				}
+			} else if proc.Pid == 0 {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if runtime.GOOS == "linux" {
+			if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", grandchildPID)); statErr == nil {
+				t.Fatalf("grandchild pid %d still alive after process-group cancel", grandchildPID)
+			}
 		}
 	})
 }

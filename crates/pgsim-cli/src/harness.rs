@@ -28,9 +28,6 @@ pub(crate) use self::{session::HarnessSession, signal::TerminationMonitor};
 /// Grace period given to a child process to exit cleanly after RPC `Shutdown` or proxy exit.
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 
-/// Upper bound on graceful `ProxyRuntime::shutdown_with_timeout()` inside `run_once`.
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Proof-carrying non-empty external harness command parsed at the CLI boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HarnessCommand {
@@ -240,8 +237,8 @@ impl ExternalHarness {
 
     /// Returns [`error::CliError::Interrupted`] if a termination signal has been observed.
     pub(crate) fn check_interrupted(&self) -> Result<(), error::CliError> {
-        if let signal::TerminationState::Signalled(sig) = self.termination.state() {
-            return Err(error::CliError::Interrupted { signal: sig });
+        if let signal::TerminationState::Signalled { signal, .. } = self.termination.state() {
+            return Err(error::CliError::Interrupted { signal });
         }
 
         Ok(())
@@ -345,9 +342,17 @@ impl ExternalHarness {
             }
         };
 
-        let run_out = running
-            .shutdown_with_timeout_and_policy(RUNTIME_SHUTDOWN_TIMEOUT)
-            .await?;
+        let run_out = match running
+            .shutdown_with_cancel(server::RUNTIME_SHUTDOWN_TIMEOUT, async {
+                self.termination.wait().await.0
+            })
+            .await
+        {
+            Ok(res) => res?,
+            Err(sig) => {
+                return Err(error::CliError::Interrupted { signal: sig });
+            }
+        };
 
         self.check_interrupted()?;
 
@@ -382,7 +387,7 @@ impl ExternalHarness {
     {
         tokio::select! {
             biased;
-            sig = self.termination.wait() => {
+            (sig, _count) = self.termination.wait() => {
                 Err(error::CliError::Interrupted { signal: sig })
             }
             res = server::start_proxy_runtime(
@@ -425,6 +430,8 @@ impl ExternalHarness {
             cmd.env_remove("PGSIM_WORKERS");
         }
 
+        child::configure_process_group(&mut cmd);
+
         let spawned = cmd
             .spawn()
             .map_err(|source| error::CliError::ChildProcess {
@@ -432,7 +439,7 @@ impl ExternalHarness {
                 source,
             })?;
 
-        Ok(child::RunningChild::new(spawned))
+        Ok(child::RunningChild::new_in_process_group(spawned))
     }
 
     async fn await_child_or_abort<P>(
@@ -447,7 +454,7 @@ impl ExternalHarness {
     {
         tokio::select! {
             biased;
-            sig = self.termination.wait() => {
+            (sig, _count) = self.termination.wait() => {
                 guard.kill_and_wait().await;
                 let (_, _) = tokio::join!(
                     child::TailReader::finish(stdout_task),
@@ -500,7 +507,7 @@ impl ExternalHarness {
     ) -> Result<GraceOutcome, error::CliError> {
         tokio::select! {
             biased;
-            sig = self.termination.wait() => {
+            (sig, _count) = self.termination.wait() => {
                 guard.kill_and_wait().await;
                 Ok(GraceOutcome::Interrupted(sig))
             }

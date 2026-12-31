@@ -182,6 +182,7 @@ type Endpoint struct {
 // When the URL omits a port, DefaultPostgresPort (5432) is assumed.
 // Scheme, userinfo, path, non-empty query pairs, and #fragment are preserved verbatim.
 func ParseEndpoint(raw string) (Endpoint, error) {
+	safeURL := redactURLCredentials(raw)
 	var scheme, rest string
 	switch {
 	case strings.HasPrefix(raw, "postgres://"):
@@ -191,7 +192,7 @@ func ParseEndpoint(raw string) (Endpoint, error) {
 		scheme = "postgresql"
 		rest = strings.TrimPrefix(raw, "postgresql://")
 	default:
-		return Endpoint{}, fmt.Errorf("%w: %q expected postgres:// or postgresql:// scheme", ErrInvalidEndpoint, raw)
+		return Endpoint{}, fmt.Errorf("%w: %q expected postgres:// or postgresql:// scheme", ErrInvalidEndpoint, safeURL)
 	}
 
 	beforeFragment := rest
@@ -228,7 +229,7 @@ func ParseEndpoint(raw string) (Endpoint, error) {
 		hostPortRaw = authority[atIdx+1:]
 	}
 
-	hp, err := parseHostPortInternal(hostPortRaw, DefaultPostgresPort, true, false, ErrInvalidEndpoint, raw)
+	hp, err := parseHostPortInternal(hostPortRaw, DefaultPostgresPort, true, false, ErrInvalidEndpoint, safeURL)
 	if err != nil {
 		return Endpoint{}, err
 	}

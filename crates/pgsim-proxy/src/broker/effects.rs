@@ -23,6 +23,7 @@ pub(super) enum BrokerEffect {
     DrainWaiter {
         worker: ids::WorkerId,
         targets: Vec<(ids::ConnectionId, cancel::BackendPid)>,
+        delay: Duration,
     },
     /// Query `pg_locks` (`step_locks`) before finalizing a completing step.
     CaptureStepLocks {
@@ -87,6 +88,7 @@ pub(super) struct ControlExecutor<C> {
     control: Arc<C>,
     teardown_timeout: Duration,
     teardown_poll_interval: Duration,
+    in_flight_terminates: usize,
     tasks: JoinSet<ControlEvent>,
 }
 
@@ -103,12 +105,17 @@ where
             control,
             teardown_timeout,
             teardown_poll_interval,
+            in_flight_terminates: 0,
             tasks: JoinSet::new(),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
+    }
+
+    pub(super) const fn has_in_flight_terminates(&self) -> bool {
+        self.in_flight_terminates > 0
     }
 
     /// Spawns a non-`Stop` effect into the internal `JoinSet`.
@@ -136,10 +143,18 @@ where
                     }
                 });
             }
-            BrokerEffect::DrainWaiter { worker, targets } => {
+            BrokerEffect::DrainWaiter {
+                worker,
+                targets,
+                delay,
+            } => {
                 let control = Arc::clone(&self.control);
 
                 self.tasks.spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+
                     let result = Self::fetch_drain_blockers(&*control, worker, &targets).await;
 
                     ControlEvent::DrainWaiterPolled { worker, result }
@@ -176,6 +191,7 @@ where
                 let control = Arc::clone(&self.control);
                 let timeout = self.teardown_timeout;
                 let poll_interval = self.teardown_poll_interval;
+                self.in_flight_terminates = self.in_flight_terminates.saturating_add(1);
 
                 self.tasks.spawn(async move {
                     let result = control
@@ -197,7 +213,12 @@ where
     pub(super) async fn next_event(&mut self) -> Option<ControlEvent> {
         loop {
             match self.tasks.join_next().await? {
-                Ok(event) => return Some(event),
+                Ok(event) => {
+                    if matches!(event, ControlEvent::TerminateFinished { .. }) {
+                        self.in_flight_terminates = self.in_flight_terminates.saturating_sub(1);
+                    }
+                    return Some(event);
+                }
                 Err(join_err) if join_err.is_cancelled() => continue,
                 Err(join_err) => {
                     tracing::error!(%join_err, "control executor task panicked");
@@ -211,6 +232,7 @@ where
         self.tasks.abort_all();
 
         while self.tasks.join_next().await.is_some() {}
+        self.in_flight_terminates = 0;
     }
 
     async fn fetch_drain_blockers(

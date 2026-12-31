@@ -152,15 +152,26 @@ impl DporExplorer {
         self.config
     }
 
+    fn is_schedulable_backtrack(
+        &self,
+        prefix: &[ids::WorkerId],
+        node: &DporNode,
+        worker: ids::WorkerId,
+    ) -> bool {
+        !node.done.contains(&worker)
+            && !node.is_sleeping(worker)
+            && self.within_preemption_bound(prefix, worker, &node.enabled)
+    }
+
     fn find_next_backtrack(&self) -> Option<(Vec<ids::WorkerId>, ids::WorkerId)> {
         let mut best: Option<(Vec<ids::WorkerId>, ids::WorkerId)> = None;
 
         for (prefix, node) in &self.nodes {
-            let Some(&candidate) = node.backtrack.iter().find(|&&w| {
-                !node.done.contains(&w)
-                    && !node.is_sleeping(w)
-                    && self.within_preemption_bound(prefix, w, &node.enabled)
-            }) else {
+            let Some(&candidate) = node
+                .backtrack
+                .iter()
+                .find(|&&w| self.is_schedulable_backtrack(prefix, node, w))
+            else {
                 continue;
             };
 
@@ -338,10 +349,16 @@ impl DporExplorer {
             })
             .collect();
 
+        self.nodes.entry(prefix.clone()).or_default();
+
         let (already_covered, sleep_at_i, remaining) = {
-            let node = self.nodes.entry(prefix.clone()).or_default();
-            let covered = initial_set.iter().any(|q| {
-                node.done.contains(q) || (node.backtrack.contains(q) && !node.is_sleeping(*q))
+            let Some(node) = self.nodes.get(&prefix) else {
+                return;
+            };
+            let covered = initial_set.iter().any(|&q| {
+                node.done.contains(&q)
+                    || (node.backtrack.contains(&q)
+                        && self.is_schedulable_backtrack(&prefix, node, q))
             });
             let remaining: Vec<_> = enabled_i
                 .iter()
@@ -586,5 +603,72 @@ mod tests {
         assert!(!node_w0.backtrack.contains(&w2));
         // Non-sleeping w2 must be pushed to the ancestor prefix [] where bound 0 allows it.
         assert!(explorer.nodes[&Vec::new()].backtrack.contains(&w2));
+    }
+
+    #[test]
+    fn record_single_race_ignores_unschedulable_backtrack_entry_for_coverage() {
+        let w0 = ids::WorkerId(0);
+        let w1 = ids::WorkerId(1);
+        let re_1 =
+            dpor::dependence::AccessFootprint::from_locks([dpor::dependence::RelationLock {
+                relation: dpor::dependence::RelationOid(1),
+                mode: dpor::dependence::PgLockMode::RowExclusive,
+                grant: dpor::dependence::LockGrantState::Granted,
+            }]);
+        let as_2 =
+            dpor::dependence::AccessFootprint::from_locks([dpor::dependence::RelationLock {
+                relation: dpor::dependence::RelationOid(2),
+                mode: dpor::dependence::PgLockMode::AccessShare,
+                grant: dpor::dependence::LockGrantState::Granted,
+            }]);
+
+        let cfg = dpor::DporConfig::new(std::num::NonZeroUsize::new(8).unwrap())
+            .with_max_preemptions(Some(ids::PreemptionBound(0)));
+        let mut explorer = DporExplorer::new(cfg);
+
+        // Root node [] allows starting with w1 at 0 preemptions.
+        let root = explorer.nodes.entry(Vec::new()).or_default();
+        root.enabled = BTreeSet::from([w0, w1]);
+        root.done.insert(w0);
+
+        // At [w0], w1 is already in backtrack, not done, and not sleeping, yet switching w0 -> w1
+        // costs 1 preemption (> bound 0), so it must NOT suppress fallback backtracking to [].
+        let at_w0 = explorer.nodes.entry(vec![w0]).or_default();
+        at_w0.enabled = BTreeSet::from([w0, w1]);
+        at_w0.done.insert(w0);
+        at_w0.backtrack.insert(w1);
+
+        let steps = vec![
+            dpor::DporStepRecord {
+                step: ids::StepIndex(0),
+                worker: w0,
+                enabled: coordinator::NonEmptyWorkers::new([w0, w1]).unwrap(),
+                access: as_2,
+            },
+            dpor::DporStepRecord {
+                step: ids::StepIndex(1),
+                worker: w0,
+                enabled: coordinator::NonEmptyWorkers::new([w0, w1]).unwrap(),
+                access: re_1.clone(),
+            },
+            dpor::DporStepRecord {
+                step: ids::StepIndex(2),
+                worker: w1,
+                enabled: coordinator::NonEmptyWorkers::new([w1]).unwrap(),
+                access: re_1,
+            },
+        ];
+        let hb = dpor::race::HappensBefore::new(&steps);
+
+        explorer.record_single_race(&steps, &hb, 1, 2, w1);
+
+        assert!(
+            !explorer.is_schedulable_backtrack(&[w0], &explorer.nodes[&vec![w0]], w1),
+            "w1 exceeds preemption bound 0 at [w0]"
+        );
+        assert!(
+            explorer.nodes[&Vec::new()].backtrack.contains(&w1),
+            "unschedulable backtrack entry at [w0] must not suppress fallback to []"
+        );
     }
 }

@@ -279,11 +279,23 @@ func (s *ProxySidecar) recordExitErr(graceful bool, waitErr error) {
 	s.eventMu.Lock()
 	runtimeErr := s.runtimeErr
 	completed := s.completed.event
+	completedErr := s.completed.err
 	s.eventMu.Unlock()
 	if runtimeErr != nil && completed == nil {
 		copied := *runtimeErr
 		copied.Stderr = s.stderr.String()
 		s.closeErr = &copied
+		return
+	}
+	if runtimeErr == nil && completedErr != nil {
+		var se *SidecarError
+		if errors.As(completedErr, &se) {
+			copied := *se
+			copied.Stderr = s.stderr.String()
+			s.closeErr = &copied
+		} else {
+			s.closeErr = newSidecarError("completed", completedErr.Error(), s.stderr.String(), completedErr)
+		}
 		return
 	}
 	if graceful && waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) {

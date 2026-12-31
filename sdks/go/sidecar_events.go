@@ -285,7 +285,12 @@ func (w *stdoutEventWriter) Write(p []byte) (int, error) {
 		nl := bytes.IndexByte(remaining, '\n')
 		if nl == -1 {
 			if !w.tooLong {
-				if len(w.buf)+len(remaining) > w.maxLine {
+				newLen := len(w.buf) + len(remaining)
+				limit := w.maxLine
+				if remaining[len(remaining)-1] == '\r' {
+					limit = w.maxLine + 1
+				}
+				if newLen > limit {
 					w.tooLong = true
 					w.buf = nil
 				} else {
@@ -298,7 +303,20 @@ func (w *stdoutEventWriter) Write(p []byte) (int, error) {
 		chunk := remaining[:nl]
 		remaining = remaining[nl+1:]
 
-		if w.tooLong || len(w.buf)+len(chunk) > w.maxLine {
+		if w.tooLong {
+			w.tooLong = false
+			w.buf = nil
+			w.sendErrLocked(newSidecarError("stdout", fmt.Sprintf("stdout line exceeded %d bytes", w.maxLine), "", nil))
+			continue
+		}
+
+		endsWithCR := (len(chunk) > 0 && chunk[len(chunk)-1] == '\r') ||
+			(len(chunk) == 0 && len(w.buf) > 0 && w.buf[len(w.buf)-1] == '\r')
+		bodyLen := len(w.buf) + len(chunk)
+		if endsWithCR {
+			bodyLen--
+		}
+		if bodyLen > w.maxLine {
 			w.tooLong = false
 			w.buf = nil
 			w.sendErrLocked(newSidecarError("stdout", fmt.Sprintf("stdout line exceeded %d bytes", w.maxLine), "", nil))
@@ -306,6 +324,9 @@ func (w *stdoutEventWriter) Write(p []byte) (int, error) {
 		}
 
 		line := append(w.buf, chunk...)
+		if endsWithCR {
+			line = line[:len(line)-1]
+		}
 		w.buf = w.buf[:0]
 		w.handleLineLocked(line)
 	}
@@ -317,8 +338,8 @@ func (w *stdoutEventWriter) finish() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	wasTooLong := w.tooLong
-	if len(w.buf) > 0 && !w.tooLong {
+	wasTooLong := w.tooLong || len(w.buf) > w.maxLine
+	if len(w.buf) > 0 && !wasTooLong {
 		w.handleLineLocked(w.buf)
 	}
 	w.buf = nil

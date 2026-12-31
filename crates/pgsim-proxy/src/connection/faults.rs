@@ -204,9 +204,13 @@ pub(super) async fn apply_backend_continue(
 
     match disposition {
         Some(pipeline::UnitDisposition::BrokerGranted(completion)) => {
-            let _ = broker
+            if let Err(err) = broker
                 .complete_step(peer.conn, peer.worker, completion)
-                .await;
+                .await
+                && !(broker.is_stopping() && matches!(err, error::ProxyError::BrokerClosed))
+            {
+                return Err(err);
+            }
         }
         Some(pipeline::UnitDisposition::Ungranted(signals)) => {
             broker.record_wire_signals(signals).await;
@@ -236,9 +240,13 @@ pub(super) async fn apply_commit_site_action(
 
             match disposition {
                 pipeline::UnitDisposition::BrokerGranted(completion) => {
-                    let _ = broker
+                    if let Err(err) = broker
                         .complete_step(peer.conn, peer.worker, completion)
-                        .await;
+                        .await
+                        && !(broker.is_stopping() && matches!(err, error::ProxyError::BrokerClosed))
+                    {
+                        return Err(err);
+                    }
                 }
                 pipeline::UnitDisposition::Ungranted(signals) if !signals.is_empty() => {
                     broker.record_wire_signals(signals).await;

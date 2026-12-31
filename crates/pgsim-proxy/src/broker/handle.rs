@@ -402,6 +402,12 @@ impl BrokerHandle {
         .await?
     }
 
+    /// Returns `true` if shutdown has been signalled on the broker's watch channel.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        *self.shutdown_rx.borrow() == broker::ShutdownSignal::Stopping
+    }
+
     /// Runs the asynchronous `pg_terminate_backend` + `pg_stat_activity` teardown barrier.
     ///
     /// # Errors

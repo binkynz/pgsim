@@ -3,11 +3,11 @@
 //! Composes four stages of [`ddmin::Ddmin`] so failing runs shrink semantically valid inputs
 //! rather than fragile wire-byte streams.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{choice, error, fault, ids, trace};
+use crate::{choice, coordinator, error, fault, ids, policy, trace};
 
 pub mod ddmin;
 
@@ -256,6 +256,167 @@ impl ShrinkCandidate {
     }
 }
 
+/// Strategy derived from a recorded trace mode for selecting [`ShrinkSchedulePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShrinkScheduleMode {
+    /// Use [`policy::coverage::CoveragePolicy`] backed by the trace's PCT seed.
+    CoveragePct,
+    /// Use [`ShrinkSchedulePolicy::Sticky`] anchored on the first recorded step's worker.
+    StickyFromFirstWorker(Option<ids::WorkerId>),
+}
+
+impl ShrinkScheduleMode {
+    /// Derives the shrink scheduling mode from `recorded`.
+    ///
+    /// Uses [`Self::StickyFromFirstWorker`] for [`policy::ExplorationMode::BoundedExhaustive`]
+    /// traces (which carry a placeholder seed rather than a PCT seed) and [`Self::CoveragePct`]
+    /// otherwise.
+    #[must_use]
+    pub fn from_trace(recorded: &trace::Trace) -> Self {
+        match recorded.mode() {
+            policy::ExplorationMode::BoundedExhaustive => {
+                let first_worker = recorded.events().iter().find_map(|event| match event {
+                    trace::TraceEvent::Step { worker, .. } => Some(*worker),
+                    _ => None,
+                });
+
+                Self::StickyFromFirstWorker(first_worker)
+            }
+            _ => Self::CoveragePct,
+        }
+    }
+
+    /// Builds the scheduling policy and recorded [`policy::ExplorationMode`] for evaluating
+    /// `candidate`.
+    #[must_use]
+    pub fn build_policy(
+        self,
+        seed: ids::Seed,
+        yield_budget: ids::YieldBudget,
+        estimated_steps: ids::EstimatedSteps,
+        candidate: &ShrinkCandidate,
+    ) -> (ShrinkSchedulePolicy, policy::ExplorationMode) {
+        let preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId> = candidate
+            .preemptions()
+            .iter()
+            .map(|pt| (pt.step, pt.next_worker))
+            .collect();
+
+        match self {
+            Self::CoveragePct => {
+                let max_preemptions = ids::PreemptionBound(
+                    u32::try_from(candidate.preemptions().len()).unwrap_or(u32::MAX),
+                );
+                let choice_prefix: Vec<choice::ChoiceValue> =
+                    candidate.choices().iter().map(|c| c.value()).collect();
+                let input = policy::coverage::EvolutionInput::new(
+                    seed,
+                    max_preemptions,
+                    yield_budget,
+                    candidate.faults().to_vec(),
+                    choice_prefix,
+                    preemption_overrides,
+                );
+
+                (
+                    ShrinkSchedulePolicy::Coverage(Box::new(
+                        policy::coverage::CoveragePolicy::new(&input, estimated_steps),
+                    )),
+                    // Recorded as `Pct` because `CoveragePolicy` does not consume relation locks.
+                    policy::ExplorationMode::Pct,
+                )
+            }
+            Self::StickyFromFirstWorker(first_worker) => (
+                ShrinkSchedulePolicy::Sticky {
+                    first_worker,
+                    preemption_overrides,
+                },
+                policy::ExplorationMode::Scripted,
+            ),
+        }
+    }
+}
+
+/// Scheduling strategy used while evaluating shrink candidates.
+///
+/// Traces emitted by [`policy::ExplorationMode::BoundedExhaustive`] (DPOR) carry a placeholder
+/// seed rather than a PCT seed, so evaluating them under [`policy::coverage::CoveragePolicy`]
+/// injects unrelated PCT choices at step 0 and between preemption overrides. The
+/// [`Self::Sticky`] variant deterministically starts on the trace's initial worker, applies
+/// explicit preemption overrides, and otherwise stays on the previous runnable worker without
+/// introducing unrequested preemptions.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ShrinkSchedulePolicy {
+    /// Coverage-guided PCT fallback used for PCT, sweep, and fuzz traces.
+    Coverage(Box<policy::coverage::CoveragePolicy>),
+    /// Deterministic sticky override policy used for DPOR (`BoundedExhaustive`) traces.
+    Sticky {
+        /// First worker observed in the original failing trace, if any.
+        first_worker: Option<ids::WorkerId>,
+        /// Explicit per-step worker overrides retained in the candidate.
+        preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId>,
+    },
+}
+
+impl policy::Policy for ShrinkSchedulePolicy {
+    fn exploration_mode(&self) -> policy::ExplorationMode {
+        match self {
+            Self::Coverage(inner) => inner.exploration_mode(),
+            Self::Sticky { .. } => policy::ExplorationMode::Scripted,
+        }
+    }
+
+    fn on_worker_registered(&mut self, worker: ids::WorkerId) {
+        if let Self::Coverage(inner) = self {
+            inner.on_worker_registered(worker);
+        }
+    }
+
+    fn pick(
+        &mut self,
+        step: ids::StepIndex,
+        runnable: &coordinator::NonEmptyWorkers,
+        last_worker: Option<ids::WorkerId>,
+    ) -> Result<ids::WorkerId, error::CoreError> {
+        match self {
+            Self::Coverage(inner) => inner.pick(step, runnable, last_worker),
+            Self::Sticky {
+                first_worker,
+                preemption_overrides,
+            } => {
+                if let Some(&target) = preemption_overrides.get(&step)
+                    && runnable.contains(target)
+                {
+                    return Ok(target);
+                }
+
+                if let Some(last) = last_worker
+                    && runnable.contains(last)
+                {
+                    return Ok(last);
+                }
+
+                if step == ids::StepIndex(0)
+                    && let Some(first) = *first_worker
+                    && runnable.contains(first)
+                {
+                    return Ok(first);
+                }
+
+                Ok(runnable.first())
+            }
+        }
+    }
+
+    fn on_step_completed(&mut self, step: ids::StepIndex, worker: ids::WorkerId) {
+        if let Self::Coverage(inner) = self {
+            inner.on_step_completed(step, worker);
+        }
+    }
+}
+
 /// Summary returned when [`ScenarioShrinker`] completes all four shrinking stages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -268,6 +429,21 @@ pub struct ShrinkReport {
     pub final_size: usize,
     /// Total number of oracle evaluations executed across all stages.
     pub evaluations: usize,
+}
+
+impl ShrinkReport {
+    /// Constructs a report for an initial candidate that failed to reproduce and was not shrunk.
+    #[must_use]
+    pub fn not_reproduced(initial: ShrinkCandidate, evaluations: usize) -> Self {
+        let initial_size = initial.size();
+
+        Self {
+            minimal: initial,
+            initial_size,
+            final_size: initial_size,
+            evaluations,
+        }
+    }
 }
 
 /// Action yielded by [`ScenarioShrinker::next_step`].
@@ -418,6 +594,102 @@ impl ScenarioShrinker {
                 }
                 ShrinkStep::Done(report) => return report,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Policy as _;
+
+    #[test]
+    fn shrink_schedule_mode_selects_sticky_for_bounded_exhaustive_and_pct_otherwise() {
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let dpor_trace = trace::Trace::new(
+            ids::Seed(0),
+            policy::ExplorationMode::BoundedExhaustive,
+            vec![w1, w2],
+            Vec::new(),
+            vec![
+                trace::TraceEvent::Step {
+                    step: ids::StepIndex(0),
+                    worker: w2,
+                    meta: None,
+                },
+                trace::TraceEvent::Step {
+                    step: ids::StepIndex(1),
+                    worker: w1,
+                    meta: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let pct_trace = trace::Trace::new(
+            ids::Seed(7),
+            policy::ExplorationMode::Pct,
+            vec![w1, w2],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let dpor_mode = ShrinkScheduleMode::from_trace(&dpor_trace);
+        let pct_mode = ShrinkScheduleMode::from_trace(&pct_trace);
+
+        assert_eq!(
+            dpor_mode,
+            ShrinkScheduleMode::StickyFromFirstWorker(Some(w2))
+        );
+        assert_eq!(pct_mode, ShrinkScheduleMode::CoveragePct);
+
+        let candidate = ShrinkCandidate::from_trace(&dpor_trace);
+        let (mut sticky_policy, sticky_trace_mode) = dpor_mode.build_policy(
+            ids::Seed(0),
+            ids::YieldBudget::DEFAULT,
+            ids::EstimatedSteps::DEFAULT,
+            &candidate,
+        );
+        let runnable = coordinator::NonEmptyWorkers::new([w1, w2]).unwrap();
+
+        assert_eq!(sticky_trace_mode, policy::ExplorationMode::Scripted);
+        assert_eq!(
+            sticky_policy.exploration_mode(),
+            policy::ExplorationMode::Scripted
+        );
+        assert_eq!(
+            sticky_policy
+                .pick(ids::StepIndex(0), &runnable, None)
+                .unwrap(),
+            w2
+        );
+        assert_eq!(
+            sticky_policy
+                .pick(ids::StepIndex(1), &runnable, Some(w2))
+                .unwrap(),
+            w1
+        );
+        assert_eq!(
+            sticky_policy
+                .pick(ids::StepIndex(2), &runnable, Some(w1))
+                .unwrap(),
+            w1
+        );
+
+        let custom_yield = ids::YieldBudget::new(7).unwrap();
+        let custom_steps = ids::EstimatedSteps::new(250).unwrap();
+        let (coverage_policy, coverage_trace_mode) =
+            pct_mode.build_policy(ids::Seed(9), custom_yield, custom_steps, &candidate);
+
+        assert_eq!(coverage_trace_mode, policy::ExplorationMode::Pct);
+        match coverage_policy {
+            ShrinkSchedulePolicy::Coverage(inner) => {
+                assert_eq!(inner.pct().config().yield_budget, custom_yield);
+                assert_eq!(inner.pct().config().estimated_steps, custom_steps);
+            }
+            other => panic!("expected Coverage policy, got {other:?}"),
         }
     }
 }

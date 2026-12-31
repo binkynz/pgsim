@@ -141,7 +141,9 @@ impl ConnectionDriver {
     ///
     /// Returns [`error::ProxyError`] on framing, protocol, socket, or control teardown errors.
     pub async fn handle(self, client_tcp: TcpStream) -> Result<(), error::ProxyError> {
-        let handler = handshake::HandshakeHandler::new(self.config.clone(), self.upstream_addr);
+        let shutdown_rx = self.broker.subscribe_shutdown();
+        let handler =
+            handshake::HandshakeHandler::new(self.config.clone(), self.upstream_addr, shutdown_rx);
         let outcome = handler.run(client_tcp).await?;
 
         let handshake::HandshakeOutcome::Authenticated(parts) = outcome else {

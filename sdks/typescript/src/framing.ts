@@ -11,6 +11,7 @@ export class LineFrameDecoder {
   private readonly decoder = new TextDecoder("utf-8", { fatal: true });
   private chunks: Uint8Array[];
   private bufferedBytes: number;
+  private pendingCrOverflow: boolean;
 
   constructor(maxLineBytes: number) {
     if (
@@ -27,6 +28,7 @@ export class LineFrameDecoder {
     this.maxLineBytes = maxLineBytes;
     this.chunks = [];
     this.bufferedBytes = 0;
+    this.pendingCrOverflow = false;
   }
 
   /**
@@ -60,6 +62,7 @@ export class LineFrameDecoder {
         }
         this.chunks.push(remaining.slice());
         this.bufferedBytes = newLength;
+        this.pendingCrOverflow = trailingCr && newLength === this.maxLineBytes + 1;
         return lines;
       }
 
@@ -107,6 +110,13 @@ export class LineFrameDecoder {
     if (this.bufferedBytes === 0) {
       return null;
     }
+    if (this.pendingCrOverflow || this.bufferedBytes > this.maxLineBytes) {
+      this.reset();
+      throw new ParseError(
+        `line exceeded maximum size of ${this.maxLineBytes} bytes`,
+        "line",
+      );
+    }
 
     let rawLine = this.drainWith(null);
     if (rawLine.byteLength > 0 && rawLine[rawLine.byteLength - 1] === 0x0d) {
@@ -146,5 +156,6 @@ export class LineFrameDecoder {
   private reset(): void {
     this.chunks = [];
     this.bufferedBytes = 0;
+    this.pendingCrOverflow = false;
   }
 }

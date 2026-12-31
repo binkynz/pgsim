@@ -1,8 +1,13 @@
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 
 import { resolveBinary } from "./binary.ts";
 import { SidecarError } from "./errors.ts";
-import { DEFAULT_TERMINATE_GRACE_MS } from "./process.ts";
+import {
+  DEFAULT_TERMINATE_GRACE_MS,
+  joinStdio,
+  waitWithTimeout,
+} from "./process.ts";
 import {
   buildExploreArgs,
   buildFuzzArgs,
@@ -59,69 +64,114 @@ export type {
   TriggeredFault,
 } from "./runner-types.ts";
 
+/**
+ * Default timeout applied to CLI runner invocations (`explore`, `sweep`, `fuzz`, `shrink`)
+ * when `options.timeoutMs` is omitted, matching the Python SDK default (120s).
+ */
+export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
+const MAX_CLI_STDERR_TAIL_BYTES = 8 * 1024;
+
+function killProcessGroup(proc: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && proc.pid !== undefined) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // Process group may have already exited.
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // Process may have already exited.
+  }
+}
+
 function runCli(
   binary: string,
   args: readonly string[],
   options: CommonRunnerOptions,
 ): Promise<ExecResult> {
   return new Promise<ExecResult>((resolve, reject) => {
+    const isPosix = process.platform !== "win32";
     const proc = spawn(binary, args, {
       cwd: options.cwd,
       env: options.env !== undefined ? { ...process.env, ...options.env } : process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: isPosix,
+    });
+
+    const exitPromise = new Promise<number | null>((res) => {
+      proc.once("exit", (code) => res(code));
+      proc.once("error", () => res(null));
+    });
+    const stdioClosePromise = new Promise<void>((res) => {
+      proc.once("close", () => res());
+      proc.once("error", () => res());
     });
 
     const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
+    let stderrTail: Buffer = Buffer.alloc(0);
     let settled = false;
     let timedOut = false;
-    let timeoutMs = 0;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const appendStderr = (chunk: Buffer): void => {
+      if (chunk.length >= MAX_CLI_STDERR_TAIL_BYTES) {
+        stderrTail = Buffer.from(chunk.subarray(chunk.length - MAX_CLI_STDERR_TAIL_BYTES));
+        return;
+      }
+      const combined = Buffer.concat([stderrTail, chunk]);
+      stderrTail =
+        combined.length > MAX_CLI_STDERR_TAIL_BYTES
+          ? combined.subarray(combined.length - MAX_CLI_STDERR_TAIL_BYTES)
+          : combined;
+    };
 
     const clearTimers = (): void => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
-      if (killTimer !== undefined) {
-        clearTimeout(killTimer);
-        killTimer = undefined;
+    };
+
+    const getStderr = (): string => stderrTail.toString("utf8").trim();
+
+    const handleTimeout = async (): Promise<void> => {
+      if (settled) {
+        return;
+      }
+      timedOut = true;
+      killProcessGroup(proc, "SIGTERM");
+      const exitedOnTerm = await waitWithTimeout(exitPromise, DEFAULT_TERMINATE_GRACE_MS);
+      if (!exitedOnTerm) {
+        killProcessGroup(proc, "SIGKILL");
+        await exitPromise;
+      }
+      await joinStdio(proc, stdioClosePromise);
+      if (!settled) {
+        settled = true;
+        clearTimers();
+        reject(
+          new SidecarError(
+            `pgsim ${args[0]} timed out after ${timeoutMs}ms`,
+            "PROCESS_EXITED",
+            { stderr: getStderr(), exitCode: proc.exitCode },
+          ),
+        );
       }
     };
 
-    const getStderr = (): string => Buffer.concat(stderrChunks).toString("utf8").trim();
-
-    if (options.timeoutMs !== undefined) {
-      timeoutMs = options.timeoutMs;
-      timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        timedOut = true;
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Process may have already exited.
-        }
-        killTimer = setTimeout(() => {
-          try {
-            if (proc.exitCode === null && proc.signalCode === null) {
-              proc.kill("SIGKILL");
-            }
-          } catch {
-            // Process may have already exited.
-          }
-        }, DEFAULT_TERMINATE_GRACE_MS);
-        killTimer.unref?.();
-      }, timeoutMs);
-    }
+    timer = setTimeout(() => {
+      void handleTimeout();
+    }, timeoutMs);
 
     proc.stdout?.on("data", (chunk: Buffer) => {
       stdoutChunks.push(chunk);
     });
     proc.stderr?.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      appendStderr(chunk);
     });
 
     proc.once("error", (err) => {

@@ -247,6 +247,10 @@ where
         self.engines.choice_oracle = oracle;
     }
 
+    pub(super) const fn teardown_timeout(&self) -> std::time::Duration {
+        self.config.proxy.teardown_timeout
+    }
+
     pub(super) const fn arrival_deadline(&self) -> Option<tokio::time::Instant> {
         match self.health.arrival_wait() {
             Some(state) => state.deadline(),
@@ -916,8 +920,10 @@ where
     }
 
     pub(super) fn record_draining_fatal_error(&mut self, err: error::ProxyError) {
-        let shared = Arc::new(err);
+        self.record_draining_fatal_arc(Arc::new(err));
+    }
 
+    pub(super) fn record_draining_fatal_arc(&mut self, shared: Arc<error::ProxyError>) {
         self.connections
             .fail_all_waiters_with(|| error::ProxyError::clone_fatal(&shared));
         let _ = self.shutdown_tx.send(broker::ShutdownSignal::Stopping);
@@ -1003,6 +1009,17 @@ where
     pub(super) fn test_pump(&mut self) -> Vec<effects::BrokerEffect> {
         let mut out = Vec::new();
         self.pump_decisions(&mut out);
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_repump_with_drain_delay(
+        &mut self,
+        worker: ids::WorkerId,
+    ) -> Vec<effects::BrokerEffect> {
+        self.connections.clear_drain_in_flight(worker);
+        let mut out = Vec::new();
+        self.pump_decisions_with_drain_delay(&mut out, Some(worker));
         out
     }
 

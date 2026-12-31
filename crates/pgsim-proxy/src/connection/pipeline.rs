@@ -362,7 +362,8 @@ impl ConnectionPipeline {
             SessionAdvance::Stop(outcome) => return Ok(outcome),
         };
 
-        self.catalog.push_pending(catalog::PendingOp::SyncBoundary);
+        self.catalog
+            .push_pending(catalog::PendingOp::SyncBoundary)?;
         self.finish_extended_sync_unit(tx_status);
         self.assert_invariants();
 
@@ -383,7 +384,7 @@ impl ConnectionPipeline {
             return Ok(outcome);
         }
 
-        self.apply_catalog_only(view);
+        self.apply_catalog_only(view)?;
         self.assert_invariants();
 
         Ok(FrontendCommitOutcome::Continue)
@@ -426,7 +427,7 @@ impl ConnectionPipeline {
                 let fp = scanned.fingerprint;
                 self.catalog.push_pending(catalog::PendingOp::SimpleQuery {
                     statements: VecDeque::from(scanned.statements),
-                });
+                })?;
                 let client_unit = unit::ClientUnit::new(
                     unit::UnitProtocol::simple(Some(fp)),
                     tx_status,
@@ -443,7 +444,7 @@ impl ConnectionPipeline {
                     None => (None, Vec::new()),
                 };
                 self.catalog
-                    .push_pending(catalog::PendingOp::Execute { effects });
+                    .push_pending(catalog::PendingOp::Execute { effects })?;
                 self.record_extended_execute_unit(tx_status, ownership, wait_probe, fp);
             }
         }
@@ -500,7 +501,7 @@ impl ConnectionPipeline {
 
         match self.session.on_frontend(view)? {
             session::SessionTransition::Continue(_) => {
-                self.apply_catalog_only(view);
+                self.apply_catalog_only(view)?;
                 self.assert_invariants();
                 Ok(PreservedApplyOutcome::Applied)
             }
@@ -527,7 +528,7 @@ impl ConnectionPipeline {
                 let scanned = sql_scan::scan_sql(sql.as_str());
                 self.catalog.push_pending(catalog::PendingOp::SimpleQuery {
                     statements: VecDeque::from(scanned.statements),
-                });
+                })?;
                 let client_unit = unit::ClientUnit::new(
                     unit::UnitProtocol::simple(None),
                     tx_status,
@@ -558,7 +559,8 @@ impl ConnectionPipeline {
         match self.session.on_frontend(&frontend::FrontendView::Sync)? {
             session::SessionTransition::Continue(_) => {
                 let tx_status = self.session.tx_status();
-                self.catalog.push_pending(catalog::PendingOp::SyncBoundary);
+                self.catalog
+                    .push_pending(catalog::PendingOp::SyncBoundary)?;
 
                 let (buffered_frames, wire_signals) = if matches!(
                     self.units.back(),
@@ -621,7 +623,10 @@ impl ConnectionPipeline {
         Ok(outcome)
     }
 
-    fn apply_catalog_only(&mut self, view: &frontend::FrontendView<'_>) {
+    fn apply_catalog_only(
+        &mut self,
+        view: &frontend::FrontendView<'_>,
+    ) -> Result<(), error::ProxyError> {
         match view {
             frontend::FrontendView::Parse { statement, sql, .. } => {
                 let scanned = sql_scan::scan_sql(sql.as_str());
@@ -633,7 +638,7 @@ impl ConnectionPipeline {
                 self.catalog.push_pending(catalog::PendingOp::Parse {
                     statement: statement.as_str().to_owned(),
                     meta,
-                });
+                })?;
             }
             frontend::FrontendView::Bind {
                 portal, statement, ..
@@ -641,19 +646,22 @@ impl ConnectionPipeline {
                 self.catalog.push_pending(catalog::PendingOp::Bind {
                     portal: portal.as_str().to_owned(),
                     statement: statement.as_str().to_owned(),
-                });
+                })?;
             }
             frontend::FrontendView::Close { kind, name } => {
                 self.catalog.push_pending(catalog::PendingOp::Close {
                     kind: *kind,
                     name: name.as_str().to_owned(),
-                });
+                })?;
             }
             frontend::FrontendView::Sync => {
-                self.catalog.push_pending(catalog::PendingOp::SyncBoundary);
+                self.catalog
+                    .push_pending(catalog::PendingOp::SyncBoundary)?;
             }
             _ => {}
         }
+
+        Ok(())
     }
 
     fn record_extended_execute_unit(

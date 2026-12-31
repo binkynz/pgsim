@@ -741,3 +741,29 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
         _ => panic!("expected BrokerGranted completion"),
     }
 }
+
+#[test]
+fn push_pending_rejects_overflow_instead_of_evicting() {
+    let mut catalog = catalog::PreparedCatalog::new();
+
+    for _ in 0..4096 {
+        catalog
+            .push_pending(catalog::PendingOp::SyncBoundary)
+            .unwrap();
+    }
+
+    let err = catalog
+        .push_pending(catalog::PendingOp::SyncBoundary)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            error::ProxyError::Wire(pgwire_core::error::WireError::PipelineTooDeep {
+                depth: 4097,
+                limit: 4096,
+            })
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(catalog.pending.len(), 4096);
+}

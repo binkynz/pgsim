@@ -12,13 +12,19 @@ use tokio::{
     },
     sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{broker, error};
 
 /// Grace period allowing connected RPC clients to flush in-flight responses on shutdown.
 const RPC_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// Per-message read/write timeout enforced on Control RPC server and client sockets.
+const DEFAULT_RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Extra byte allowance for a trailing `\r\n` terminator beyond [`MAX_RPC_LINE_BYTES`].
+const MAX_RPC_LINE_TERMINATOR_BYTES: usize = 2;
 
 /// Control RPC protocol version negotiated by [`RpcRequest::Hello`].
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -214,6 +220,28 @@ impl fmt::Debug for ControlRpcServer {
     }
 }
 
+/// Distinguishes server request reads from client response reads in protocol error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcLineKind {
+    Request,
+    Response,
+}
+
+impl RpcLineKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+/// Owns the split TCP halves of a live [`ControlRpcClient`] connection.
+struct RpcClientConn {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
 impl ControlRpcServer {
     /// Binds a Control RPC listener on `addr` wired to `broker`.
     ///
@@ -280,40 +308,83 @@ impl ControlRpcServer {
         Ok(())
     }
 
-    async fn read_bounded_line(
+    /// Reads one bounded NDJSON line into `buf`, preserving partial bytes across cancellation.
+    ///
+    /// When `first_byte_timeout` is `None` and `buf` is empty, waits indefinitely for the first
+    /// byte so idle persistent connections remain open; once a line begins arriving, enforces a
+    /// single overall deadline of `DEFAULT_RPC_IO_TIMEOUT` for completing the line.
+    ///
+    /// Returns `Ok(None)` on clean EOF before any bytes were buffered for the next line.
+    async fn read_bounded_line_into(
         reader: &mut BufReader<OwnedReadHalf>,
+        buf: &mut Vec<u8>,
+        kind: RpcLineKind,
+        first_byte_timeout: Option<Duration>,
     ) -> Result<Option<Result<String, RpcResponse>>, error::ProxyError> {
-        let mut buf = Vec::new();
-        let limit = u64::try_from(MAX_RPC_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        let read = reader.take(limit).read_until(b'\n', &mut buf).await?;
+        let max_wire = MAX_RPC_LINE_BYTES.saturating_add(MAX_RPC_LINE_TERMINATOR_BYTES);
+        let label = kind.label();
+        let mut deadline = if !buf.is_empty() {
+            Some(Instant::now() + DEFAULT_RPC_IO_TIMEOUT)
+        } else {
+            first_byte_timeout.map(|dur| Instant::now() + dur)
+        };
 
-        if read == 0 {
-            return Ok(None);
+        loop {
+            let remaining = max_wire.saturating_sub(buf.len());
+            if remaining == 0 {
+                buf.clear();
+                return Ok(Some(Err(RpcResponse::Error {
+                    message: format!("{label} line exceeds {MAX_RPC_LINE_BYTES} bytes"),
+                })));
+            }
+
+            let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
+            let read = match deadline {
+                Some(dl) => timeout_at(dl, reader.take(limit).read_until(b'\n', buf))
+                    .await
+                    .map_err(|_| {
+                        error::ProxyError::RpcProtocol(format!(
+                            "control RPC {label} read timed out"
+                        ))
+                    })??,
+                None => reader.take(limit).read_until(b'\n', buf).await?,
+            };
+
+            if read == 0 {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+
+            if buf.ends_with(b"\n") {
+                break;
+            }
+
+            if deadline.is_none() {
+                deadline = Some(Instant::now() + DEFAULT_RPC_IO_TIMEOUT);
+            }
         }
 
-        if buf.len() > MAX_RPC_LINE_BYTES && !buf.ends_with(b"\n") {
+        let mut line_bytes = std::mem::take(buf);
+
+        if line_bytes.last() == Some(&b'\n') {
+            line_bytes.pop();
+        }
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+
+        if line_bytes.len() > MAX_RPC_LINE_BYTES {
             return Ok(Some(Err(RpcResponse::Error {
-                message: format!("request line exceeds {MAX_RPC_LINE_BYTES} bytes"),
+                message: format!("{label} line exceeds {MAX_RPC_LINE_BYTES} bytes"),
             })));
         }
 
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-        }
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-
-        if buf.len() > MAX_RPC_LINE_BYTES {
-            return Ok(Some(Err(RpcResponse::Error {
-                message: format!("request line exceeds {MAX_RPC_LINE_BYTES} bytes"),
-            })));
-        }
-
-        match String::from_utf8(buf) {
+        match String::from_utf8(line_bytes) {
             Ok(line) => Ok(Some(Ok(line))),
             Err(err) => Ok(Some(Err(RpcResponse::Error {
-                message: format!("invalid UTF-8 request line: {err}"),
+                message: format!("invalid UTF-8 {label} line: {err}"),
             }))),
         }
     }
@@ -325,6 +396,7 @@ impl ControlRpcServer {
     ) -> Result<(), error::ProxyError> {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
+        let mut line_buf = Vec::new();
 
         loop {
             let next_line = tokio::select! {
@@ -334,7 +406,12 @@ impl ControlRpcServer {
                     }
                     continue;
                 }
-                next = Self::read_bounded_line(&mut reader) => match next? {
+                next = Self::read_bounded_line_into(
+                    &mut reader,
+                    &mut line_buf,
+                    RpcLineKind::Request,
+                    None,
+                ) => match next? {
                     Some(line) => line,
                     None => break,
                 },
@@ -358,8 +435,19 @@ impl ControlRpcServer {
                 .map_err(|err| error::ProxyError::RpcProtocol(err.to_string()))?;
             encoded.push('\n');
 
-            write_half.write_all(encoded.as_bytes()).await?;
-            write_half.flush().await?;
+            timeout(
+                DEFAULT_RPC_IO_TIMEOUT,
+                write_half.write_all(encoded.as_bytes()),
+            )
+            .await
+            .map_err(|_| {
+                error::ProxyError::RpcProtocol("control RPC write timed out".to_owned())
+            })??;
+            timeout(DEFAULT_RPC_IO_TIMEOUT, write_half.flush())
+                .await
+                .map_err(|_| {
+                    error::ProxyError::RpcProtocol("control RPC flush timed out".to_owned())
+                })??;
 
             if close_after || *shutdown_rx.borrow() == broker::ShutdownSignal::Stopping {
                 break;
@@ -426,14 +514,16 @@ impl ControlRpcServer {
 
 /// Async NDJSON client talking to a [`ControlRpcServer`].
 pub struct ControlRpcClient {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    conn: Option<RpcClientConn>,
 }
 
 impl fmt::Debug for ControlRpcClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlRpcClient")
-            .field("peer_addr", &self.writer.peer_addr().ok())
+            .field(
+                "peer_addr",
+                &self.conn.as_ref().and_then(|c| c.writer.peer_addr().ok()),
+            )
             .finish()
     }
 }
@@ -450,31 +540,76 @@ impl ControlRpcClient {
         let (read_half, write_half) = stream.into_split();
 
         Ok(Self {
-            reader: BufReader::new(read_half),
-            writer: write_half,
+            conn: Some(RpcClientConn {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+            }),
         })
     }
 
     /// Sends a single [`RpcRequest`] line and awaits its [`RpcResponse`] line.
     ///
+    /// Any transport, timeout, framing, or JSON decoding failure poisons and closes this client
+    /// so subsequent calls cannot read stale bytes from a desynchronized socket.
+    ///
     /// # Errors
     ///
-    /// Returns [`error::ProxyError`] on JSON codec errors, socket errors, or unexpected EOF.
+    /// Returns [`error::ProxyError`] on JSON codec errors, socket errors, timeouts, oversized
+    /// response lines, unexpected EOF, or when the client has already been closed.
     pub async fn send(&mut self, request: &RpcRequest) -> Result<RpcResponse, error::ProxyError> {
+        let conn = self.conn.as_mut().ok_or_else(|| {
+            error::ProxyError::RpcProtocol("control RPC client is closed".to_owned())
+        })?;
         let mut encoded = serde_json::to_string(request)
             .map_err(|err| error::ProxyError::RpcProtocol(err.to_string()))?;
         encoded.push('\n');
 
-        self.writer.write_all(encoded.as_bytes()).await?;
-        self.writer.flush().await?;
+        let result = async {
+            timeout(
+                DEFAULT_RPC_IO_TIMEOUT,
+                conn.writer.write_all(encoded.as_bytes()),
+            )
+            .await
+            .map_err(|_| {
+                error::ProxyError::RpcProtocol("control RPC write timed out".to_owned())
+            })??;
+            timeout(DEFAULT_RPC_IO_TIMEOUT, conn.writer.flush())
+                .await
+                .map_err(|_| {
+                    error::ProxyError::RpcProtocol("control RPC flush timed out".to_owned())
+                })??;
 
-        let mut line = String::new();
-        let read = self.reader.read_line(&mut line).await?;
-        if read == 0 {
-            return Err(error::ProxyError::UnexpectedEof("control RPC response"));
+            let mut buf = Vec::new();
+            let line = match ControlRpcServer::read_bounded_line_into(
+                &mut conn.reader,
+                &mut buf,
+                RpcLineKind::Response,
+                Some(DEFAULT_RPC_IO_TIMEOUT),
+            )
+            .await?
+            {
+                None => return Err(error::ProxyError::UnexpectedEof("control RPC response")),
+                Some(Ok(line)) => line,
+                Some(Err(RpcResponse::Error { message })) => {
+                    return Err(error::ProxyError::RpcProtocol(message));
+                }
+                Some(Err(_)) => {
+                    return Err(error::ProxyError::RpcProtocol(
+                        "invalid control RPC response line".to_owned(),
+                    ));
+                }
+            };
+
+            serde_json::from_str(&line)
+                .map_err(|err| error::ProxyError::RpcProtocol(err.to_string()))
+        }
+        .await;
+
+        if result.is_err() {
+            self.conn = None;
         }
 
-        serde_json::from_str(&line).map_err(|err| error::ProxyError::RpcProtocol(err.to_string()))
+        result
     }
 
     /// Sends [`RpcRequest::Hello`].
@@ -626,5 +761,101 @@ mod tests {
                 serde_json::from_value(status_json(serde_json::Value::Object(map)));
             assert!(res.is_err(), "expected key `{bad_key}` to be rejected");
         }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_accepts_exact_limit_crlf_and_preserves_partial_buf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_prefix = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sent_prefix_client = std::sync::Arc::clone(&sent_prefix);
+        let proceed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let proceed_client = std::sync::Arc::clone(&proceed);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let mut payload = vec![b'a'; MAX_RPC_LINE_BYTES];
+            payload.extend_from_slice(b"\r\n");
+            stream.write_all(&payload[..100]).await.unwrap();
+            stream.flush().await.unwrap();
+            sent_prefix_client.notify_one();
+            proceed_client.notified().await;
+            stream.write_all(&payload[100..]).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let (read_half, _write_half) = server_stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut buf = Vec::new();
+        let cancelled = tokio::select! {
+            _ = ControlRpcServer::read_bounded_line_into(
+                &mut reader,
+                &mut buf,
+                RpcLineKind::Request,
+                None,
+            ) => false,
+            () = async {
+                sent_prefix.notified().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            } => true,
+        };
+        assert!(cancelled, "expected mid-line cancellation");
+        assert!(!buf.is_empty(), "partial bytes must be preserved in buf");
+        assert_eq!(buf.len(), 100);
+
+        proceed.notify_one();
+        let line = ControlRpcServer::read_bounded_line_into(
+            &mut reader,
+            &mut buf,
+            RpcLineKind::Request,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        client.await.unwrap();
+
+        assert_eq!(line.len(), MAX_RPC_LINE_BYTES);
+        assert!(line.bytes().all(|b| b == b'a'));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rpc_client_rejects_oversized_response_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut req = String::new();
+            let _ = reader.read_line(&mut req).await.unwrap();
+            let mut resp = vec![b'x'; MAX_RPC_LINE_BYTES + 1];
+            resp.push(b'\n');
+            let _ = write_half.write_all(&resp).await;
+        });
+
+        let mut client = ControlRpcClient::connect(addr).await.unwrap();
+        let err = client.send(&RpcRequest::Status).await.unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(
+                err,
+                error::ProxyError::RpcProtocol(ref msg)
+                    if msg.contains("response") && msg.contains("exceeds")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let closed_err = client.send(&RpcRequest::Status).await.unwrap_err();
+        assert!(
+            matches!(
+                closed_err,
+                error::ProxyError::RpcProtocol(ref msg) if msg.contains("closed")
+            ),
+            "expected poisoned/closed client error, got: {closed_err:?}"
+        );
     }
 }

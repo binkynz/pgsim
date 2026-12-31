@@ -1,11 +1,19 @@
 //! Shared proxy and Control RPC lifecycle runner used by `proxy` and `replay`.
 
-use std::{net::SocketAddr, path::PathBuf, process::ExitCode, time::Instant};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use pgsim::core::{choice, coordinator, fault, ids, observer, policy};
 use pgsim_proxy::{config as proxy_config, error as proxy_error, rpc, runtime};
 
 use crate::{error, harness, output, trace_io};
+
+/// Upper bound on graceful `ProxyRuntime` shutdown across `server` and `harness`.
+pub(crate) const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared startup parameters used to launch a [`runtime::ProxyRuntime`] with Control RPC.
 #[derive(Debug, Clone)]
@@ -87,8 +95,16 @@ impl ServerRunConfig {
         F: fault::FaultInjector + Send + 'static,
     {
         let started = Instant::now();
-        let (mut running, rpc_addr) =
-            start_proxy_runtime(&self.start, sched_policy, fault_injector, choice_oracle).await?;
+        let termination = harness::TerminationMonitor::spawn();
+        let (mut running, rpc_addr) = tokio::select! {
+            biased;
+            (signal, _count) = termination.wait() => {
+                return Err(error::CliError::Interrupted { signal });
+            }
+            res = start_proxy_runtime(&self.start, sched_policy, fault_injector, choice_oracle) => {
+                res?
+            }
+        };
         let ready = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Ready {
             protocol_version: rpc::PROTOCOL_VERSION,
             pgsim_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -98,17 +114,29 @@ impl ServerRunConfig {
 
         output::JsonFormatting::write_ndjson_line(&ready)?;
 
-        let termination = harness::TerminationMonitor::spawn();
-
-        let interrupted_signal = tokio::select! {
-            signal = termination.wait() => {
+        let (interrupted_signal, signals_seen) = tokio::select! {
+            (signal, count) = termination.wait() => {
                 tracing::info!(?signal, "received termination signal; initiating graceful shutdown");
-                Some(signal)
+                (Some(signal), count)
             }
-            () = running.wait_for_exit_or_shutdown() => None,
+            () = running.wait_for_exit_or_shutdown() => (None, termination.signal_count()),
         };
-
-        let outcome = running.shutdown().await?;
+        let outcome = match running
+            .shutdown_with_cancel(
+                RUNTIME_SHUTDOWN_TIMEOUT,
+                termination.wait_next(signals_seen),
+            )
+            .await
+        {
+            Ok(res) => res?.outcome?,
+            Err(signal) => {
+                tracing::warn!(
+                    ?signal,
+                    "received subsequent termination signal; aborted shutdown"
+                );
+                return Err(error::CliError::Interrupted { signal });
+            }
+        };
         let _trace_path =
             trace_io::write_optional_atomic(self.trace_out.as_deref(), &outcome.trace)?;
 

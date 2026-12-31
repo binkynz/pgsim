@@ -2,12 +2,13 @@
 //! [`super::Scenario`].
 
 use std::{
+    collections::BTreeSet,
     future::{Future, IntoFuture},
     pin::Pin,
 };
 
 use pgsim_core::{
-    choice,
+    choice, error as core_error, ids,
     policy::{pct, scripted},
     trace,
 };
@@ -70,10 +71,11 @@ impl<'a> ScenarioReplay<'a> {
     }
 
     async fn execute(self) -> Result<sim::SimOutcome, error::SimError> {
+        validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
         let steps = self.recorded.to_scripted_steps();
-        let oracle = choice::SparseChoices::new(&self.recorded.to_choice_decisions());
+        let decisions = self.recorded.to_choice_decisions();
         let fault_plan = self.recorded.to_fault_plan(self.scenario.fault_policy);
         let workers = self.recorded.workers().to_vec();
         let seed = self.recorded.seed();
@@ -82,18 +84,19 @@ impl<'a> ScenarioReplay<'a> {
         let base = self
             .scenario
             .builder_for_workers(seed, lock_obs, Some(&workers), self.scenario.pct)
-            .fault_injector(fault_plan)
-            .choice_oracle(oracle);
+            .fault_injector(fault_plan);
 
         let outcome = match self.divergence {
             ReplayDivergence::Strict => {
                 base.policy(seed, scripted::Scripted::new(steps))
+                    .choice_oracle(choice::ScriptedChoices::new(decisions))
                     .run()
                     .await?
             }
             ReplayDivergence::Fallback => {
                 let fallback = pct::Pct::new(self.scenario.pct.to_pct_config(seed));
                 base.policy(seed, scripted::Scripted::with_fallback(steps, fallback))
+                    .choice_oracle(choice::FallbackChoices::new(decisions, seed))
                     .run()
                     .await?
             }
@@ -103,11 +106,74 @@ impl<'a> ScenarioReplay<'a> {
     }
 }
 
+fn validate_replay_workers(
+    recorded: &[ids::WorkerId],
+    registered: &[(ids::WorkerId, super::SharedWorkerFactory)],
+) -> Result<(), error::SimError> {
+    let available: BTreeSet<ids::WorkerId> = registered.iter().map(|(id, _)| *id).collect();
+
+    if let Some(&missing) = recorded.iter().find(|id| !available.contains(id)) {
+        return Err(error::SimError::Core(core_error::CoreError::UnknownWorker(
+            missing,
+        )));
+    }
+
+    Ok(())
+}
+
 impl<'a> IntoFuture for ScenarioReplay<'a> {
     type Output = Result<sim::SimOutcome, error::SimError>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.execute())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgsim_core::policy;
+
+    use super::*;
+
+    #[test]
+    fn validate_replay_workers_rejects_missing_worker_ids() {
+        let scenario =
+            super::super::Scenario::connect("postgres://postgres@127.0.0.1:5432/postgres")
+                .unwrap()
+                .worker_at(1u32, |_| async { Ok(()) })
+                .unwrap();
+
+        assert!(validate_replay_workers(&[ids::WorkerId(1)], &scenario.workers).is_ok());
+
+        let err = validate_replay_workers(&[ids::WorkerId(1), ids::WorkerId(9)], &scenario.workers)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            error::SimError::Core(core_error::CoreError::UnknownWorker(ids::WorkerId(9)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn scenario_replay_execute_validates_missing_workers_before_launch() {
+        let scenario =
+            super::super::Scenario::connect("postgres://postgres@127.0.0.1:5432/postgres")
+                .unwrap()
+                .worker_at(1u32, |_| async { Ok(()) })
+                .unwrap();
+        let recorded = trace::Trace::new(
+            ids::Seed(5),
+            policy::ExplorationMode::Scripted,
+            vec![ids::WorkerId(1), ids::WorkerId(2)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let err = scenario.replay(&recorded).await.unwrap_err();
+        assert!(matches!(
+            err,
+            error::SimError::Core(core_error::CoreError::UnknownWorker(ids::WorkerId(2)))
+        ));
     }
 }

@@ -586,3 +586,22 @@ fn full_queued_cap_still_allows_unsynced_extended_until_sync() {
         Err(error::WireError::PipelineTooDeep { depth: 3, limit: 2 })
     );
 }
+
+#[test]
+fn unsolicited_ready_for_query_returns_invalid_protocol_state() {
+    let mut sess = common::TestSession::begin(
+        limits::FrameLimits::default(),
+        version::ProtocolVersion::V3_0,
+        &[],
+    );
+
+    assert_eq!(
+        sess.on_backend(&backend::BackendView::ReadyForQuery {
+            status: backend::TransactionStatus::Idle,
+        }),
+        Err(error::WireError::InvalidProtocolState {
+            phase: "Idle",
+            event: "ReadyForQuery",
+        })
+    );
+}

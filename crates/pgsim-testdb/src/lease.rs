@@ -36,6 +36,16 @@ const LOCK_REACQUIRE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum wait for re-acquiring session-scoped advisory locks after lease reconnect.
 const LOCK_REACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Initial backoff delay before retrying a failed lease reconnect.
+const LEASE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Maximum backoff delay between lease reconnect attempts.
+const LEASE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Maximum reconnect attempts performed in a single recovery cycle before deferring to the next
+/// incoming command.
+const LEASE_RECONNECT_MAX_ATTEMPTS: usize = 3;
+
 /// Validated isolated test database identifier (`pgsim_test_<alnum_or_underscore>`, `<= 63` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IsolatedDbName(String);
@@ -643,6 +653,7 @@ impl LeaseManager {
                     return;
                 }
             });
+            let mut lost_dbs: BTreeSet<IsolatedDbName> = BTreeSet::new();
 
             let mut cmd_open = true;
             let mut drop_open = true;
@@ -668,8 +679,31 @@ impl LeaseManager {
                     continue;
                 };
 
+                if session.is_none() {
+                    if let LeaseCommand::DropDb { db_name, reply } = cmd {
+                        session = Self::handle_disconnected_drop(
+                            &endpoint,
+                            db_name,
+                            reply,
+                            &mut lost_dbs,
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    match Self::reconnect_with_backoff(&endpoint, &mut lost_dbs).await {
+                        Ok(fresh) => {
+                            session = Some(fresh);
+                        }
+                        Err(err) => {
+                            Self::reply_disconnected_error(cmd, err);
+                            continue;
+                        }
+                    }
+                }
+
                 let Some(active) = session.as_mut() else {
-                    return;
+                    continue;
                 };
                 let health = Self::handle_command(active, cmd).await;
                 if health == SessionHealth::Poisoned {
@@ -679,31 +713,112 @@ impl LeaseManager {
                     let prev_owned = session
                         .take()
                         .map_or_else(BTreeSet::new, |mut old| std::mem::take(&mut old.owned_dbs));
-                    match timeout(
-                        crate::DEFAULT_CLEANUP_TIMEOUT,
-                        LeaseSession::connect(&endpoint),
-                    )
-                    .await
+                    lost_dbs.extend(prev_owned);
+
+                    if let Ok(fresh) = Self::reconnect_with_backoff(&endpoint, &mut lost_dbs).await
                     {
-                        Ok(Ok(mut fresh)) => {
-                            fresh.reacquire_locks(prev_owned).await;
-                            session = Some(fresh);
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(%err, "failed to reconnect lease session");
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                timeout = ?crate::DEFAULT_CLEANUP_TIMEOUT,
-                                "timed out reconnecting lease session"
-                            );
-                            return;
-                        }
+                        session = Some(fresh);
                     }
                 }
             }
         });
+    }
+
+    async fn reconnect_with_backoff(
+        endpoint: &config::UpstreamEndpoint,
+        lost_dbs: &mut BTreeSet<IsolatedDbName>,
+    ) -> Result<LeaseSession, error::TestPostgresError> {
+        let mut backoff = LEASE_RECONNECT_INITIAL_BACKOFF;
+        let mut last_err = None;
+
+        for attempt in 0..LEASE_RECONNECT_MAX_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(LEASE_RECONNECT_MAX_BACKOFF);
+            }
+
+            match timeout(
+                crate::DEFAULT_CLEANUP_TIMEOUT,
+                LeaseSession::connect(endpoint),
+            )
+            .await
+            {
+                Ok(Ok(mut fresh)) => {
+                    let pending = std::mem::take(lost_dbs);
+                    fresh.reacquire_locks(pending).await;
+                    return Ok(fresh);
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(attempt, %err, "failed to reconnect lease session");
+                    last_err = Some(err);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        attempt,
+                        timeout = ?crate::DEFAULT_CLEANUP_TIMEOUT,
+                        "timed out reconnecting lease session"
+                    );
+                    last_err.get_or_insert(error::TestPostgresError::LeaseClosed);
+                }
+            }
+        }
+
+        if !lost_dbs.is_empty() {
+            tracing::error!(
+                count = lost_dbs.len(),
+                "advisory-lock lease lost during PostgreSQL reconnect failure"
+            );
+        }
+
+        Err(last_err.unwrap_or(error::TestPostgresError::LeaseClosed))
+    }
+
+    fn reply_disconnected_error(cmd: LeaseCommand, connect_err: error::TestPostgresError) {
+        match cmd {
+            LeaseCommand::ReapOrphans { reply } => reply.send(Err(connect_err)),
+            LeaseCommand::CreateDb { reply, .. } => reply.send(Err(connect_err)),
+            LeaseCommand::DropDb { reply, .. } => reply.send(Err(connect_err)),
+        }
+    }
+
+    async fn handle_disconnected_drop(
+        endpoint: &config::UpstreamEndpoint,
+        db_name: IsolatedDbName,
+        reply: Reply<Result<(), error::TestPostgresError>>,
+        lost_dbs: &mut BTreeSet<IsolatedDbName>,
+    ) -> Option<LeaseSession> {
+        match timeout(
+            crate::DEFAULT_CLEANUP_TIMEOUT,
+            LeaseSession::connect(endpoint),
+        )
+        .await
+        {
+            Ok(Ok(mut one_shot)) => {
+                let (res, health) = one_shot.drop_isolated_db(&db_name).await;
+                if res.is_ok() {
+                    lost_dbs.remove(&db_name);
+                }
+                reply.send(res);
+                if health == SessionHealth::Healthy {
+                    let pending = std::mem::take(lost_dbs);
+                    one_shot.reacquire_locks(pending).await;
+                    Some(one_shot)
+                } else {
+                    None
+                }
+            }
+            Ok(Err(err)) => {
+                reply.send(Err(err));
+                None
+            }
+            Err(_) => {
+                reply.send(Err(error::TestPostgresError::CleanupTimeout {
+                    timeout: crate::DEFAULT_CLEANUP_TIMEOUT,
+                    db_name: db_name.as_str().to_owned(),
+                }));
+                None
+            }
+        }
     }
 
     async fn handle_command(session: &mut LeaseSession, cmd: LeaseCommand) -> SessionHealth {
@@ -781,5 +896,39 @@ mod tests {
         assert!(IsolatedDbName::new(max_len_name.clone()).is_ok());
         let too_long_name = format!("{max_len_name}a");
         assert!(IsolatedDbName::new(too_long_name).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnected_drop_preserves_lost_db_on_connect_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let endpoint =
+            config::UpstreamEndpoint::parse(&format!("postgres://postgres@{closed_addr}/postgres"))
+                .unwrap();
+        let db_name = IsolatedDbName::new("pgsim_test_1234_9").unwrap();
+        let mut lost_dbs = BTreeSet::new();
+        lost_dbs.insert(db_name.clone());
+
+        let (tx, rx) = oneshot::channel();
+        let promoted = LeaseManager::handle_disconnected_drop(
+            &endpoint,
+            db_name.clone(),
+            Reply::Async(tx),
+            &mut lost_dbs,
+        )
+        .await;
+
+        assert!(promoted.is_none());
+        assert!(
+            lost_dbs.contains(&db_name),
+            "db_name must remain in lost_dbs when drop fails"
+        );
+        let err = rx.await.unwrap().unwrap_err();
+        assert!(
+            !matches!(err, error::TestPostgresError::LeaseClosed),
+            "expected connect error instead of LeaseClosed, got {err:?}"
+        );
     }
 }

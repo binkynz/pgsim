@@ -248,8 +248,11 @@ where
             let shared = Arc::new(err);
             let caller_err = error::ProxyError::clone_fatal(&shared);
 
-            self.record_fatal_arc(shared);
+            // Transition to Draining and emit Stop so the broker stops accepting new work while
+            // letting sibling TerminateBackend tasks complete within teardown_timeout.
+            self.record_draining_fatal_arc(shared);
             let _ = reply.send(Err(caller_err));
+            out.push(broker::effects::BrokerEffect::Stop);
             return;
         }
 
@@ -418,7 +421,7 @@ where
         }
 
         if self.health.is_healthy() {
-            self.pump_decisions(out);
+            self.pump_decisions_with_drain_delay(out, Some(worker));
         }
     }
 

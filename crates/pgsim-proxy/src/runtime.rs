@@ -496,6 +496,43 @@ where
             .outcome
     }
 
+    /// Runs [`Self::shutdown`] bounded by `shutdown_timeout`, racing against `cancel`.
+    ///
+    /// If `cancel` completes before graceful shutdown finishes, aborts and joins all remaining
+    /// runtime tasks (bounded by [`DEFAULT_SHUTDOWN_JOIN_TIMEOUT`]) before returning
+    /// `Err(value)`.
+    pub async fn shutdown_with_cancel<F, T>(
+        mut self,
+        shutdown_timeout: Duration,
+        cancel: F,
+    ) -> Result<Result<broker::BrokerRunOutput<P>, error::ProxyError>, T>
+    where
+        F: Future<Output = T>,
+    {
+        tokio::select! {
+            biased;
+            cancelled = cancel => {
+                self.abort_and_join().await;
+                Err(cancelled)
+            }
+            res = timeout(shutdown_timeout, self.shutdown_inner()) => {
+                match res {
+                    Ok(result) => Ok(result),
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout = ?shutdown_timeout,
+                            "runtime graceful shutdown timed out; aborting and joining remaining tasks"
+                        );
+                        self.abort_and_await_remaining().await;
+                        Ok(Err(error::ProxyError::ShutdownTimeout {
+                            timeout: shutdown_timeout,
+                        }))
+                    }
+                }
+            }
+        }
+    }
+
     async fn shutdown_inner(&mut self) -> Result<broker::BrokerRunOutput<P>, error::ProxyError> {
         self.handle.signal_shutdown();
 

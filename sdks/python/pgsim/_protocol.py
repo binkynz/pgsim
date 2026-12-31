@@ -491,13 +491,19 @@ def decode_response_line(raw: bytes, max_line_bytes: int) -> RpcResponse:
     limit = _validate_max_line_bytes(max_line_bytes)
     if not raw:
         raise ControlRpcError("unexpected EOF reading control RPC response")
-    if len(raw) > limit and not raw.endswith(b"\n"):
+    if len(raw) > limit + 2:
         raise ControlRpcError(f"control RPC response line exceeded {limit} bytes")
-    if len(raw) > limit + 1:
+    if raw.endswith(b"\r\n"):
+        body = raw[:-2]
+    elif raw.endswith(b"\n"):
+        body = raw[:-1]
+    else:
+        body = raw
+    if len(body) > limit:
         raise ControlRpcError(f"control RPC response line exceeded {limit} bytes")
 
     try:
-        decoded: object = json.loads(raw.decode("utf-8"))
+        decoded: object = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ControlRpcError(f"invalid control RPC JSON response: {exc}") from exc
 

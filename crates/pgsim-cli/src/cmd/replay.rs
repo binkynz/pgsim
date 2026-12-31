@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Args, ValueEnum};
 use pgsim::core::{
-    choice, error as core_error, ids,
+    choice,
     policy::{self, pct, scripted},
     trace,
 };
@@ -20,50 +20,6 @@ pub(crate) enum DivergenceMode {
     /// Delegate mismatches and post-script steps/choices to `Pct` / `SeededChoices` seeded from
     /// the trace.
     Fallback,
-}
-
-/// Choice oracle that replays recorded decisions strictly until the first
-/// [`core_error::CoreError::ChoiceDiverged`] (including script exhaustion) and then drops the
-/// scripted oracle and delegates that draw and all subsequent draws to [`choice::SeededChoices`].
-enum FallbackChoices {
-    Replaying {
-        scripted: choice::ScriptedChoices,
-        fallback: choice::SeededChoices,
-    },
-    FallenBack(choice::SeededChoices),
-}
-
-impl FallbackChoices {
-    fn new(decisions: Vec<choice::ChoiceDecision>, seed: ids::Seed) -> Self {
-        Self::Replaying {
-            scripted: choice::ScriptedChoices::new(decisions),
-            fallback: choice::SeededChoices::new(seed),
-        }
-    }
-}
-
-impl choice::ChoiceOracle for FallbackChoices {
-    fn choose(
-        &mut self,
-        worker: ids::WorkerId,
-        domain: choice::ChoiceDomain,
-    ) -> Result<choice::ChoiceValue, core_error::CoreError> {
-        match self {
-            Self::FallenBack(fallback) => fallback.choose(worker, domain),
-            Self::Replaying { scripted, fallback } => match scripted.choose(worker, domain) {
-                Ok(value) => Ok(value),
-                Err(core_error::CoreError::ChoiceDiverged { .. }) => {
-                    let mut seed_oracle =
-                        std::mem::replace(fallback, choice::SeededChoices::new(ids::Seed(0)));
-                    let choice = seed_oracle.choose(worker, domain);
-                    *self = Self::FallenBack(seed_oracle);
-
-                    choice
-                }
-                Err(err) => Err(err),
-            },
-        }
-    }
 }
 
 /// Arguments for `pgsim replay`.
@@ -112,9 +68,11 @@ impl ReplayCmd {
                     .await
             }
             DivergenceMode::Fallback => {
-                let choice_oracle =
-                    Some(Box::new(FallbackChoices::new(decisions, recorded.seed()))
-                        as Box<dyn choice::ChoiceOracle + Send>);
+                let choice_oracle = Some(Box::new(choice::FallbackChoices::new(
+                    decisions,
+                    recorded.seed(),
+                ))
+                    as Box<dyn choice::ChoiceOracle + Send>);
                 let fallback = pct::Pct::new(pct::PctConfig::new(recorded.seed()));
                 let sched = scripted::Scripted::with_fallback(steps, fallback);
                 run_cfg

@@ -239,6 +239,190 @@ function encodeAppName(appName: string): string {
     .replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+const SECRET_KV_KEYS = new Set(["password", "sslpassword"]);
+
+function redactQueryCredentials(query: string): string {
+  const pairs = query.split("&");
+  for (let i = 0; i < pairs.length; i += 1) {
+    const pair = pairs[i]!;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx === -1) {
+      continue;
+    }
+    const key = pair.slice(0, eqIdx);
+    if (SECRET_KV_KEYS.has(key.trim().toLowerCase())) {
+      pairs[i] = `${key}=***`;
+    }
+  }
+  return pairs.join("&");
+}
+
+function isKvBoundaryChar(ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\r" ||
+    ch === "\n" ||
+    ch === "?" ||
+    ch === "&" ||
+    ch === ";" ||
+    ch === ","
+  );
+}
+
+function isUnquotedStopChar(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "&" || ch === ";";
+}
+
+function redactKvCredentials(text: string): string {
+  let out = "";
+  let i = 0;
+  const n = text.length;
+
+  while (i < n) {
+    const atBoundary = i === 0 || isKvBoundaryChar(text[i - 1]!);
+    if (atBoundary) {
+      let matchedKey: string | null = null;
+      const lowerSlice = text.slice(i, i + 12).toLowerCase();
+      for (const candidate of ["sslpassword", "password"]) {
+        if (lowerSlice.startsWith(candidate)) {
+          let j = i + candidate.length;
+          while (j < n && (text[j] === " " || text[j] === "\t")) {
+            j += 1;
+          }
+          if (j < n && text[j] === "=") {
+            matchedKey = text.slice(i, j + 1);
+            i = j + 1;
+            while (i < n && (text[i] === " " || text[i] === "\t")) {
+              matchedKey += text[i]!;
+              i += 1;
+            }
+            break;
+          }
+        }
+      }
+      if (matchedKey !== null) {
+        out += matchedKey;
+        if (i < n && (text[i] === "'" || text[i] === '"')) {
+          const quote = text[i]!;
+          i += 1;
+          while (i < n) {
+            const ch = text[i]!;
+            if (ch === "\\" && i + 1 < n) {
+              i += 2;
+              continue;
+            }
+            if (ch === quote) {
+              i += 1;
+              break;
+            }
+            i += 1;
+          }
+          out += `${quote}***${quote}`;
+        } else {
+          while (i < n && !isUnquotedStopChar(text[i]!)) {
+            i += 1;
+          }
+          out += "***";
+        }
+        continue;
+      }
+    }
+    out += text[i]!;
+    i += 1;
+  }
+
+  return out;
+}
+
+function redactUserinfoSegment(segment: string): string {
+  const colonIdx = segment.indexOf(":");
+  if (colonIdx === -1) {
+    return segment;
+  }
+  return `${segment.slice(0, colonIdx)}:***`;
+}
+
+function redactSuffixQuery(suffix: string): string {
+  const qIdx = suffix.indexOf("?");
+  if (qIdx === -1) {
+    return suffix;
+  }
+  return `${suffix.slice(0, qIdx)}?${redactQueryCredentials(suffix.slice(qIdx + 1))}`;
+}
+
+/**
+ * Redact passwords from PostgreSQL URLs, malformed URLs (including unencoded `/` or `?`
+ * before the last `@`), query parameters (`password`/`sslpassword`), and libpq conninfo strings.
+ */
+export function redactUrlCredentials(raw: string): string {
+  const schemeSep = raw.indexOf("://");
+  if (schemeSep !== -1) {
+    const scheme = raw.slice(0, schemeSep);
+    const rest = raw.slice(schemeSep + 3);
+    const hashIdx = rest.indexOf("#");
+    const beforeFrag = hashIdx === -1 ? rest : rest.slice(0, hashIdx);
+    const fragmentSuffix = hashIdx === -1 ? "" : rest.slice(hashIdx);
+
+    let authEnd = beforeFrag.length;
+    const slashIdx = beforeFrag.indexOf("/");
+    const queryIdx = beforeFrag.indexOf("?");
+    if (slashIdx !== -1 && slashIdx < authEnd) {
+      authEnd = slashIdx;
+    }
+    if (queryIdx !== -1 && queryIdx < authEnd) {
+      authEnd = queryIdx;
+    }
+
+    const normalAuth = beforeFrag.slice(0, authEnd);
+    const normalAt = normalAuth.lastIndexOf("@");
+    if (normalAt !== -1) {
+      const userinfo = normalAuth.slice(0, normalAt);
+      const hostPort = normalAuth.slice(normalAt + 1);
+      const suffix = redactSuffixQuery(beforeFrag.slice(authEnd));
+      return `${scheme}://${redactUserinfoSegment(userinfo)}@${hostPort}${suffix}${fragmentSuffix}`;
+    }
+
+    // Malformed URL with unencoded '/' or '?' inside userinfo before the last '@'.
+    const anyAt = beforeFrag.lastIndexOf("@");
+    if (anyAt !== -1) {
+      const userinfo = beforeFrag.slice(0, anyAt);
+      const afterAt = redactSuffixQuery(beforeFrag.slice(anyAt + 1));
+      return `${scheme}://${redactUserinfoSegment(userinfo)}@${afterAt}${fragmentSuffix}`;
+    }
+
+    return `${scheme}://${redactSuffixQuery(beforeFrag)}${fragmentSuffix}`;
+  }
+
+  // Missing '://': redact libpq key=value passwords first, then any user:pass@host token.
+  const redacted = redactKvCredentials(raw);
+  if (!redacted.includes("@") || !redacted.includes(":")) {
+    return redacted;
+  }
+
+  if (!redacted.includes("=")) {
+    const atIdx = redacted.lastIndexOf("@");
+    const beforeAt = redacted.slice(0, atIdx);
+    if (beforeAt.includes(":")) {
+      return `${redactUserinfoSegment(beforeAt)}@${redacted.slice(atIdx + 1)}`;
+    }
+    return redacted;
+  }
+
+  const parts = redacted.split(/(\s+)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const token = parts[i]!;
+    const atIdx = token.lastIndexOf("@");
+    if (atIdx !== -1) {
+      const beforeAt = token.slice(0, atIdx);
+      if (beforeAt.includes(":")) {
+        parts[i] = `${redactUserinfoSegment(beforeAt)}@${token.slice(atIdx + 1)}`;
+      }
+    }
+  }
+  return parts.join("");
+}
+
 /**
  * Parse a `postgres://` or `postgresql://` connection URL into structured components.
  */
@@ -247,6 +431,7 @@ export function parsePostgresEndpoint(raw: string): PostgresEndpoint {
     throw new ParseError("postgres URL must not be empty", "url");
   }
 
+  const safeUrl = redactUrlCredentials(raw);
   let scheme: "postgres" | "postgresql";
   let rest: string;
 
@@ -258,7 +443,7 @@ export function parsePostgresEndpoint(raw: string): PostgresEndpoint {
     rest = raw.slice("postgresql://".length);
   } else {
     throw new ParseError(
-      `invalid postgres URL '${raw}': expected postgres:// or postgresql:// scheme`,
+      `invalid postgres URL '${safeUrl}': expected postgres:// or postgresql:// scheme`,
       "url",
     );
   }
@@ -278,7 +463,7 @@ export function parsePostgresEndpoint(raw: string): PostgresEndpoint {
   const atIdx = authority.lastIndexOf("@");
   const userinfo = atIdx === -1 ? null : authority.slice(0, atIdx);
   const hostPortRaw = atIdx === -1 ? authority : authority.slice(atIdx + 1);
-  const hostPort = parseAuthorityHostPort(hostPortRaw, raw, DEFAULT_POSTGRES_PORT);
+  const hostPort = parseAuthorityHostPort(hostPortRaw, safeUrl, DEFAULT_POSTGRES_PORT);
 
   const queryParams: string[] = [];
   if (query !== null) {

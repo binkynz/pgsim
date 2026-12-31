@@ -165,48 +165,86 @@ class AsyncProxySidecar(_BaseProxySidecar):
             except OSError:
                 pass
 
+        def _record_post_ready_error_and_abort(err: SidecarError) -> None:
+            if events.error is None:
+                events.error = err
+            if events.rpc is not None:
+                events.rpc._abort()
+
+        async def _discard_until_newline(consumed: int) -> None:
+            if consumed > 0:
+                try:
+                    await stdout_pipe.readexactly(consumed)
+                except asyncio.IncompleteReadError:
+                    return
+            while True:
+                try:
+                    await stdout_pipe.readuntil(b"\n")
+                    return
+                except asyncio.IncompleteReadError:
+                    return
+                except asyncio.LimitOverrunError as exc:
+                    if exc.consumed > 0:
+                        try:
+                            await stdout_pipe.readexactly(exc.consumed)
+                        except asyncio.IncompleteReadError:
+                            return
+                    else:
+                        chunk = await stdout_pipe.read(1)
+                        if not chunk:
+                            return
+
         async def _drain_stdout() -> None:
+            max_line_bytes = DEFAULT_MAX_LINE_BYTES
             try:
                 while True:
+                    eof_partial = False
                     try:
-                        raw = await stdout_pipe.readline()
-                    except (ValueError, asyncio.LimitOverrunError) as exc:
+                        raw = await stdout_pipe.readuntil(b"\n")
+                    except asyncio.IncompleteReadError as exc:
+                        raw = exc.partial
+                        if not raw:
+                            break
+                        eof_partial = True
+                    except asyncio.LimitOverrunError as exc:
                         err = SidecarProtocolError(
                             f"pgsim proxy stdout line exceeded maximum size: {exc}"
                         )
                         if not ready_future.done():
                             ready_future.set_exception(err)
-                        elif events.error is None:
-                            events.error = err
+                        else:
+                            _record_post_ready_error_and_abort(err)
+                        await _discard_until_newline(exc.consumed)
                         continue
-                    if not raw:
-                        break
                     try:
                         event: SidecarEvent | None = parse_sidecar_event_line(
-                            raw, DEFAULT_MAX_LINE_BYTES
+                            raw, max_line_bytes
                         )
                     except (ProtocolMismatchError, SidecarProtocolError) as exc:
                         if not ready_future.done():
                             ready_future.set_exception(exc)
-                        elif isinstance(exc, SidecarProtocolError) and events.error is None:
-                            events.error = exc
+                        elif isinstance(exc, SidecarProtocolError):
+                            _record_post_ready_error_and_abort(exc)
+                        if eof_partial:
+                            break
                         continue
 
-                    if event is None:
-                        continue
-                    if isinstance(event, ReadyEvent):
-                        if not ready_future.done():
-                            ready_future.set_result(event)
-                    elif isinstance(event, CompletedEvent):
-                        events.completed = event
-                    elif isinstance(event, ErrorEvent):
-                        err = _error_from_event(event)
-                        if events.error is None:
-                            events.error = err
-                        if not ready_future.done():
-                            ready_future.set_exception(err)
-                        elif events.rpc is not None:
-                            events.rpc._abort()
+                    if event is not None:
+                        if isinstance(event, ReadyEvent):
+                            if not ready_future.done():
+                                ready_future.set_result(event)
+                        elif isinstance(event, CompletedEvent):
+                            events.completed = event
+                        elif isinstance(event, ErrorEvent):
+                            err = _error_from_event(event)
+                            if not ready_future.done():
+                                if events.error is None:
+                                    events.error = err
+                                ready_future.set_exception(err)
+                            else:
+                                _record_post_ready_error_and_abort(err)
+                    if eof_partial:
+                        break
             except OSError:
                 pass
             finally:
@@ -219,41 +257,21 @@ class AsyncProxySidecar(_BaseProxySidecar):
         stderr_task = asyncio.create_task(_drain_stderr(), name="pgsim-async-sidecar-stderr")
 
         async def _cleanup() -> str:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
-            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await _reap_async_process(
+                proc,
+                graceful=False,
+                shutdown_deadline=time.monotonic() + config.shutdown_timeout,
+            )
+            await asyncio.gather(
+                asyncio.wait_for(stdout_task, timeout=DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS),
+                asyncio.wait_for(stderr_task, timeout=DEFAULT_STDIO_JOIN_TIMEOUT_SECONDS),
+                return_exceptions=True,
+            )
             return stderr_tail.text()
 
         deadline = time.monotonic() + config.startup_timeout
         try:
             ready = await asyncio.wait_for(ready_future, timeout=config.startup_timeout)
-            remaining = max(0.0, deadline - time.monotonic())
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"timed out after {config.startup_timeout:.1f}s "
-                    "connecting to pgsim Control RPC"
-                )
-            rpc = await AsyncControlRpcClient.from_addr(
-                ready.rpc_endpoint,
-                connect_timeout=remaining,
-            )
-            events.rpc = rpc
-            if events.error is not None and events.completed is None:
-                await rpc.close()
-                stderr = await _cleanup()
-                raise _format_runtime_error(events.error, stderr)
-            return cls(
-                proc,
-                ready,
-                rpc,
-                stdout_task=stdout_task,
-                stderr_task=stderr_task,
-                events=events,
-                stderr_tail=stderr_tail,
-                shutdown_timeout=config.shutdown_timeout,
-                upstream=config.upstream,
-            )
         except TimeoutError as exc:
             stderr = await _cleanup()
             detail = _format_stderr_detail(stderr)
@@ -272,6 +290,53 @@ class AsyncProxySidecar(_BaseProxySidecar):
             if isinstance(exc, Exception):
                 raise _format_startup_error(exc, stderr) from exc
             raise
+
+        try:
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"timed out after {config.startup_timeout:.1f}s "
+                    "connecting to pgsim Control RPC"
+                )
+            rpc = await AsyncControlRpcClient.from_addr(
+                ready.rpc_endpoint,
+                connect_timeout=remaining,
+            )
+        except TimeoutError as exc:
+            stderr = await _cleanup()
+            detail = _format_stderr_detail(stderr)
+            raise TimeoutError(
+                f"timed out after {config.startup_timeout:.1f}s "
+                f"connecting to pgsim Control RPC{detail}"
+            ) from exc
+        except ProtocolMismatchError:
+            await _cleanup()
+            raise
+        except BaseException as exc:
+            stderr = await _cleanup()
+            if isinstance(exc, (SidecarProtocolError, SidecarStartupError)):
+                formatted = _format_startup_error(exc, stderr)
+                raise formatted from exc
+            if isinstance(exc, Exception):
+                raise _format_startup_error(exc, stderr) from exc
+            raise
+
+        events.rpc = rpc
+        if events.error is not None and events.completed is None:
+            await rpc.close()
+            stderr = await _cleanup()
+            raise _format_runtime_error(events.error, stderr)
+        return cls(
+            proc,
+            ready,
+            rpc,
+            stdout_task=stdout_task,
+            stderr_task=stderr_task,
+            events=events,
+            stderr_tail=stderr_tail,
+            shutdown_timeout=config.shutdown_timeout,
+            upstream=config.upstream,
+        )
 
     @classmethod
     async def start(

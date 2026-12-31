@@ -15,6 +15,12 @@ const TEST_RESPONSIVE_TIMEOUT: Duration = Duration::from_millis(200);
 const TEST_QUIESCENCE_LONG_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_QUIESCENCE_SHORT_TIMEOUT: Duration = Duration::from_millis(20);
 const TEST_QUIESCENCE_PAST_DEADLINE: Duration = Duration::from_millis(25);
+const TEST_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(17);
+const TEST_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const TEST_DRAIN_DELAY: Duration = Duration::from_millis(20);
+const TEST_DRAIN_DELAY_MIN_ELAPSED: Duration = Duration::from_millis(15);
+const TEST_TERMINATE_FAIL_DELAY: Duration = Duration::from_millis(10);
+const TEST_TERMINATE_SIBLING_DELAY: Duration = Duration::from_millis(40);
 
 fn idle_completion(pid: Option<cancel::BackendPid>) -> StepCompletion {
     StepCompletion {
@@ -1504,4 +1510,237 @@ async fn broker_run_drains_ready_request_step_before_elapsed_arrival_timeout() {
     let trace = out.policy.build_trace(&[]);
     let enabled: Vec<ids::WorkerId> = trace.steps()[0].enabled.iter().copied().collect();
     assert_eq!(enabled, vec![w1, w2]);
+}
+
+#[tokio::test]
+async fn drain_waiter_repoll_uses_lock_poll_interval_delay() {
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let w3 = ids::WorkerId(3);
+    let pid1 = cancel::BackendPid(101);
+    let pid2 = cancel::BackendPid(102);
+    let pid3 = cancel::BackendPid(103);
+
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_poll_interval = TEST_LOCK_POLL_INTERVAL;
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let c1 = state.test_attach(w1, Some(pid1));
+    let c2 = state.test_attach(w2, Some(pid2));
+    let _c3 = state.test_attach(w3, Some(pid3));
+
+    let (w1_tx, w1_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c1, w1, Some(pid1), w1_tx);
+    let _ = state.test_pump();
+    assert!(w1_rx.await.unwrap().is_ok());
+
+    let (obs_tx, _obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c1,
+        worker: w1,
+        pid: pid1,
+        dispatch_step: ids::StepIndex::ZERO,
+        result: Ok(vec![pid2]),
+        reply: obs_tx,
+    });
+
+    // Complete w2's step and run TeardownAndTerminate + TerminateFinished so w1 enters drain_queue.
+    let (w2_tx, w2_rx) = oneshot::channel();
+    state.test_enqueue_waiter(c2, w2, Some(pid2), w2_tx);
+    let _ = state.test_pump();
+    assert!(w2_rx.await.unwrap().is_ok());
+
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c2,
+        worker: w2,
+        completion: idle_completion(Some(pid2)),
+        reply: done_tx,
+    }));
+    assert!(done_rx.await.unwrap().is_ok());
+
+    let (term_tx, term_rx) = oneshot::channel();
+    let term_emitted = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::TeardownAndTerminate {
+            conn: c2,
+            worker: w2,
+            pid: pid2,
+            reply: term_tx,
+        },
+    ));
+    let term_reply = term_emitted
+        .into_iter()
+        .find_map(|eff| match eff {
+            effects::BrokerEffect::TerminateBackend { reply, .. } => Some(reply),
+            _ => None,
+        })
+        .expect("expected TerminateBackend effect");
+    let emitted = state.handle_control_event(effects::ControlEvent::TerminateFinished {
+        conn: c2,
+        worker: w2,
+        result: Ok(()),
+        reply: term_reply,
+    });
+    assert!(term_rx.await.unwrap().is_ok());
+
+    let initial_delay = emitted.iter().find_map(|eff| match eff {
+        effects::BrokerEffect::DrainWaiter { worker, delay, .. } if *worker == w1 => Some(*delay),
+        _ => None,
+    });
+    assert_eq!(initial_delay, Some(Duration::ZERO));
+
+    // Re-polling the same queued waiter with delayed_drain_worker == Some(w1) uses
+    // lock_poll_interval instead of Duration::ZERO.
+    let delayed_emitted = state.test_repump_with_drain_delay(w1);
+    let repoll_delay = delayed_emitted.iter().find_map(|eff| match eff {
+        effects::BrokerEffect::DrainWaiter { worker, delay, .. } if *worker == w1 => Some(*delay),
+        _ => None,
+    });
+    assert_eq!(repoll_delay, Some(TEST_LOCK_POLL_INTERVAL));
+
+    // Re-blocked DrainWaiterPolled on live worker w3 removes w1 from the drain queue (no tight loop).
+    let emitted = state.handle_control_event(effects::ControlEvent::DrainWaiterPolled {
+        worker: w1,
+        result: Ok(vec![(c1, pid1, vec![pid3])]),
+    });
+    assert!(
+        !emitted.iter().any(
+            |eff| matches!(eff, effects::BrokerEffect::DrainWaiter { worker, .. } if *worker == w1)
+        ),
+        "re-blocked waiter must not immediately re-emit DrainWaiter in a tight loop"
+    );
+
+    // ControlExecutor must honor non-zero DrainWaiter delays.
+    let control = Arc::new(test_support::StubControl::new());
+    let mut executor =
+        effects::ControlExecutor::new(control, TEST_WAIT_TIMEOUT, TEST_DRAIN_POLL_INTERVAL);
+    let started = tokio::time::Instant::now();
+    executor.spawn(effects::BrokerEffect::DrainWaiter {
+        worker: w1,
+        targets: vec![(c1, pid1)],
+        delay: TEST_DRAIN_DELAY,
+    });
+    let event = executor
+        .next_event()
+        .await
+        .expect("expected DrainWaiterPolled");
+    assert!(
+        matches!(event, effects::ControlEvent::DrainWaiterPolled { worker, .. } if worker == w1)
+    );
+    assert!(
+        started.elapsed() >= TEST_DRAIN_DELAY_MIN_ELAPSED,
+        "ControlExecutor did not honor DrainWaiter delay: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn terminate_failure_drains_sibling_terminate_tasks() {
+    use std::sync::atomic::AtomicBool;
+
+    struct SiblingTerminateControl {
+        fail_pid: cancel::BackendPid,
+        sibling_finished: Arc<AtomicBool>,
+    }
+
+    impl pg_control::ControlBackend for SiblingTerminateControl {
+        fn doctor(
+            &self,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::DoctorReport, error::ProxyError>>
+        {
+            Box::pin(async {
+                Ok(pg_control::DoctorReport {
+                    checks: Vec::new(),
+                    detected_isolation: fault::IsolationLevel::ReadCommitted,
+                })
+            })
+        }
+
+        fn blocking_pids(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<Vec<cancel::BackendPid>, error::ProxyError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn step_locks(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::LockSnapshot, error::ProxyError>>
+        {
+            Box::pin(async { Ok(pg_control::LockSnapshot::default()) })
+        }
+
+        fn terminate_and_wait(
+            &self,
+            pid: cancel::BackendPid,
+            timeout: Duration,
+            _poll_interval: Duration,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+            let fail_pid = self.fail_pid;
+            let sibling_finished = Arc::clone(&self.sibling_finished);
+            Box::pin(async move {
+                if pid == fail_pid {
+                    tokio::time::sleep(TEST_TERMINATE_FAIL_DELAY).await;
+                    Err(error::ProxyError::TeardownTimeout { pid, timeout })
+                } else {
+                    tokio::time::sleep(TEST_TERMINATE_SIBLING_DELAY).await;
+                    sibling_finished.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+        }
+
+        fn reset_sql<'a>(
+            &'a self,
+            _sql: &'a str,
+        ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(201);
+    let pid2 = cancel::BackendPid(202);
+    let sibling_finished = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(SiblingTerminateControl {
+        fail_pid: pid1,
+        sibling_finished: Arc::clone(&sibling_finished),
+    });
+
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Scripted,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::scripted::Scripted::new(Vec::new()),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    let broker_task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    let c2 = handle.attach_connection(w2, Some(pid2)).await.unwrap();
+
+    let h1 = handle.clone();
+    let t1 = tokio::spawn(async move { h1.teardown_and_terminate(c1, w1, pid1).await });
+    let h2 = handle.clone();
+    let t2 = tokio::spawn(async move { h2.teardown_and_terminate(c2, w2, pid2).await });
+
+    assert!(t1.await.unwrap().is_err());
+    assert!(
+        t2.await.unwrap().is_ok(),
+        "sibling terminate_and_wait must be allowed to complete"
+    );
+    assert!(sibling_finished.load(Ordering::SeqCst));
+
+    let out = broker_task.await.unwrap();
+    assert!(out.outcome.is_err());
 }

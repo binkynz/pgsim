@@ -1,14 +1,12 @@
 //! Delta-debugging shrink builder and execution helpers for [`super::Scenario`].
 
 use std::{
-    collections::BTreeMap,
     future::Future,
     sync::{Arc, Mutex, PoisonError},
 };
 
-use pgsim_core::{
-    choice, error as core_error, fault, ids, policy::coverage, shrink as core_shrink, trace,
-};
+use pgsim_core::{choice, error as core_error, fault, ids, policy, shrink as core_shrink, trace};
+use pgsim_proxy::config as proxy_config;
 
 use crate::{check, error, shrink, sim, sweep};
 
@@ -86,7 +84,7 @@ impl<'a> ScenarioShrink<'a> {
 pub(super) async fn shrink_with_lock_observation<Inv, InvFut>(
     scenario: &super::Scenario<super::Ready>,
     recorded: &trace::Trace,
-    shrink_ctx: super::ShrinkContext,
+    mut shrink_ctx: super::ShrinkContext,
     invariant: Inv,
 ) -> Result<shrink::ShrinkOutcome, error::SimError>
 where
@@ -95,34 +93,92 @@ where
 {
     let initial = core_shrink::ShrinkCandidate::from_trace(recorded);
     let seed = recorded.seed();
-    let best_trace: Arc<Mutex<Option<(usize, trace::Trace)>>> = Arc::new(Mutex::new(None));
-    let best_trace_slot = Arc::clone(&best_trace);
+    let schedule_mode = core_shrink::ShrinkScheduleMode::from_trace(recorded);
 
-    let report = shrink::run(initial, |candidate| {
+    if recorded.mode() == policy::ExplorationMode::BoundedExhaustive {
+        shrink_ctx.lock_observation = proxy_config::LockObservationMode::WaitAndRelationLocks;
+    }
+
+    shrink_with_evaluator(initial, |candidate| {
         let invariant = &invariant;
-        let best_trace_slot = Arc::clone(&best_trace_slot);
         async move {
             if candidate.workers().is_empty() {
-                return Ok(core_shrink::TestOutcome::PassedOrIrrelevant);
+                return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
             }
 
-            let candidate_size = candidate.size();
-            let outcome = match run_shrink_candidate(scenario, seed, shrink_ctx, &candidate).await {
-                Ok(out) => out,
-                Err(err) if err.is_choice_diverged() || err.is_schedule_diverged() => {
-                    return Ok(core_shrink::TestOutcome::PassedOrIrrelevant);
-                }
-                Err(err) => return Err(err),
-            };
+            let outcome =
+                match run_shrink_candidate(scenario, seed, shrink_ctx, schedule_mode, &candidate)
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(err) if err.is_choice_diverged() || err.is_schedule_diverged() => {
+                        return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
+                    }
+                    Err(err) => return Err(err),
+                };
 
             let candidate_trace = outcome.broker.trace.clone();
             let status = invariant(outcome).await?;
+
             if status.is_held() {
-                return Ok(core_shrink::TestOutcome::PassedOrIrrelevant);
+                return Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None));
             }
 
-            update_best_trace(&best_trace_slot, candidate_size, candidate_trace);
-            Ok(core_shrink::TestOutcome::ReproducesFailure)
+            Ok((
+                core_shrink::TestOutcome::ReproducesFailure,
+                Some(candidate_trace),
+            ))
+        }
+    })
+    .await
+}
+
+async fn shrink_with_evaluator<EvalFn, EvalFut>(
+    initial: core_shrink::ShrinkCandidate,
+    mut eval: EvalFn,
+) -> Result<shrink::ShrinkOutcome, error::SimError>
+where
+    EvalFn: FnMut(core_shrink::ShrinkCandidate) -> EvalFut,
+    EvalFut:
+        Future<Output = Result<(core_shrink::TestOutcome, Option<trace::Trace>), error::SimError>>,
+{
+    let initial_size = initial.size();
+    let (initial_verdict, initial_trace) = eval(initial.clone()).await?;
+
+    if matches!(
+        initial_verdict,
+        core_shrink::TestOutcome::PassedOrIrrelevant
+    ) {
+        let report = core_shrink::ShrinkReport::not_reproduced(initial, 1);
+
+        return Ok(shrink::ShrinkOutcome::new(
+            shrink::ReproductionStatus::NotReproduced,
+            report,
+            None,
+        ));
+    }
+
+    let best_trace: Mutex<Option<(usize, trace::Trace)>> = Mutex::new(None);
+
+    if let Some(recorded_trace) = initial_trace {
+        update_best_trace(&best_trace, initial_size, recorded_trace);
+    }
+
+    let mut report = shrink::run(initial, |candidate| {
+        let candidate_size = candidate.size();
+        let eval_fut = eval(candidate);
+        let best_trace = &best_trace;
+
+        async move {
+            let (verdict, candidate_trace) = eval_fut.await?;
+
+            if matches!(verdict, core_shrink::TestOutcome::ReproducesFailure)
+                && let Some(recorded_trace) = candidate_trace
+            {
+                update_best_trace(best_trace, candidate_size, recorded_trace);
+            }
+
+            Ok(verdict)
         }
     })
     .await
@@ -133,50 +189,51 @@ where
         ),
     })?;
 
+    report.evaluations = report.evaluations.saturating_add(1);
+
     let trace = best_trace
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take()
         .map(|(_, recorded_trace)| recorded_trace);
 
-    Ok(shrink::ShrinkOutcome::new(report, trace))
+    Ok(shrink::ShrinkOutcome::new(
+        shrink::ReproductionStatus::Reproduced,
+        report,
+        trace,
+    ))
 }
 
 fn build_shrink_policy_and_plan(
     seed: ids::Seed,
     shrink_ctx: super::ShrinkContext,
+    schedule_mode: core_shrink::ShrinkScheduleMode,
     candidate: &core_shrink::ShrinkCandidate,
-) -> (coverage::CoveragePolicy, fault::FaultPlan) {
-    let preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId> = candidate
-        .preemptions()
-        .iter()
-        .map(|pt| (pt.step, pt.next_worker))
-        .collect();
-    let max_preemptions =
-        ids::PreemptionBound(u32::try_from(candidate.preemptions().len()).unwrap_or(u32::MAX));
-    let choice_prefix: Vec<choice::ChoiceValue> =
-        candidate.choices().iter().map(|c| c.value()).collect();
-    let input = coverage::EvolutionInput::new(
+) -> (
+    core_shrink::ShrinkSchedulePolicy,
+    policy::ExplorationMode,
+    fault::FaultPlan,
+) {
+    let (sched_policy, recorded_mode) = schedule_mode.build_policy(
         seed,
-        max_preemptions,
         shrink_ctx.pct_options.yield_budget,
-        candidate.faults().to_vec(),
-        choice_prefix,
-        preemption_overrides,
+        shrink_ctx.estimated_steps,
+        candidate,
     );
-    let sched_policy = coverage::CoveragePolicy::new(&input, shrink_ctx.estimated_steps);
     let fault_plan = fault::FaultPlan::new(candidate.faults().to_vec(), shrink_ctx.fault_policy);
 
-    (sched_policy, fault_plan)
+    (sched_policy, recorded_mode, fault_plan)
 }
 
 async fn run_shrink_candidate(
     scenario: &super::Scenario<super::Ready>,
     seed: ids::Seed,
     shrink_ctx: super::ShrinkContext,
+    schedule_mode: core_shrink::ShrinkScheduleMode,
     candidate: &core_shrink::ShrinkCandidate,
 ) -> Result<sim::SimOutcome, error::SimError> {
-    let (sched_policy, fault_plan) = build_shrink_policy_and_plan(seed, shrink_ctx, candidate);
+    let (sched_policy, recorded_mode, fault_plan) =
+        build_shrink_policy_and_plan(seed, shrink_ctx, schedule_mode, candidate);
     let oracle = choice::SparseChoices::new(candidate.choices());
     let workers: Vec<ids::WorkerId> = candidate.workers().iter().copied().collect();
 
@@ -188,6 +245,7 @@ async fn run_shrink_candidate(
             shrink_ctx.pct_options,
         )
         .policy(seed, sched_policy)
+        .trace_mode(recorded_mode)
         .fault_injector(fault_plan)
         .choice_oracle(oracle)
         .run()
@@ -195,7 +253,7 @@ async fn run_shrink_candidate(
 }
 
 fn update_best_trace(
-    best_trace: &Arc<Mutex<Option<(usize, trace::Trace)>>>,
+    best_trace: &Mutex<Option<(usize, trace::Trace)>>,
     candidate_size: usize,
     candidate_trace: trace::Trace,
 ) {
@@ -210,15 +268,17 @@ fn update_best_trace(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use pgsim_core::policy::pct;
-    use pgsim_proxy::config as proxy_config;
 
     use super::*;
 
     #[test]
-    fn build_shrink_policy_and_plan_preserves_override_context() {
+    fn build_shrink_policy_and_plan_preserves_override_context_and_mode() {
         let custom_yield = ids::YieldBudget::new(7).unwrap();
         let custom_steps = ids::EstimatedSteps::new(250).unwrap();
         let ctx = super::super::ShrinkContext {
@@ -237,11 +297,125 @@ mod tests {
             Vec::new(),
         );
 
-        let (sched_policy, fault_plan) =
-            build_shrink_policy_and_plan(ids::Seed(9), ctx, &candidate);
+        let (sched_policy, recorded_mode, fault_plan) = build_shrink_policy_and_plan(
+            ids::Seed(9),
+            ctx,
+            core_shrink::ShrinkScheduleMode::CoveragePct,
+            &candidate,
+        );
 
         assert_eq!(fault_plan.policy(), fault::FaultPolicy::permissive());
-        assert_eq!(sched_policy.pct().config().yield_budget, custom_yield);
-        assert_eq!(sched_policy.pct().config().estimated_steps, custom_steps);
+        assert_eq!(recorded_mode, policy::ExplorationMode::Pct);
+        match sched_policy {
+            core_shrink::ShrinkSchedulePolicy::Coverage(inner) => {
+                assert_eq!(inner.pct().config().yield_budget, custom_yield);
+                assert_eq!(inner.pct().config().estimated_steps, custom_steps);
+            }
+            other => panic!("expected Coverage policy, got {other:?}"),
+        }
+
+        let (sticky_policy, sticky_mode, _) = build_shrink_policy_and_plan(
+            ids::Seed(0),
+            ctx,
+            core_shrink::ShrinkScheduleMode::StickyFromFirstWorker(Some(ids::WorkerId(1))),
+            &candidate,
+        );
+
+        assert_eq!(sticky_mode, policy::ExplorationMode::Scripted);
+        assert!(matches!(
+            sticky_policy,
+            core_shrink::ShrinkSchedulePolicy::Sticky { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn shrink_with_evaluator_stops_after_one_eval_when_initial_does_not_reproduce() {
+        let initial = core_shrink::ShrinkCandidate::new(
+            BTreeSet::from([ids::WorkerId(1), ids::WorkerId(2)]),
+            vec![
+                fault::ScheduledFault {
+                    worker: ids::WorkerId(1),
+                    site_index: ids::SiteIndex(0),
+                    kind: fault::FaultKind::Disconnect,
+                },
+                fault::ScheduledFault {
+                    worker: ids::WorkerId(2),
+                    site_index: ids::SiteIndex(0),
+                    kind: fault::FaultKind::SerializationFailure,
+                },
+            ],
+            vec![core_shrink::PreemptionPoint {
+                step: ids::StepIndex(0),
+                next_worker: ids::WorkerId(2),
+            }],
+        );
+        let calls = AtomicUsize::new(0);
+
+        let outcome = shrink_with_evaluator(initial.clone(), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            outcome.reproduction(),
+            shrink::ReproductionStatus::NotReproduced
+        );
+        assert!(!outcome.reproduced());
+        assert_eq!(outcome.evaluations(), 1);
+        assert_eq!(outcome.initial_size(), initial.size());
+        assert_eq!(outcome.final_size(), initial.size());
+        assert_eq!(outcome.minimal(), &initial);
+        assert!(outcome.trace().is_none());
+    }
+
+    #[tokio::test]
+    async fn shrink_with_evaluator_records_reproduced_status_and_initial_eval_count() {
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let initial = core_shrink::ShrinkCandidate::new(
+            BTreeSet::from([w1, w2]),
+            vec![fault::ScheduledFault {
+                worker: w2,
+                site_index: ids::SiteIndex(0),
+                kind: fault::FaultKind::Disconnect,
+            }],
+            Vec::new(),
+        );
+        let calls = AtomicUsize::new(0);
+        let sample_trace = trace::Trace::new(
+            ids::Seed(3),
+            policy::ExplorationMode::Pct,
+            vec![w1, w2],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let outcome = shrink_with_evaluator(initial, |candidate| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let t = sample_trace.clone();
+            async move {
+                if candidate.workers().contains(&w1) {
+                    Ok((core_shrink::TestOutcome::ReproducesFailure, Some(t)))
+                } else {
+                    Ok((core_shrink::TestOutcome::PassedOrIrrelevant, None))
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(outcome.reproduced());
+        assert_eq!(
+            outcome.reproduction(),
+            shrink::ReproductionStatus::Reproduced
+        );
+        assert_eq!(outcome.evaluations(), calls.load(Ordering::Relaxed));
+        assert_eq!(outcome.minimal().workers(), &BTreeSet::from([w1]));
+        assert!(outcome.minimal().faults().is_empty());
+        assert_eq!(outcome.trace(), Some(&sample_trace));
     }
 }

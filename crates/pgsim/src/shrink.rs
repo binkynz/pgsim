@@ -7,12 +7,34 @@ use pgsim_core::{shrink, trace};
 
 use crate::error;
 
+/// Whether the initial failing candidate reproduced before delta debugging ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReproductionStatus {
+    /// The initial candidate reproduced the target failure and delta debugging completed.
+    Reproduced,
+    /// The initial candidate passed, diverged, or failed for an unrelated reason; delta debugging
+    /// was skipped after the initial verification evaluation.
+    NotReproduced,
+}
+
+impl ReproductionStatus {
+    /// Returns `true` when the initial candidate reproduced the failure.
+    #[must_use]
+    pub const fn is_reproduced(self) -> bool {
+        matches!(self, Self::Reproduced)
+    }
+}
+
 /// Result returned by [`crate::scenario::Scenario::shrink`] and `auto_shrink()`, pairing the
-/// delta-debugging report with the trace of the smallest reproducing candidate.
+/// reproduction verdict, delta-debugging report, and trace of the smallest reproducing candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShrinkOutcome {
-    /// Four-stage delta-debugging minimization report.
+    /// Whether the initial failing candidate reproduced during verification.
+    pub reproduction: ReproductionStatus,
+    /// Four-stage delta-debugging minimization report (unminimized when `reproduction` is
+    /// [`ReproductionStatus::NotReproduced`]).
     pub report: shrink::ShrinkReport,
     /// Validated redacted trace captured for the smallest candidate that reproduced failure during
     /// shrinking, if at least one candidate reproduced failure.
@@ -20,10 +42,31 @@ pub struct ShrinkOutcome {
 }
 
 impl ShrinkOutcome {
-    /// Creates a [`ShrinkOutcome`] from a minimization report and optional reproducing trace.
+    /// Creates a [`ShrinkOutcome`] from a reproduction status, minimization report, and optional
+    /// reproducing trace.
     #[must_use]
-    pub const fn new(report: shrink::ShrinkReport, trace: Option<trace::Trace>) -> Self {
-        Self { report, trace }
+    pub const fn new(
+        reproduction: ReproductionStatus,
+        report: shrink::ShrinkReport,
+        trace: Option<trace::Trace>,
+    ) -> Self {
+        Self {
+            reproduction,
+            report,
+            trace,
+        }
+    }
+
+    /// Returns whether the initial candidate reproduced the target failure.
+    #[must_use]
+    pub const fn reproduction(&self) -> ReproductionStatus {
+        self.reproduction
+    }
+
+    /// Returns `true` when the initial candidate reproduced the target failure.
+    #[must_use]
+    pub const fn reproduced(&self) -> bool {
+        self.reproduction.is_reproduced()
     }
 
     /// Returns the size of the initial candidate before shrinking.

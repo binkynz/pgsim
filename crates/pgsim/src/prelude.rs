@@ -18,7 +18,7 @@ pub use crate::{
     fuzz::FuzzOutcome,
     nz,
     scenario::{ReplayDivergence, Scenario},
-    shrink::ShrinkOutcome,
+    shrink::{ReproductionStatus, ShrinkOutcome},
     sweep::SweepOutcome,
     worker::WorkerHandle,
 };

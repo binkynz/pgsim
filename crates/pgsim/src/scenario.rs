@@ -512,7 +512,8 @@ where
                 shrink::shrink_with_lock_observation(scenario, recorded, shrink_ctx, eval_fallible)
                     .await?;
 
-            if outcome.final_size() < outcome.initial_size()
+            if outcome.reproduced()
+                && outcome.final_size() < outcome.initial_size()
                 && let Some(updated_path) =
                     trace_io::save_trace_if_set(trace_path, outcome.trace.as_ref()).await?
             {
@@ -698,7 +699,17 @@ mod tests {
         let expected_initial = report.initial_size;
         let expected_final = report.final_size;
         let expected_evals = report.evaluations;
-        let shrink_outcome = crate_shrink::ShrinkOutcome::new(report, Some(min_trace.clone()));
+        let shrink_outcome = crate_shrink::ShrinkOutcome::new(
+            crate_shrink::ReproductionStatus::Reproduced,
+            report,
+            Some(min_trace.clone()),
+        );
+
+        assert!(shrink_outcome.reproduced());
+        assert_eq!(
+            shrink_outcome.reproduction(),
+            crate_shrink::ReproductionStatus::Reproduced
+        );
 
         assert_eq!(shrink_outcome.initial_size(), expected_initial);
         assert_eq!(shrink_outcome.final_size(), expected_final);

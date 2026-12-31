@@ -208,7 +208,7 @@ class ControlRpcClient:
 
             try:
                 conn.sock.sendall(encoded)
-                raw = conn.reader.readline(self._max_line_bytes + 1)
+                raw = conn.reader.readline(self._max_line_bytes + 2)
             except OSError as exc:
                 self._close_locked()
                 raise ControlRpcError(f"control RPC transport error: {exc}") from exc
@@ -318,7 +318,7 @@ class AsyncControlRpcClient:
         limit = _validate_max_line_bytes(max_line_bytes)
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(endpoint.host, endpoint.port, limit=limit + 1),
+                asyncio.open_connection(endpoint.host, endpoint.port, limit=limit + 2),
                 timeout=effective_connect,
             )
         except (OSError, asyncio.TimeoutError) as exc:

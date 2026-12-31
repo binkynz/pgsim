@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use pgsim_core::{fault, trace};
-use pgwire_core::{backend, frontend};
+use pgwire_core::{backend, error as wire_error, frontend};
 
 use super::super::{isolation, sql_scan};
+use crate::error;
 
 /// Maximum number of prepared statement names retained per connection.
 pub(super) const MAX_TRACKED_STATEMENTS: usize = 1024;
@@ -128,11 +129,18 @@ impl PreparedCatalog {
         }
     }
 
-    pub(super) fn push_pending(&mut self, op: PendingOp) {
+    pub(super) fn push_pending(&mut self, op: PendingOp) -> Result<(), error::ProxyError> {
         if self.pending.len() >= MAX_PENDING_OPS {
-            let _ = self.pending.pop_front();
+            return Err(error::ProxyError::Wire(
+                wire_error::WireError::PipelineTooDeep {
+                    depth: self.pending.len().saturating_add(1),
+                    limit: MAX_PENDING_OPS,
+                },
+            ));
         }
+
         self.pending.push_back(op);
+        Ok(())
     }
 
     pub(super) fn resolve_portal(&self, portal_name: &str) -> Option<PreparedMeta> {

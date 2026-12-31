@@ -3,7 +3,7 @@ export { ControlRpcError, ParseError, SidecarError } from "./errors.ts";
 export { Harness } from "./harness.ts";
 export type { HarnessOptions, WorkerHandler } from "./harness.ts";
 export { ControlRpcClient } from "./rpc.ts";
-export { explore, fuzz, shrink, sweep } from "./runner.ts";
+export { DEFAULT_CLI_TIMEOUT_MS, explore, fuzz, shrink, sweep } from "./runner.ts";
 export type {
   ChoiceDecision,
   EvolutionInput,

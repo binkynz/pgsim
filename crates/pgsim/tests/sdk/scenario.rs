@@ -197,8 +197,12 @@ async fn scenario_sweep_auto_shrink_save_trace_and_replay_file() {
         assert!(matches!(res, sweep::SweepOutcome::FailureFound { .. }));
         let shrunk = res.shrunk().expect("auto_shrink should produce outcome");
         assert!(
-            shrunk.trace().is_none(),
-            "already-minimal 1-worker/1-fault trace has no reproducing shrink candidate"
+            shrunk.reproduced(),
+            "initial failing trace must reproduce during auto_shrink"
+        );
+        assert!(
+            shrunk.trace().is_some(),
+            "reproducing 1-worker/1-fault trace should retain its trace"
         );
         assert_eq!(shrunk.final_size(), shrunk.initial_size());
         assert_eq!(res.trace_path(), Some(trace_path.as_path()));

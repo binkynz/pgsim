@@ -1318,6 +1318,51 @@ class SpecVectorsAndWave4CTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ActiveWorkers.parse("\u00a01")
 
+        # Exact limit with CRLF succeeds; limit+1 with LF or limit with bare CR fails.
+        exact_payload = b'{"status":"ok"}'
+        self.assertEqual(
+            decode_response_line(exact_payload + b"\r\n", len(exact_payload)),
+            OkResponse(),
+        )
+        with self.assertRaises(ControlRpcError):
+            decode_response_line(exact_payload + b" \n", len(exact_payload))
+        with self.assertRaises(ControlRpcError):
+            decode_response_line(exact_payload + b"\r", len(exact_payload))
+
+        # Wire-level sync and async clients accept exact max_line_bytes + CRLF.
+        def _serve_exact_crlf() -> tuple[socket.socket, int, threading.Thread]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            port = srv.getsockname()[1]
+
+            def _accept_loop() -> None:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.recv(4096)
+                        conn.sendall(exact_payload + b"\r\n")
+
+            thread = threading.Thread(target=_accept_loop, daemon=True)
+            thread.start()
+            return srv, port, thread
+
+        srv, port, thread = _serve_exact_crlf()
+        try:
+            with ControlRpcClient("127.0.0.1", port, max_line_bytes=len(exact_payload)) as rpc:
+                self.assertEqual(rpc.send(StatusRequest()), OkResponse())
+
+            async def check_async_crlf() -> None:
+                async with await AsyncControlRpcClient.connect(
+                    "127.0.0.1", port, max_line_bytes=len(exact_payload)
+                ) as arpc:
+                    self.assertEqual(await arpc.send(StatusRequest()), OkResponse())
+
+            asyncio.run(check_async_crlf())
+        finally:
+            thread.join(timeout=2.0)
+            srv.close()
+
         # Unknown extra keys rejected on all RpcResponse variants.
         for bad_line in (
             b'{"status":"ok","extra":1}\n',
@@ -2994,6 +3039,360 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
                 )
             self.assertIn("invalid_trace", str(err_ctx.exception))
             self.assertIn("expected value at line 1 column 1", str(err_ctx.exception))
+
+
+class SegmentBRegressionTests(unittest.TestCase):
+    def test_url_parse_errors_redact_credentials(self) -> None:
+        from pgsim.types import PostgresEndpoint, _redact_url_credentials
+
+        cases = [
+            ("postgres://alice:topsecret@127.0.0.1:99999/db", "topsecret"),
+            ("postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "pw1"),
+            ("postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "qpass"),
+            ("postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "spass"),
+            ("postgres://alice:pa/ss?w=1@127.0.0.1:99999/db", "pa/ss?w=1"),
+            ("postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "pa/ss"),
+            ("postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "CapSecret"),
+            ("postgres:/alice:noscheme_pw@127.0.0.1:5432/db", "noscheme_pw"),
+            ("alice:bare_pw@127.0.0.1:5432/db", "bare_pw"),
+            ("host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "kv_secret"),
+            ("host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "ssl secret"),
+        ]
+        for raw, secret in cases:
+            with self.subTest(raw=raw, secret=secret):
+                redacted = _redact_url_credentials(raw)
+                self.assertNotIn(secret, redacted)
+                with self.assertRaises(ValueError) as ctx:
+                    PostgresEndpoint.parse(raw)
+                self.assertNotIn(secret, str(ctx.exception))
+
+        # Benign URL without credentials stays intact.
+        self.assertEqual(
+            _redact_url_credentials("postgres://127.0.0.1:5432/db?sslmode=disable"),
+            "postgres://127.0.0.1:5432/db?sslmode=disable",
+        )
+
+    def test_runner_timeout_redacts_upstream_and_reaps_process_group(self) -> None:
+        from pgsim._runner_exec import _redact_command, _run_cli_json
+        from pgsim.errors import SidecarError
+
+        sanitized = _redact_command(
+            [
+                "pgsim",
+                "sweep",
+                "--upstream",
+                "postgres://alice:u_secret@127.0.0.1:5432/db?sslpassword=q_ssl",
+                "--upstream=postgres://bob:eq_secret@127.0.0.1:5432/db?password=q_eq",
+                "--extra",
+                "host=127.0.0.1 password=kv_extra",
+                "--spaced",
+                "password = spaced_secret",
+                "--quoted-ssl",
+                'sslpassword = "quoted_ssl_secret"',
+            ]
+        )
+        joined = " ".join(sanitized)
+        for secret in (
+            "u_secret",
+            "q_ssl",
+            "eq_secret",
+            "q_eq",
+            "kv_extra",
+            "spaced_secret",
+            "quoted_ssl_secret",
+        ):
+            self.assertNotIn(secret, joined)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            script = Path(tmp) / "hang_with_grandchild.sh"
+            script.write_text(
+                "#!/bin/sh\n"
+                "(sleep 30) &\n"
+                f'echo "$!" > "{pid_file}"\n'
+                "sleep 30\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            upstream = "postgres://alice:cli_secret@127.0.0.1:5432/db?password=cli_qpass"
+            start = time.monotonic()
+            try:
+                with self.assertRaises(SidecarError) as ctx:
+                    _run_cli_json(
+                        [str(script), "explore", "--upstream", upstream],
+                        env=None,
+                        cwd=None,
+                        timeout=0.3,
+                    )
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 4.5)
+                self.assertNotIn("cli_secret", str(ctx.exception))
+                self.assertNotIn("cli_qpass", str(ctx.exception))
+                self.assertTrue(pid_file.exists())
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                # Wait briefly for OS reaping of grandchild killed via killpg.
+                alive = True
+                for _ in range(20):
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"grandchild pid {gc_pid} still alive after timeout")
+            finally:
+                if pid_file.exists():
+                    try:
+                        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        os.kill(gc_pid, 9)
+                    except (ValueError, ProcessLookupError):
+                        pass
+
+    def test_sync_sidecar_oversized_stdout_discards_until_newline_and_aborts_rpc(self) -> None:
+        from pgsim import _sidecar_sync
+        from pgsim._sidecar_sync import ProxySidecar
+        from pgsim.errors import SidecarProtocolError
+
+        class _FakeRpc:
+            def __init__(self) -> None:
+                self.aborted = False
+
+            def _abort(self) -> None:
+                self.aborted = True
+
+        # Build a sidecar instance without launching a subprocess.
+        sc = object.__new__(ProxySidecar)
+        sc._state_lock = threading.Lock()
+        sc._last_error = None
+        sc._completed_event = None
+        sc._ready_queue = __import__("queue").Queue()
+        fake_rpc = _FakeRpc()
+        sc._active_rpc = fake_rpc
+
+        ready_line = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "event": "ready",
+                    "protocol_version": 1,
+                    "pgsim_version": "0.1.0-dev",
+                    "proxy_listen": "127.0.0.1:5000",
+                    "rpc_listen": "127.0.0.1:5001",
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        fake_completed = (
+            '{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],'
+            '"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":999,"duration_ms":1}\n'
+        ).encode("utf-8")
+        real_err = (
+            '{"schema_version":1,"event":"error","error":{"code":"after_discard","message":"ok"}}\n'
+        ).encode("utf-8")
+
+        # Oversized line has a fake completed event embedded before the real '\n'.
+        overlong = b"x" * 200 + fake_completed[:-1] + b"\n"
+        r_fd, w_fd = os.pipe()
+        with os.fdopen(r_fd, "rb", buffering=0) as reader, os.fdopen(w_fd, "wb", buffering=0) as writer:
+            with patch.object(_sidecar_sync, "DEFAULT_MAX_LINE_BYTES", 160):
+                t = threading.Thread(target=sc._drain_stdout, args=(reader,), daemon=True)
+                t.start()
+                writer.write(ready_line)
+                ready_item = sc._ready_queue.get(timeout=2.0)
+                self.assertEqual(ready_item.proxy_endpoint.port, 5000)
+                writer.write(overlong)
+                writer.write(real_err)
+                writer.close()
+                t.join(timeout=2.0)
+
+        self.assertIsNone(sc._completed_event, "fake embedded completed event must be discarded")
+        self.assertIsInstance(sc._last_error, SidecarProtocolError)
+        self.assertTrue(fake_rpc.aborted, "active RPC must be aborted on oversized stdout line")
+
+        # Post-ready malformed JSON must also abort active RPC.
+        sc2 = object.__new__(ProxySidecar)
+        sc2._state_lock = threading.Lock()
+        sc2._last_error = None
+        sc2._completed_event = None
+        sc2._ready_queue = __import__("queue").Queue()
+        fake_rpc2 = _FakeRpc()
+        sc2._active_rpc = fake_rpc2
+        r_fd2, w_fd2 = os.pipe()
+        with os.fdopen(r_fd2, "rb", buffering=0) as reader2, os.fdopen(w_fd2, "wb", buffering=0) as writer2:
+            t2 = threading.Thread(target=sc2._drain_stdout, args=(reader2,), daemon=True)
+            t2.start()
+            writer2.write(ready_line)
+            sc2._ready_queue.get(timeout=2.0)
+            writer2.write(b"{not-valid-json\n")
+            writer2.close()
+            t2.join(timeout=2.0)
+        self.assertIsInstance(sc2._last_error, SidecarProtocolError)
+        self.assertTrue(fake_rpc2.aborted, "active RPC must be aborted on post-ready protocol error")
+
+    def test_async_sidecar_oversized_drain_and_rpc_connect_timeout_message(self) -> None:
+        from pgsim import _sidecar_async
+        from pgsim._sidecar_async import AsyncProxySidecar
+        from pgsim._sidecar_common import SidecarConfig
+        from pgsim.errors import SidecarProtocolError
+
+        async def _run_oversized() -> None:
+            class _FakeRpc:
+                def __init__(self) -> None:
+                    self.aborted = False
+
+                def _abort(self) -> None:
+                    self.aborted = True
+
+            class _FakeProc:
+                def __init__(self, stdout: asyncio.StreamReader, stderr: asyncio.StreamReader) -> None:
+                    self.stdout = stdout
+                    self.stderr = stderr
+                    self.returncode: int | None = 0
+
+                async def wait(self) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+            reader = asyncio.StreamReader(limit=170)
+            stderr_reader = asyncio.StreamReader()
+            stderr_reader.feed_eof()
+            ready_line = (
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "event": "ready",
+                        "protocol_version": 1,
+                        "pgsim_version": "0.1.0-dev",
+                        "proxy_listen": "127.0.0.1:5000",
+                        "rpc_listen": "127.0.0.1:5001",
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            fake_completed = (
+                b'{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],'
+                b'"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":777,"duration_ms":1}\n'
+            )
+            real_completed = (
+                b'{"schema_version":1,"event":"completed","trace":{},"observed_sites":[],'
+                b'"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":42,"duration_ms":5}\n'
+            )
+            reader.feed_data(ready_line)
+            reader.feed_data(b"x" * 200 + fake_completed[:-1] + b"\n")
+            reader.feed_data(real_completed)
+            reader.feed_eof()
+
+            fake_rpc = _FakeRpc()
+            async def _fake_from_addr(*_args: Any, **_kwargs: Any) -> Any:
+                await asyncio.sleep(0.05)
+                return fake_rpc
+
+            cfg = SidecarConfig.create(
+                "postgres://postgres@127.0.0.1:5432/db",
+                binary="/bin/true",
+                startup_timeout=2.0,
+                shutdown_timeout=1.0,
+            )
+            with (
+                patch.object(_sidecar_async, "DEFAULT_MAX_LINE_BYTES", 168),
+                patch.object(
+                    asyncio,
+                    "create_subprocess_exec",
+                    return_value=_FakeProc(reader, stderr_reader),
+                ),
+                patch.object(_sidecar_async.AsyncControlRpcClient, "from_addr", side_effect=_fake_from_addr),
+            ):
+                # Add a close method for error-path cleanup.
+                async def _noop_close() -> None:
+                    pass
+
+                async def _noop_shutdown(*_args: Any, **_kwargs: Any) -> None:
+                    pass
+
+                fake_rpc.close = _noop_close  # type: ignore[attr-defined]
+                fake_rpc.shutdown = _noop_shutdown  # type: ignore[attr-defined]
+                sc = await AsyncProxySidecar.from_config(cfg)
+                assert sc.completed_event is not None
+                self.assertEqual(
+                    sc.completed_event.coverage_features,
+                    42,
+                    "embedded fake completed event must be discarded and real event parsed",
+                )
+                self.assertIsInstance(sc.last_error, SidecarProtocolError)
+                await sc.close()
+
+            # Verify live post-ready oversized line aborts active RPC.
+            reader_live = asyncio.StreamReader(limit=170)
+            stderr_live = asyncio.StreamReader()
+            stderr_live.feed_eof()
+            reader_live.feed_data(ready_line)
+            fake_rpc_live = _FakeRpc()
+
+            async def _noop_close_live() -> None:
+                pass
+
+            fake_rpc_live.close = _noop_close_live  # type: ignore[attr-defined]
+
+            async def _live_from_addr(*_args: Any, **_kwargs: Any) -> Any:
+                return fake_rpc_live
+
+            async def _noop_shutdown(*_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            fake_rpc_live.shutdown = _noop_shutdown  # type: ignore[attr-defined]
+
+            with (
+                patch.object(_sidecar_async, "DEFAULT_MAX_LINE_BYTES", 168),
+                patch.object(
+                    asyncio,
+                    "create_subprocess_exec",
+                    return_value=_FakeProc(reader_live, stderr_live),
+                ),
+                patch.object(_sidecar_async.AsyncControlRpcClient, "from_addr", side_effect=_live_from_addr),
+            ):
+                sc_live = await AsyncProxySidecar.from_config(cfg)
+                reader_live.feed_data(b"y" * 200 + fake_completed[:-1] + b"\n")
+                reader_live.feed_data(real_completed)
+                reader_live.feed_eof()
+                await asyncio.sleep(0.05)
+                self.assertTrue(fake_rpc_live.aborted, "active async RPC must be aborted")
+                self.assertIsInstance(sc_live.last_error, SidecarProtocolError)
+                assert sc_live.completed_event is not None
+                self.assertEqual(sc_live.completed_event.coverage_features, 42)
+                await sc_live.close()
+
+            # Now test RPC-connect TimeoutError wording is distinct from ready timeout.
+            reader2 = asyncio.StreamReader(limit=1024)
+            stderr2 = asyncio.StreamReader()
+            stderr2.feed_eof()
+            reader2.feed_data(ready_line)
+            reader2.feed_eof()
+
+            async def _slow_from_addr(*_args: Any, **_kwargs: Any) -> Any:
+                raise TimeoutError("connect timed out")
+
+            with (
+                patch.object(
+                    asyncio,
+                    "create_subprocess_exec",
+                    return_value=_FakeProc(reader2, stderr2),
+                ),
+                patch.object(_sidecar_async.AsyncControlRpcClient, "from_addr", side_effect=_slow_from_addr),
+            ):
+                with self.assertRaises(TimeoutError) as timeout_ctx:
+                    await AsyncProxySidecar.from_config(cfg)
+                self.assertIn("connecting to pgsim Control RPC", str(timeout_ctx.exception))
+                self.assertNotIn("waiting for pgsim proxy ready event", str(timeout_ctx.exception))
+
+        asyncio.run(_run_oversized())
 
 
 if __name__ == "__main__":

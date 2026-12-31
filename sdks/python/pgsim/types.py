@@ -25,6 +25,134 @@ _ASCII_WHITESPACE: Final[str] = " \t\r\n\f\v"
 _SQL_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{16}")
 _ASCII_HEX_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]+")
 _CANONICAL_UINT_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
+_SECRET_KV_KEYS: Final[frozenset[str]] = frozenset({"password", "sslpassword"})
+
+
+def _redact_query_credentials(query: str) -> str:
+    pairs: list[str] = []
+    for pair in query.split("&"):
+        if "=" in pair:
+            key, _ = pair.split("=", 1)
+            if key.strip().lower() in _SECRET_KV_KEYS:
+                pairs.append(f"{key}=***")
+                continue
+        pairs.append(pair)
+    return "&".join(pairs)
+
+
+def _redact_kv_credentials(text: str) -> str:
+    """Redact libpq/conninfo ``password=`` and ``sslpassword=`` values (quoted or unquoted)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        at_boundary = i == 0 or text[i - 1] in " \t\r\n?&;,"
+        if at_boundary:
+            matched_key: str | None = None
+            lower_slice = text[i : i + 12].lower()
+            for candidate in ("sslpassword", "password"):
+                if lower_slice.startswith(candidate):
+                    j = i + len(candidate)
+                    while j < n and text[j] in " \t":
+                        j += 1
+                    if j < n and text[j] == "=":
+                        matched_key = text[i : j + 1]
+                        i = j + 1
+                        while i < n and text[i] in " \t":
+                            matched_key += text[i]
+                            i += 1
+                        break
+            if matched_key is not None:
+                out.append(matched_key)
+                if i < n and text[i] in ("'", '"'):
+                    quote_char = text[i]
+                    i += 1
+                    while i < n:
+                        ch = text[i]
+                        if ch == "\\" and i + 1 < n:
+                            i += 2
+                            continue
+                        if ch == quote_char:
+                            i += 1
+                            break
+                        i += 1
+                    out.append(f"{quote_char}***{quote_char}")
+                else:
+                    while i < n and text[i] not in " \t\r\n&;":
+                        i += 1
+                    out.append("***")
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _redact_url_userinfo(segment: str) -> str:
+    if ":" not in segment:
+        return segment
+    user, _ = segment.split(":", 1)
+    return f"{user}:***"
+
+
+def _redact_url_credentials(url: str) -> str:
+    """Redact passwords from PostgreSQL URLs, malformed URLs, or libpq conninfo strings."""
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        if "#" in rest:
+            before_frag, frag = rest.split("#", 1)
+            fragment_suffix = f"#{frag}"
+        else:
+            before_frag, fragment_suffix = rest, ""
+
+        auth_end = len(before_frag)
+        for sep in ("/", "?"):
+            idx = before_frag.find(sep)
+            if idx != -1 and idx < auth_end:
+                auth_end = idx
+        normal_auth = before_frag[:auth_end]
+        if "@" in normal_auth:
+            userinfo, host_port = normal_auth.rsplit("@", 1)
+            rest_after_auth = before_frag[auth_end:]
+            if "?" in rest_after_auth:
+                path_part, query_part = rest_after_auth.split("?", 1)
+                rest_after_auth = f"{path_part}?{_redact_query_credentials(query_part)}"
+            return (
+                f"{scheme}://{_redact_url_userinfo(userinfo)}@{host_port}"
+                f"{rest_after_auth}{fragment_suffix}"
+            )
+
+        # Malformed URL with unencoded '/' or '?' inside userinfo before the last '@'.
+        if "@" in before_frag:
+            userinfo, after_at = before_frag.rsplit("@", 1)
+            if "?" in after_at:
+                path_part, query_part = after_at.split("?", 1)
+                after_at = f"{path_part}?{_redact_query_credentials(query_part)}"
+            return f"{scheme}://{_redact_url_userinfo(userinfo)}@{after_at}{fragment_suffix}"
+
+        if "?" in before_frag:
+            path_part, query_part = before_frag.split("?", 1)
+            before_frag = f"{path_part}?{_redact_query_credentials(query_part)}"
+        return f"{scheme}://{before_frag}{fragment_suffix}"
+
+    # Missing '://': redact libpq key=value passwords first, then any user:pass@host token.
+    redacted = _redact_kv_credentials(url)
+    if "@" not in redacted or ":" not in redacted:
+        return redacted
+
+    if "=" not in redacted:
+        before_at, after_at = redacted.rsplit("@", 1)
+        if ":" in before_at:
+            return f"{_redact_url_userinfo(before_at)}@{after_at}"
+        return redacted
+
+    parts = re.split(r"(\s+)", redacted)
+    for idx in range(0, len(parts), 2):
+        token = parts[idx]
+        if "@" in token:
+            before_at, after_at = token.rsplit("@", 1)
+            if ":" in before_at:
+                parts[idx] = f"{_redact_url_userinfo(before_at)}@{after_at}"
+    return "".join(parts)
 
 __all__ = [
     "APP_NAME_PREFIX",
@@ -135,31 +263,32 @@ def _normalize_host(host: str, context: str) -> str:
 
 
 def _parse_url_host_port(host_port: str, original_url: str) -> HostPort:
+    safe_url = _redact_url_credentials(original_url)
     if host_port.startswith("["):
         closing = host_port.find("]")
         if closing == -1:
-            raise ValueError(f"invalid postgres URL {original_url!r}: unclosed IPv6 bracket")
+            raise ValueError(f"invalid postgres URL {safe_url!r}: unclosed IPv6 bracket")
         host = host_port[1:closing]
         after = host_port[closing + 1 :]
         if after == "":
             port = DEFAULT_POSTGRES_PORT
         elif after.startswith(":"):
-            port = _parse_port_str(after[1:], original_url)
+            port = _parse_port_str(after[1:], safe_url)
         else:
             raise ValueError(
-                f"invalid postgres URL {original_url!r}: unexpected characters after IPv6 host"
+                f"invalid postgres URL {safe_url!r}: unexpected characters after IPv6 host"
             )
     elif ":" in host_port:
         host, port_str = host_port.rsplit(":", 1)
         if ":" in host:
-            raise ValueError(f"invalid postgres URL {original_url!r}: IPv6 host must be bracketed")
-        port = _parse_port_str(port_str, original_url)
+            raise ValueError(f"invalid postgres URL {safe_url!r}: IPv6 host must be bracketed")
+        port = _parse_port_str(port_str, safe_url)
     else:
         host = host_port
         port = DEFAULT_POSTGRES_PORT
 
     if not host:
-        raise ValueError(f"invalid postgres URL {original_url!r}: missing host")
+        raise ValueError(f"invalid postgres URL {safe_url!r}: missing host")
 
     return HostPort(host=host, port=port)
 
@@ -580,8 +709,9 @@ class PostgresEndpoint:
             scheme = "postgresql"
             rest = url[len("postgresql://") :]
         else:
+            safe_url = _redact_url_credentials(url)
             raise ValueError(
-                f"invalid postgres URL {url!r}: expected postgres:// or postgresql:// scheme"
+                f"invalid postgres URL {safe_url!r}: expected postgres:// or postgresql:// scheme"
             )
 
         if "#" in rest:

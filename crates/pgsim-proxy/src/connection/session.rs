@@ -648,14 +648,18 @@ impl ManagedConnection {
         let (mut c_tcp, c_buf) = self.sockets.client.reunite()?.into_parts();
         let (mut b_tcp, b_buf) = self.sockets.backend.reunite()?.into_parts();
 
-        if !c_buf.is_empty() {
-            b_tcp.write_all(&c_buf).await?;
-        }
-        if !b_buf.is_empty() {
-            c_tcp.write_all(&b_buf).await?;
-        }
+        let flush_res = async {
+            if !c_buf.is_empty() {
+                b_tcp.write_all(&c_buf).await?;
+            }
+            if !b_buf.is_empty() {
+                c_tcp.write_all(&b_buf).await?;
+            }
+            let _ = copy_bidirectional(&mut c_tcp, &mut b_tcp).await;
 
-        let _ = copy_bidirectional(&mut c_tcp, &mut b_tcp).await;
+            Ok::<(), error::ProxyError>(())
+        }
+        .await;
 
         let _ = self
             .control
@@ -663,7 +667,7 @@ impl ManagedConnection {
             .detach_connection(self.peer.conn, self.peer.worker)
             .await;
 
-        Ok(())
+        flush_res
     }
 
     async fn teardown_backend(

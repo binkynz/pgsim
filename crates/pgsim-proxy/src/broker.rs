@@ -393,9 +393,43 @@ where
             }
         }
 
+        self.drain_in_flight_terminates().await;
         self.executor.abort_all().await;
 
         self.state.into_run_output()
+    }
+
+    async fn drain_in_flight_terminates(&mut self) {
+        if !self.executor.has_in_flight_terminates() {
+            return;
+        }
+
+        let deadline = tokio::time::Instant::now() + self.state.teardown_timeout();
+
+        while self.executor.has_in_flight_terminates() {
+            tokio::select! {
+                biased;
+
+                maybe_event = self.executor.next_event() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    let emitted = self.state.handle_control_event(event);
+                    for effect in emitted {
+                        if matches!(effect, effects::BrokerEffect::TerminateBackend { .. }) {
+                            self.executor.spawn(effect);
+                        }
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!(
+                        timeout = ?self.state.teardown_timeout(),
+                        "timed out waiting for in-flight backend terminations to finish"
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     fn dispatch_effects(&mut self, emitted: Vec<effects::BrokerEffect>) -> bool {

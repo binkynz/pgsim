@@ -181,6 +181,16 @@ func decodeStrictObjectMap(trimmed []byte, kind string) (map[string]json.RawMess
 	return fields, nil
 }
 
+func stripSingleLineEnding(line []byte) []byte {
+	if bytes.HasSuffix(line, []byte("\r\n")) {
+		return line[:len(line)-2]
+	}
+	if len(line) > 0 && line[len(line)-1] == '\n' {
+		return line[:len(line)-1]
+	}
+	return line
+}
+
 func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 	fields, err := decodeStrictObjectMap(trimmed, "control RPC response")
 	if err != nil {
@@ -188,12 +198,15 @@ func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 	}
 
 	rawStatus, ok := fields["status"]
-	if !ok {
-		return nil, true, newRPCError(op, "", "missing status in control RPC response", nil)
+	if !ok || isJSONNull(rawStatus) {
+		return nil, true, newRPCError(op, "", "missing or null status in control RPC response", nil)
 	}
 	var status string
 	if err := json.Unmarshal(rawStatus, &status); err != nil {
 		return nil, true, newRPCError(op, "", fmt.Sprintf("decode control RPC response status: %v", err), err)
+	}
+	if status == "" {
+		return nil, true, newRPCError(op, "", "empty status in control RPC response", nil)
 	}
 
 	switch status {
@@ -226,7 +239,7 @@ func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 			return nil, true, newRPCError(op, "", err.Error(), err)
 		}
 		rawMsg, ok := fields["message"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawMsg), []byte("null")) {
+		if !ok || isJSONNull(rawMsg) {
 			return nil, true, newRPCError(op, "", "missing message in error response", nil)
 		}
 		var msg string
@@ -236,14 +249,15 @@ func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 		return errorRPCResponse{message: msg}, false, newRPCError(op, "error", msg, nil)
 
 	default:
+		// Preserve non-empty unknown status envelopes for forward compatibility.
 		return unknownRPCResponse{status: status}, false, nil
 	}
 }
 
 func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
 	rawVer, ok := fields["protocol_version"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawVer), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing protocol_version in hello response", nil)
+	if !ok || isJSONNull(rawVer) {
+		return nil, true, newRPCError(op, status, "missing protocol_version in hello response", nil)
 	}
 	var protoVer uint32
 	if err := json.Unmarshal(rawVer, &protoVer); err != nil {
@@ -255,12 +269,12 @@ func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage)
 			ExpectedVersion: ProtocolVersion,
 			Source:          "rpc",
 		}
-		return nil, false, newRPCError(op, "protocol_mismatch", verErr.Error(), verErr)
+		return nil, true, newRPCError(op, "protocol_mismatch", verErr.Error(), verErr)
 	}
 
 	rawPgsimVer, ok := fields["pgsim_version"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawPgsimVer), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing pgsim_version in hello response", nil)
+	if !ok || isJSONNull(rawPgsimVer) {
+		return nil, true, newRPCError(op, status, "missing pgsim_version in hello response", nil)
 	}
 	var pgsimVer string
 	if err := json.Unmarshal(rawPgsimVer, &pgsimVer); err != nil {
@@ -268,8 +282,8 @@ func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage)
 	}
 
 	rawCaps, ok := fields["capabilities"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawCaps), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing capabilities in hello response", nil)
+	if !ok || isJSONNull(rawCaps) {
+		return nil, true, newRPCError(op, status, "missing capabilities in hello response", nil)
 	}
 	var rawCapPtrs []*string
 	if err := json.Unmarshal(rawCaps, &rawCapPtrs); err != nil {
@@ -278,7 +292,7 @@ func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage)
 	caps := make([]string, len(rawCapPtrs))
 	for i, capPtr := range rawCapPtrs {
 		if capPtr == nil {
-			return nil, false, newRPCError(op, status, fmt.Sprintf("null capability at index %d in hello response", i), nil)
+			return nil, true, newRPCError(op, status, fmt.Sprintf("null capability at index %d in hello response", i), nil)
 		}
 		caps[i] = *capPtr
 	}
@@ -292,8 +306,8 @@ func parseHelloRPCResponse(op, status string, fields map[string]json.RawMessage)
 
 func parseChoiceRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
 	rawVal, ok := fields["value"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing value in choice response", nil)
+	if !ok || isJSONNull(rawVal) {
+		return nil, true, newRPCError(op, status, "missing value in choice response", nil)
 	}
 	var val int
 	if err := json.Unmarshal(rawVal, &val); err != nil {
@@ -304,8 +318,8 @@ func parseChoiceRPCResponse(op, status string, fields map[string]json.RawMessage
 
 func parseStatusRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
 	rawWorkers, ok := fields["workers"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawWorkers), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing workers map in status response", nil)
+	if !ok || isJSONNull(rawWorkers) {
+		return nil, true, newRPCError(op, status, "missing workers map in status response", nil)
 	}
 	var workerMap map[string]string
 	if err := json.Unmarshal(rawWorkers, &workerMap); err != nil {
@@ -313,8 +327,8 @@ func parseStatusRPCResponse(op, status string, fields map[string]json.RawMessage
 	}
 
 	rawStep, ok := fields["step"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawStep), []byte("null")) {
-		return nil, false, newRPCError(op, status, "missing step counter in status response", nil)
+	if !ok || isJSONNull(rawStep) {
+		return nil, true, newRPCError(op, status, "missing step counter in status response", nil)
 	}
 	var step uint64
 	if err := json.Unmarshal(rawStep, &step); err != nil {
@@ -324,15 +338,15 @@ func parseStatusRPCResponse(op, status string, fields map[string]json.RawMessage
 	workers := make(map[WorkerID]WorkerState, len(workerMap))
 	for k, rawState := range workerMap {
 		if !isCanonicalDecimalKey(k) {
-			return nil, false, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: must be canonical decimal", k), nil)
+			return nil, true, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: must be canonical decimal", k), nil)
 		}
 		id, err := ParseWorkerID(k)
 		if err != nil {
-			return nil, false, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: %v", k, err), err)
+			return nil, true, newRPCError(op, status, fmt.Sprintf("invalid worker id key %q: %v", k, err), err)
 		}
 		state, err := ParseWorkerState(rawState)
 		if err != nil {
-			return nil, false, newRPCError(op, status, fmt.Sprintf("worker %d: %v", id, err), err)
+			return nil, true, newRPCError(op, status, fmt.Sprintf("worker %d: %v", id, err), err)
 		}
 		workers[id] = state
 	}
@@ -485,25 +499,49 @@ func (c *ControlRPCClient) readBoundedLine(op string, maxLineBytes int) ([]byte,
 	var line []byte
 	for {
 		fragment, err := c.reader.ReadSlice('\n')
-		if len(line)+len(fragment) > maxLineBytes {
-			return nil, newRPCError(
-				op,
-				"",
-				fmt.Sprintf("control RPC response line exceeded %d bytes", maxLineBytes),
-				nil,
-			)
-		}
-		line = append(line, fragment...)
+		newLen := len(line) + len(fragment)
 		if err == nil {
-			return line, nil
+			line = append(line, fragment...)
+			body := stripSingleLineEnding(line)
+			if len(body) > maxLineBytes {
+				return nil, newRPCError(
+					op,
+					"",
+					fmt.Sprintf("control RPC response line exceeded %d bytes", maxLineBytes),
+					nil,
+				)
+			}
+			return body, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
+			limit := maxLineBytes
+			if len(fragment) > 0 && fragment[len(fragment)-1] == '\r' {
+				limit = maxLineBytes + 1
+			}
+			if newLen > limit {
+				return nil, newRPCError(
+					op,
+					"",
+					fmt.Sprintf("control RPC response line exceeded %d bytes", maxLineBytes),
+					nil,
+				)
+			}
+			line = append(line, fragment...)
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			if len(line) == 0 {
+			if newLen == 0 {
 				return nil, newRPCError(op, "", "unexpected EOF reading control RPC response", io.EOF)
 			}
+			if newLen > maxLineBytes {
+				return nil, newRPCError(
+					op,
+					"",
+					fmt.Sprintf("control RPC response line exceeded %d bytes", maxLineBytes),
+					nil,
+				)
+			}
+			line = append(line, fragment...)
 			return line, nil
 		}
 		return nil, newRPCError(op, "", fmt.Sprintf("read control RPC response: %v", err), err)

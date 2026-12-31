@@ -267,8 +267,16 @@ export class ProxySidecar {
     });
 
     const decoder = new LineFrameDecoder(MAX_STDOUT_LINE_BYTES);
+    let discardingOversized = false;
     let activeRpc: ControlRpcClient | null = null;
     let readySettled = false;
+
+    const recordRuntimeError = (err: SidecarError): void => {
+      if (events.runtimeError === null) {
+        events.runtimeError = err;
+      }
+      activeRpc?.close();
+    };
 
     const handleLine = (
       line: string,
@@ -291,7 +299,7 @@ export class ProxySidecar {
         if (!readySettled) {
           onFail(sidecarErr);
         } else {
-          events.runtimeError = sidecarErr;
+          recordRuntimeError(sidecarErr);
         }
         return;
       }
@@ -323,8 +331,7 @@ export class ProxySidecar {
           if (!readySettled) {
             onFail(err);
           } else {
-            events.runtimeError = err;
-            activeRpc?.close();
+            recordRuntimeError(err);
           }
           break;
         }
@@ -374,30 +381,53 @@ export class ProxySidecar {
       });
 
       proc.stdout?.on("data", (chunk: Buffer) => {
-        let lines: string[];
-        try {
-          lines = decoder.push(chunk);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const sidecarErr = new SidecarError(
-            `pgsim proxy stdout framing error: ${msg}`,
-            "PROTOCOL_ERROR",
-            { stderr: stderrText(events) },
-          );
-          if (!readySettled) {
-            fail(sidecarErr);
-          } else {
-            events.runtimeError = sidecarErr;
+        let slice = chunk;
+        while (slice.length > 0) {
+          if (discardingOversized) {
+            const nlIdx = slice.indexOf(0x0a);
+            if (nlIdx === -1) {
+              return;
+            }
+            discardingOversized = false;
+            slice = slice.subarray(nlIdx + 1);
+            continue;
           }
-          return;
-        }
 
-        for (const line of lines) {
-          handleLine(line, succeed, fail);
+          const nlIdx = slice.indexOf(0x0a);
+          const segment = nlIdx === -1 ? slice : slice.subarray(0, nlIdx + 1);
+          slice = nlIdx === -1 ? Buffer.alloc(0) : slice.subarray(nlIdx + 1);
+
+          let lines: string[];
+          try {
+            lines = decoder.push(segment);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const sidecarErr = new SidecarError(
+              `pgsim proxy stdout framing error: ${msg}`,
+              "PROTOCOL_ERROR",
+              { stderr: stderrText(events) },
+            );
+            if (nlIdx === -1 && msg.includes("exceeded maximum size")) {
+              discardingOversized = true;
+            }
+            if (!readySettled) {
+              fail(sidecarErr);
+              return;
+            }
+            recordRuntimeError(sidecarErr);
+            continue;
+          }
+
+          for (const line of lines) {
+            handleLine(line, succeed, fail);
+          }
         }
       });
 
       proc.stdout?.on("end", () => {
+        if (discardingOversized) {
+          return;
+        }
         try {
           const tail = decoder.flush();
           if (tail !== null) {
@@ -413,7 +443,7 @@ export class ProxySidecar {
           if (!readySettled) {
             fail(sidecarErr);
           } else {
-            events.runtimeError = sidecarErr;
+            recordRuntimeError(sidecarErr);
           }
         }
       });

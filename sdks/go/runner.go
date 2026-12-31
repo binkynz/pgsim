@@ -362,6 +362,7 @@ func runCLICommand(ctx context.Context, subcommand, explicitBin string, args, en
 	}
 
 	cmd := exec.CommandContext(ctx, binary, args...)
+	configureCommandProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

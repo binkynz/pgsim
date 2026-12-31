@@ -620,6 +620,63 @@ impl ChoiceOracle for ScriptedChoices {
     }
 }
 
+#[derive(Debug, Clone)]
+enum FallbackState {
+    Replaying {
+        scripted: ScriptedChoices,
+        fallback: SeededChoices,
+    },
+    FallenBack(SeededChoices),
+}
+
+/// Choice oracle that replays recorded decisions strictly until the first
+/// [`error::CoreError::ChoiceDiverged`] (including script exhaustion) and then drops the
+/// scripted oracle and delegates that draw and all subsequent draws to [`SeededChoices`].
+#[derive(Debug, Clone)]
+pub struct FallbackChoices {
+    state: FallbackState,
+}
+
+impl FallbackChoices {
+    /// Creates a fallback choice oracle replaying `decisions` strictly and delegating to
+    /// [`SeededChoices::new`] seeded with `seed` on the first divergence.
+    #[must_use]
+    pub fn new(decisions: Vec<ChoiceDecision>, seed: ids::Seed) -> Self {
+        Self {
+            state: FallbackState::Replaying {
+                scripted: ScriptedChoices::new(decisions),
+                fallback: SeededChoices::new(seed),
+            },
+        }
+    }
+}
+
+impl ChoiceOracle for FallbackChoices {
+    fn choose(
+        &mut self,
+        worker: ids::WorkerId,
+        domain: ChoiceDomain,
+    ) -> Result<ChoiceValue, error::CoreError> {
+        match &mut self.state {
+            FallbackState::FallenBack(fallback) => fallback.choose(worker, domain),
+            FallbackState::Replaying { scripted, fallback } => {
+                match scripted.choose(worker, domain) {
+                    Ok(value) => Ok(value),
+                    Err(error::CoreError::ChoiceDiverged { .. }) => {
+                        let mut seed_oracle =
+                            std::mem::replace(fallback, SeededChoices::new(ids::Seed(0)));
+                        let choice = seed_oracle.choose(worker, domain);
+                        self.state = FallbackState::FallenBack(seed_oracle);
+
+                        choice
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+}
+
 /// Sparse deterministic [`ChoiceOracle`] replaying pinned [`ChoiceDecision`] entries by their
 /// original [`ChoiceIndex`] rather than positional offset.
 ///
@@ -783,5 +840,55 @@ impl ChoiceTree {
     #[must_use]
     pub const fn bounds(&self) -> ChoiceBounds {
         self.bounds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_choices_replays_until_divergence_then_uses_seeded_oracle() {
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let domain = ChoiceDomain::new(4).unwrap();
+        let seed = ids::Seed(42);
+        let decisions = vec![
+            ChoiceDecision::new(ChoiceIndex(0), w1, domain, ChoiceValue(3)).unwrap(),
+            ChoiceDecision::new(ChoiceIndex(1), w1, domain, ChoiceValue(2)).unwrap(),
+        ];
+
+        let mut oracle = FallbackChoices::new(decisions, seed);
+        let mut expected_seeded = SeededChoices::new(seed);
+
+        assert_eq!(oracle.choose(w1, domain).unwrap(), ChoiceValue(3));
+        // Diverge on worker mismatch at index 1; falls back permanently to seeded oracle.
+        assert_eq!(
+            oracle.choose(w2, domain).unwrap(),
+            expected_seeded.choose(w2, domain).unwrap()
+        );
+        // Subsequent draws continue from the seeded oracle even if original worker returns.
+        assert_eq!(
+            oracle.choose(w1, domain).unwrap(),
+            expected_seeded.choose(w1, domain).unwrap()
+        );
+    }
+
+    #[test]
+    fn fallback_choices_falls_back_on_script_exhaustion() {
+        let w1 = ids::WorkerId(1);
+        let domain = ChoiceDomain::new(3).unwrap();
+        let seed = ids::Seed(7);
+        let decisions =
+            vec![ChoiceDecision::new(ChoiceIndex(0), w1, domain, ChoiceValue(2)).unwrap()];
+
+        let mut oracle = FallbackChoices::new(decisions, seed);
+        let mut expected_seeded = SeededChoices::new(seed);
+
+        assert_eq!(oracle.choose(w1, domain).unwrap(), ChoiceValue(2));
+        assert_eq!(
+            oracle.choose(w1, domain).unwrap(),
+            expected_seeded.choose(w1, domain).unwrap()
+        );
     }
 }

@@ -260,25 +260,49 @@ class ProxySidecar(_BaseProxySidecar):
             except OSError:
                 pass
 
+    def _record_post_ready_error_and_abort(self, err: SidecarError) -> None:
+        with self._state_lock:
+            if self._last_error is None:
+                self._last_error = err
+            active_rpc = self._active_rpc
+        if active_rpc is not None:
+            active_rpc._abort()
+
     def _drain_stdout(self, pipe: IO[bytes]) -> None:
         ready_sent = False
+        too_long = False
+        max_line_bytes = DEFAULT_MAX_LINE_BYTES
+        read_limit = max_line_bytes + 2
         try:
             while True:
-                raw = pipe.readline(DEFAULT_MAX_LINE_BYTES + 2)
+                raw = pipe.readline(read_limit)
                 if not raw:
                     break
+                if too_long:
+                    if raw.endswith(b"\n"):
+                        too_long = False
+                    continue
+                if len(raw) == read_limit and not raw.endswith(b"\n"):
+                    too_long = True
+                    exc = SidecarProtocolError(
+                        f"pgsim proxy stdout line exceeded {max_line_bytes} bytes"
+                    )
+                    if not ready_sent:
+                        self._ready_queue.put(exc)
+                        ready_sent = True
+                    else:
+                        self._record_post_ready_error_and_abort(exc)
+                    continue
                 try:
                     event: SidecarEvent | None = parse_sidecar_event_line(
-                        raw, DEFAULT_MAX_LINE_BYTES
+                        raw, max_line_bytes
                     )
                 except (ProtocolMismatchError, SidecarProtocolError) as exc:
                     if not ready_sent:
                         self._ready_queue.put(exc)
                         ready_sent = True
                     elif isinstance(exc, SidecarProtocolError):
-                        with self._state_lock:
-                            if self._last_error is None:
-                                self._last_error = exc
+                        self._record_post_ready_error_and_abort(exc)
                     continue
 
                 if event is None:
@@ -291,15 +315,14 @@ class ProxySidecar(_BaseProxySidecar):
                     self._completed_event = event
                 elif isinstance(event, ErrorEvent):
                     err = _error_from_event(event)
-                    with self._state_lock:
-                        if self._last_error is None:
-                            self._last_error = err
-                        active_rpc = self._active_rpc
                     if not ready_sent:
+                        with self._state_lock:
+                            if self._last_error is None:
+                                self._last_error = err
                         self._ready_queue.put(err)
                         ready_sent = True
-                    elif active_rpc is not None:
-                        active_rpc._abort()
+                    else:
+                        self._record_post_ready_error_and_abort(err)
         except OSError:
             pass
         finally:

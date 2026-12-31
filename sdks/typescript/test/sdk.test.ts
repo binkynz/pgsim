@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   ControlRpcClient,
   ControlRpcError,
+  DEFAULT_CLI_TIMEOUT_MS,
   Harness,
   ParseError,
   ProxySidecar,
@@ -21,6 +22,7 @@ import {
 } from "../src/index.ts";
 import { buildSweepArgs } from "../src/runner-args.ts";
 import { parseEnvelope } from "../src/runner-decode.ts";
+import { redactUrlCredentials } from "../src/url.ts";
 import {
   CLI_SCHEMA_VERSION,
   DEFAULT_MAX_LINE_BYTES,
@@ -289,6 +291,9 @@ test("LineFrameDecoder handles LF, CRLF, split chunks, flush, invalid UTF-8, and
   // Split \r followed by \r\n overflows immediately.
   assert.deepEqual(decoder.push(`${"e".repeat(16)}\r`), []);
   assert.throws(() => decoder.push("\r\n"), ParseError);
+  // Trailing \r that pushed bufferedBytes to maxLineBytes + 1 rejects on flush() without LF.
+  assert.deepEqual(decoder.push(`${"f".repeat(16)}\r`), []);
+  assert.throws(() => decoder.flush(), ParseError);
   // Invalid UTF-8 rejected.
   assert.throws(() => decoder.push(new Uint8Array([0xff, 0xfe, 0x0a])), ParseError);
   assert.throws(() => new LineFrameDecoder(0), ParseError);
@@ -2360,5 +2365,191 @@ test("resolveBinary precedence and empty validation", () => {
     } else {
       process.env.PGSIM_BIN = saved;
     }
+  }
+});
+
+test("redactUrlCredentials and parsePostgresEndpoint hide secrets in errors", () => {
+  const cases: Array<[string, string]> = [
+    ["postgres://alice:topsecret@127.0.0.1:99999/db", "topsecret"],
+    ["postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "pw1"],
+    ["postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "qpass"],
+    ["postgres://alice:pw1@127.0.0.1:bad/db?sslmode=disable&password=qpass&sslpassword=spass", "spass"],
+    ["postgres://alice:pa/ss?w=1@127.0.0.1:99999/db", "pa/ss?w=1"],
+    ["postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "pa/ss"],
+    ["postgres://alice:pa/ss@127.0.0.1:bad/db?Password=CapSecret", "CapSecret"],
+    ["postgres:/alice:noscheme_pw@127.0.0.1:5432/db", "noscheme_pw"],
+    ["alice:bare_pw@127.0.0.1:5432/db", "bare_pw"],
+    ["host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "kv_secret"],
+    ["host=127.0.0.1 user=alice password=kv_secret sslpassword='ssl secret'", "ssl secret"],
+  ];
+
+  for (const [raw, secret] of cases) {
+    assert(!redactUrlCredentials(raw).includes(secret), `redacted leaked ${secret}`);
+    assert.throws(
+      () => parsePostgresEndpoint(raw),
+      (err: unknown) => err instanceof ParseError && !err.message.includes(secret),
+    );
+  }
+
+  assert.equal(
+    redactUrlCredentials("postgres://127.0.0.1:5432/db?sslmode=disable"),
+    "postgres://127.0.0.1:5432/db?sslmode=disable",
+  );
+});
+
+test("ProxySidecar discards oversized post-ready stdout lines and aborts RPC", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-oversized-"));
+  const mock = await startMockRpcServer((req) => {
+    if (req.op === "shutdown") {
+      return { status: "ok" };
+    }
+    return { status: "ok" };
+  });
+
+  try {
+    const script = path.join(tmpDir, "oversized_post_ready.mjs");
+    fs.writeFileSync(
+      script,
+      `#!/usr/bin/env node
+const ready = {
+  schema_version: 1,
+  event: "ready",
+  protocol_version: 1,
+  pgsim_version: "0.1.0-dev",
+  proxy_listen: "127.0.0.1:54321",
+  rpc_listen: ${JSON.stringify(mock.addr)},
+};
+process.stdout.write(JSON.stringify(ready) + "\\n");
+setTimeout(() => {
+  const fakeCompleted = JSON.stringify({
+    schema_version: 1,
+    event: "completed",
+    trace: {},
+    observed_sites: [],
+    faults_fired: [],
+    deadlocks: [],
+    choices: [],
+    coverage_features: 999,
+    duration_ms: 1,
+  });
+  // Emit an oversized line split across two chunks with a fake completed event inside the tail.
+  process.stdout.write("x".repeat(16 * 1024 * 1024 + 32));
+  setTimeout(() => {
+    process.stdout.write(fakeCompleted + "\\n");
+    process.stdout.write(JSON.stringify({
+      schema_version: 1,
+      event: "completed",
+      trace: {},
+      observed_sites: [],
+      faults_fired: [],
+      deadlocks: [],
+      choices: [],
+      coverage_features: 7,
+      duration_ms: 2,
+    }) + "\\n");
+  }, 50);
+}, 50);
+setTimeout(() => process.exit(0), 500);
+`,
+      { mode: 0o755 },
+    );
+
+    const sidecar = await ProxySidecar.start("postgres://postgres@127.0.0.1:5432/db", {
+      binary: script,
+      startupTimeoutMs: 5_000,
+      shutdownTimeoutMs: 2_000,
+    });
+
+    // Wait for the oversized line to arrive, discard until '\n', and abort RPC.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await assert.rejects(() => sidecar.rpc.status());
+    const completed = await sidecar.close();
+    assert(completed !== null);
+    assert.equal(completed.coverageFeatures, 7);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await mock.close();
+  }
+});
+
+test("runCli default timeout, process-group reaping, and stderr cap", async () => {
+  assert.equal(DEFAULT_CLI_TIMEOUT_MS, 120_000);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-cli-"));
+  const pidFile = path.join(tmpDir, "gc.pid");
+
+  try {
+    const script = path.join(tmpDir, "hang_gc.sh");
+    fs.writeFileSync(
+      script,
+      `#!/bin/sh\n(sleep 30) &\necho "$!" > "${pidFile}"\nsleep 30\n`,
+      { mode: 0o755 },
+    );
+    const start = Date.now();
+    await assert.rejects(
+      () =>
+        explore(["app"], {
+          upstream: "postgres://alice:secret@127.0.0.1:5432/db",
+          binary: script,
+          timeoutMs: 250,
+        }),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.code === "PROCESS_EXITED" &&
+        !err.message.includes("secret"),
+    );
+    assert(Date.now() - start < 4_500);
+    const gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+    let alive = true;
+    for (let i = 0; i < 20; i += 1) {
+      try {
+        process.kill(gcPid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(alive, false, "grandchild should be reaped on timeout");
+
+    const noisyScript = path.join(tmpDir, "noisy.mjs");
+    fs.writeFileSync(
+      noisyScript,
+      `#!/usr/bin/env node
+process.stderr.write("a".repeat(32 * 1024));
+process.stderr.write("TAIL_MARKER");
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "explore",
+  outcome: "all_passed",
+  duration_ms: 1,
+  data: {
+    runs_executed: 1,
+    observed_site_count: 0,
+    choices: [],
+    deadlocks: [],
+    coverage_features: 0,
+  },
+}) + "\\n");
+`,
+      { mode: 0o755 },
+    );
+    const res = await explore(["app"], {
+      upstream: "postgres://postgres@127.0.0.1:5432/db",
+      binary: noisyScript,
+    });
+    assert(res.stderr.endsWith("TAIL_MARKER"));
+    assert(res.stderr.length <= 8 * 1024);
+  } finally {
+    if (fs.existsSync(pidFile)) {
+      const gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      if (Number.isInteger(gcPid) && gcPid > 0) {
+        try {
+          process.kill(gcPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

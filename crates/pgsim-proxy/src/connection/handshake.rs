@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 
 use pgsim_core::ids;
 use pgwire_core::{backend, error as wire_error, frame, frontend, handshake, session};
-use tokio::{io::copy_bidirectional, net::TcpStream};
+use tokio::{io::copy_bidirectional, net::TcpStream, sync::watch};
 
-use crate::{config, connection, error, transport};
+use crate::{broker, config, connection, error, transport};
 
 /// Split client/backend socket halves and established protocol session returned after auth.
 pub(super) struct AuthenticatedConnection {
@@ -28,20 +28,45 @@ pub(super) enum HandshakeOutcome {
 pub(super) struct HandshakeHandler {
     config: config::ProxyConfig,
     upstream_addr: SocketAddr,
+    shutdown_rx: watch::Receiver<broker::ShutdownSignal>,
 }
 
 impl HandshakeHandler {
-    pub(super) const fn new(config: config::ProxyConfig, upstream_addr: SocketAddr) -> Self {
+    pub(super) const fn new(
+        config: config::ProxyConfig,
+        upstream_addr: SocketAddr,
+        shutdown_rx: watch::Receiver<broker::ShutdownSignal>,
+    ) -> Self {
         Self {
             config,
             upstream_addr,
+            shutdown_rx,
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.shutdown_rx.borrow() == broker::ShutdownSignal::Stopping
+    }
+
+    async fn wait_shutdown(rx: &mut watch::Receiver<broker::ShutdownSignal>) {
+        loop {
+            if *rx.borrow() == broker::ShutdownSignal::Stopping {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
         }
     }
 
     pub(super) async fn run(
-        self,
+        mut self,
         client_tcp: TcpStream,
     ) -> Result<HandshakeOutcome, error::ProxyError> {
+        if self.is_stopping() {
+            return Ok(HandshakeOutcome::Done);
+        }
+
         let mut client = transport::FramedStream::new(client_tcp, self.config.frame_limits);
 
         let Some((startup_packet, authenticating)) = self.negotiate_startup(&mut client).await?
@@ -63,13 +88,18 @@ impl HandshakeHandler {
     }
 
     async fn negotiate_startup(
-        &self,
+        &mut self,
         client: &mut transport::FramedStream,
     ) -> Result<Option<(frame::StartupPacket, handshake::Authenticating)>, error::ProxyError> {
         let mut hs = handshake::Handshake::new(self.config.frame_limits);
 
         loop {
-            let Some(packet) = client.read_startup().await? else {
+            let next_packet = tokio::select! {
+                biased;
+                () = Self::wait_shutdown(&mut self.shutdown_rx) => return Ok(None),
+                pkt = client.read_startup() => pkt?,
+            };
+            let Some(packet) = next_packet else {
                 return Ok(None);
             };
 
@@ -112,11 +142,16 @@ impl HandshakeHandler {
     }
 
     async fn run_passthrough(
-        &self,
+        &mut self,
         client: transport::FramedStream,
         startup_packet: &frame::StartupPacket,
     ) -> Result<(), error::ProxyError> {
-        let mut backend_tcp = TcpStream::connect(self.upstream_addr).await?;
+        let connect_res = tokio::select! {
+            biased;
+            () = Self::wait_shutdown(&mut self.shutdown_rx) => return Ok(()),
+            res = TcpStream::connect(self.upstream_addr) => res,
+        };
+        let mut backend_tcp = connect_res?;
         let _ = backend_tcp.set_nodelay(true);
 
         let (mut client_tcp, leftover) = client.into_parts();
@@ -128,22 +163,30 @@ impl HandshakeHandler {
         }
 
         tokio::io::AsyncWriteExt::flush(&mut backend_tcp).await?;
-        let _ = copy_bidirectional(&mut client_tcp, &mut backend_tcp).await?;
+        tokio::select! {
+            biased;
+            () = Self::wait_shutdown(&mut self.shutdown_rx) => {}
+            res = copy_bidirectional(&mut client_tcp, &mut backend_tcp) => {
+                let _ = res?;
+            }
+        }
 
         Ok(())
     }
 
     async fn authenticate(
-        &self,
+        &mut self,
         worker: ids::WorkerId,
         client: transport::FramedStream,
         startup_packet: &frame::StartupPacket,
         mut authenticating: handshake::Authenticating,
     ) -> Result<HandshakeOutcome, error::ProxyError> {
-        let mut backend = transport::FramedStream::new(
-            TcpStream::connect(self.upstream_addr).await?,
-            self.config.frame_limits,
-        );
+        let connect_res = tokio::select! {
+            biased;
+            () = Self::wait_shutdown(&mut self.shutdown_rx) => return Ok(HandshakeOutcome::Done),
+            res = TcpStream::connect(self.upstream_addr) => res,
+        };
+        let mut backend = transport::FramedStream::new(connect_res?, self.config.frame_limits);
 
         backend.write_bytes(startup_packet.as_wire_bytes()).await?;
 
@@ -152,6 +195,10 @@ impl HandshakeHandler {
 
         let active_session = loop {
             tokio::select! {
+                biased;
+                () = Self::wait_shutdown(&mut self.shutdown_rx) => {
+                    return Ok(HandshakeOutcome::Done);
+                }
                 be = backend_halves.reader.read_frame() => {
                     let Some(frame) = be? else {
                         return Ok(HandshakeOutcome::Done);
@@ -213,5 +260,39 @@ impl HandshakeHandler {
                 session: active_session,
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn negotiate_startup_exits_promptly_on_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+
+        let upstream =
+            config::UpstreamEndpoint::parse("postgres://postgres@127.0.0.1:5432/postgres").unwrap();
+        let proxy_cfg = config::ProxyConfig::new(addr, upstream);
+        let (shutdown_tx, shutdown_rx) = watch::channel(broker::ShutdownSignal::Running);
+        let handler = HandshakeHandler::new(proxy_cfg, addr, shutdown_rx);
+
+        let task = tokio::spawn(handler.run(server_stream));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        shutdown_tx.send(broker::ShutdownSignal::Stopping).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("handshake handler did not exit on shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(res, HandshakeOutcome::Done));
     }
 }

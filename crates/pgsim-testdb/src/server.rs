@@ -401,13 +401,12 @@ impl SharedServer {
         let admin_url = endpoint.to_string();
         let (client, connection) =
             tokio_postgres::connect(&admin_url, tokio_postgres::NoTls).await?;
-        let driver = tokio::spawn(async move {
+        let _driver = crate::AbortOnDrop::new(tokio::spawn(async move {
             let _ = connection.await;
-        });
+        }));
 
         let result = client.simple_query("SELECT 1").await;
         drop(client);
-        driver.abort();
         result?;
 
         Ok(())

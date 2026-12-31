@@ -329,6 +329,14 @@ impl<P, F> SimBuilder<P, F> {
         }
     }
 
+    /// Overrides the [`policy::ExplorationMode`] recorded in the trace without replacing the
+    /// scheduling policy.
+    #[must_use]
+    pub const fn trace_mode(mut self, mode: policy::ExplorationMode) -> Self {
+        self.config.mode = mode;
+        self
+    }
+
     /// Overrides the local address on which the proxy binds (defaults to `127.0.0.1:0`).
     #[must_use]
     pub const fn listen_addr(mut self, addr: SocketAddr) -> Self {
@@ -681,6 +689,18 @@ mod tests {
             builder.config.mode,
             policy::ExplorationMode::ExhaustiveFaults
         );
+        assert_eq!(builder.config.seed, target);
+    }
+
+    #[test]
+    fn trace_mode_overrides_mode_without_changing_seed() {
+        let target = ids::Seed(77);
+        let builder = SimBuilder::try_new("postgres://postgres@127.0.0.1:5432/postgres")
+            .unwrap()
+            .policy(target, policy::round_robin::RoundRobin::new())
+            .trace_mode(policy::ExplorationMode::Scripted);
+
+        assert_eq!(builder.config.mode, policy::ExplorationMode::Scripted);
         assert_eq!(builder.config.seed, target);
     }
 }
