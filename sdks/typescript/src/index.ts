@@ -5,6 +5,7 @@ export type { HarnessOptions, WorkerHandler } from "./harness.ts";
 export { ControlRpcClient } from "./rpc.ts";
 export { DEFAULT_CLI_TIMEOUT_MS, explore, fuzz, replay, shrink, sweep, verify } from "./runner.ts";
 export type {
+  AttributionMode,
   ChoiceDecision,
   EvolutionInput,
   ExploreDivergence,
@@ -53,4 +54,5 @@ export type {
   ReplayDivergence,
   ReplaySidecarOptions,
 } from "./sidecar.ts";
+export { parseAttributionMode } from "./types.ts";
 export { Worker } from "./worker.ts";

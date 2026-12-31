@@ -256,7 +256,7 @@ async fn prefix_arrival_grace_timer_races_with_late_worker_and_teardown_barrier(
     ));
 
     let mut cfg = proxy_config(pg.addr);
-    cfg.prefix_arrival_timeout = Duration::from_secs(5);
+    cfg.timings.prefix_arrival_timeout = Duration::from_secs(5);
     let options = runtime::RuntimeOptions::new(ids::Seed(1), policy::ExplorationMode::Scripted);
     let w1 = ids::WorkerId(1);
     let w2 = ids::WorkerId(2);
@@ -362,8 +362,8 @@ async fn concurrent_shutdown_teardown_sibling_detach_and_stale_blocking_polls() 
     ));
 
     let mut cfg = proxy_config(pg.addr);
-    cfg.wait_observation_delay = Duration::from_millis(1);
-    cfg.lock_poll_interval = Duration::from_millis(1);
+    cfg.timings.wait_observation_delay = Duration::from_millis(1);
+    cfg.timings.lock_poll_interval = Duration::from_millis(1);
     let options = runtime::RuntimeOptions::new(ids::Seed(2), policy::ExplorationMode::Pct);
     let coord = coordinator::Coordinator::with_observer(
         policy::round_robin::RoundRobin::new(),

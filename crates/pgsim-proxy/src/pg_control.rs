@@ -203,9 +203,8 @@ impl ControlPg {
         trimmed.parse::<u64>().ok()
     }
 
-    fn parse_isolation(raw: &str) -> fault::IsolationLevel {
-        raw.parse::<fault::IsolationLevel>()
-            .unwrap_or(fault::IsolationLevel::ReadCommitted)
+    fn parse_isolation(raw: &str) -> Option<fault::IsolationLevel> {
+        raw.parse::<fault::IsolationLevel>().ok()
     }
 
     async fn show_setting(&self, name: &str) -> Result<String, error::ProxyError> {
@@ -293,13 +292,27 @@ impl ControlPg {
         ];
 
         let isolation_raw = self.show_setting("transaction_isolation").await?;
-        let detected_isolation = Self::parse_isolation(&isolation_raw);
         let mut checks = Vec::from(checks_head);
-        checks.push(DoctorCheck {
-            name: "transaction_isolation".to_owned(),
-            status: DoctorStatus::Pass,
-            detail: format!("transaction_isolation={isolation_raw}"),
-        });
+        let detected_isolation = match Self::parse_isolation(&isolation_raw) {
+            Some(level) => {
+                checks.push(DoctorCheck {
+                    name: "transaction_isolation".to_owned(),
+                    status: DoctorStatus::Pass,
+                    detail: format!("transaction_isolation={isolation_raw}"),
+                });
+                level
+            }
+            None => {
+                checks.push(DoctorCheck {
+                    name: "transaction_isolation".to_owned(),
+                    status: DoctorStatus::Warn,
+                    detail: format!(
+                        "transaction_isolation={isolation_raw} (unrecognized; defaulting to read committed for fault gating)"
+                    ),
+                });
+                fault::IsolationLevel::ReadCommitted
+            }
+        };
         checks.push(self.check_stat_activity().await);
 
         Ok(DoctorReport {
@@ -592,12 +605,13 @@ mod tests {
         assert_eq!(ControlPg::parse_pg_duration_ms("1min"), Some(60_000));
         assert_eq!(
             ControlPg::parse_isolation("REPEATABLE READ"),
-            fault::IsolationLevel::RepeatableRead
+            Some(fault::IsolationLevel::RepeatableRead)
         );
         assert_eq!(
             ControlPg::parse_isolation("serializable"),
-            fault::IsolationLevel::Serializable
+            Some(fault::IsolationLevel::Serializable)
         );
+        assert_eq!(ControlPg::parse_isolation("bogus isolation"), None);
     }
 
     #[tokio::test]

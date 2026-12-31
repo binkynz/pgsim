@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod archetypes;
+mod attribution;
 mod coverage;
 mod explore;
 mod protocol_stress;

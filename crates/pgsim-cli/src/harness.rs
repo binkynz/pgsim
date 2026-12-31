@@ -211,6 +211,7 @@ pub(crate) struct ExternalHarness {
     command: HarnessCommand,
     upstream: proxy_config::UpstreamEndpoint,
     reset_sql: Option<String>,
+    attribution: proxy_config::AttributionMode,
     next_run_index: Arc<AtomicUsize>,
     termination: Arc<TerminationMonitor>,
 }
@@ -222,6 +223,7 @@ impl ExternalHarness {
             command,
             upstream,
             reset_sql: None,
+            attribution: proxy_config::AttributionMode::Explicit,
             next_run_index: Arc::new(AtomicUsize::new(0)),
             termination: Arc::new(TerminationMonitor::spawn()),
         }
@@ -230,6 +232,12 @@ impl ExternalHarness {
     /// Sets optional SQL executed on the control connection before each child is spawned.
     pub(crate) fn with_reset_sql(mut self, reset_sql: Option<String>) -> Self {
         self.reset_sql = reset_sql;
+        self
+    }
+
+    /// Sets the connection-to-worker attribution mode passed to each fresh proxy instance.
+    pub(crate) const fn with_attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
+        self.attribution = mode;
         self
     }
 
@@ -308,6 +316,7 @@ impl ExternalHarness {
             mode: spec.mode,
             reset_sql: self.reset_sql.clone(),
             lock_observation: spec.lock_observation,
+            attribution: self.attribution,
         };
         let (mut running, rpc_addr) = self
             .start_runtime_or_interrupt(
@@ -371,10 +380,12 @@ impl ExternalHarness {
             }
         };
 
+        let signals_seen = self.termination.signal_count();
         let run_out = match running
-            .shutdown_with_cancel(server::RUNTIME_SHUTDOWN_TIMEOUT, async {
-                self.termination.wait().await.0
-            })
+            .shutdown_with_cancel(
+                server::RUNTIME_SHUTDOWN_TIMEOUT,
+                self.termination.wait_next(signals_seen),
+            )
             .await
         {
             Ok(res) => res?,

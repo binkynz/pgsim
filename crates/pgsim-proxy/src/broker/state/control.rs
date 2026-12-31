@@ -167,9 +167,7 @@ where
             .coordinator
             .complete_step_with_meta(worker, Some(meta))?;
 
-        if !self.connections.has_waiters(worker) && !self.connections.worker_has_active(worker) {
-            let _ = self.engines.coordinator.mark_parked(worker);
-        }
+        self.park_if_idle(worker);
 
         Ok(())
     }
@@ -210,15 +208,8 @@ where
         }
 
         if has_live_siblings {
-            if was_active
-                && !self.connections.has_waiters(worker)
-                && !self.connections.worker_has_active(worker)
-                && matches!(
-                    self.engines.coordinator.worker_state(worker),
-                    Some(coordinator::WorkerState::Runnable)
-                )
-            {
-                let _ = self.engines.coordinator.mark_parked(worker);
+            if was_active {
+                self.park_if_idle(worker);
             }
         } else {
             // Preserve `done_pending` so `finish_terminate` distinguishes explicit `done()` from
@@ -292,7 +283,7 @@ where
 
             if no_remaining {
                 self.engines.coordinator.release_holder_locks(worker);
-                if self.connections.take_done_pending(worker)
+                if self.take_should_finish_done(worker)
                     && let Err(err) = self.finish_worker_done(worker)
                 {
                     self.record_fatal_error(err);
@@ -318,7 +309,7 @@ where
     ) -> Result<(), pgsim_core::error::CoreError> {
         match remaining {
             TerminationRemaining::None => {
-                if self.connections.take_done_pending(worker) {
+                if self.take_should_finish_done(worker) {
                     self.engines.coordinator.mark_terminated(worker)?;
                 } else {
                     self.engines.coordinator.mark_teardown_parked(worker)?;
@@ -364,49 +355,7 @@ where
         let raw_blockers = result?;
         let raw_managed = self.partition_blockers(worker, pid, raw_blockers);
 
-        let Ok(managed_blockers) = coordinator::NonEmptyWorkers::new(raw_managed) else {
-            if matches!(
-                self.engines.coordinator.worker_state(worker),
-                Some(coordinator::WorkerState::Blocked)
-            ) {
-                self.engines.coordinator.record_wakeup_ready(worker)?;
-                self.connections.mark_unblocked_for_worker(worker);
-                if !self.connections.has_waiters(worker)
-                    && !self.connections.worker_has_active(worker)
-                {
-                    let _ = self.engines.coordinator.mark_parked(worker);
-                }
-            }
-
-            return Ok(broker::ObserveBlockedOutcome::Unblocked);
-        };
-
-        for &blocker in &managed_blockers {
-            self.ledger.record_wait_edge(worker, blocker);
-        }
-
-        let observation = lock_graph::BlockerObservation {
-            waiter: worker,
-            blockers: managed_blockers,
-        };
-
-        if matches!(
-            self.engines.coordinator.worker_state(worker),
-            Some(coordinator::WorkerState::Blocked)
-        ) {
-            self.engines
-                .coordinator
-                .record_wakeup_reblocked(observation)?;
-        } else {
-            self.engines.coordinator.mark_blocked(observation)?;
-        }
-
-        if let Some(cycle) = self.engines.coordinator.observe_deadlock() {
-            self.ledger.record_deadlock(&cycle);
-            return Ok(broker::ObserveBlockedOutcome::Deadlock(cycle));
-        }
-
-        Ok(broker::ObserveBlockedOutcome::Blocked)
+        self.apply_blocker_observation(worker, raw_managed)
     }
 
     pub(super) fn finish_drain_waiter(
@@ -454,41 +403,70 @@ where
             raw_managed.extend(self.partition_blockers(worker, pid, raw));
         }
 
-        let Ok(blockers) = coordinator::NonEmptyWorkers::new(raw_managed) else {
-            if self.engines.coordinator.record_wakeup_ready(worker).is_ok() {
-                // The PostgreSQL step is still running on the unblocked connection(s); keep them
-                // Active so the worker is not parked and no concurrent step is dispatched.
-                self.connections.mark_unblocked_for_worker(worker);
-                if !self.connections.has_waiters(worker)
-                    && !self.connections.worker_has_active(worker)
-                {
-                    let _ = self.engines.coordinator.mark_parked(worker);
+        match self.apply_blocker_observation(worker, raw_managed) {
+            Ok(broker::ObserveBlockedOutcome::Unblocked) => {
+                if self.health.is_healthy() {
+                    self.pump_decisions(out);
                 }
             }
-            if self.health.is_healthy() {
-                self.pump_decisions(out);
+            Ok(broker::ObserveBlockedOutcome::Blocked) => {
+                if self.health.is_healthy() {
+                    self.pump_decisions_with_drain_delay(out, Some(worker));
+                }
             }
-            return;
+            Ok(broker::ObserveBlockedOutcome::Deadlock(_)) => {}
+            Err(err) => {
+                self.record_fatal_error(err);
+            }
+        }
+    }
+
+    /// Applies a partitioned `pg_blocking_pids()` result consistently for both initial lock-wait
+    /// probes and cascade-drain wakeups.
+    fn apply_blocker_observation(
+        &mut self,
+        worker: ids::WorkerId,
+        raw_managed: Vec<ids::WorkerId>,
+    ) -> Result<broker::ObserveBlockedOutcome, error::ProxyError> {
+        let is_blocked = matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Blocked)
+        );
+        let Ok(managed_blockers) = coordinator::NonEmptyWorkers::new(raw_managed) else {
+            if is_blocked {
+                self.engines.coordinator.record_wakeup_ready(worker)?;
+                // Keep unblocked connection(s) Active so the worker is not parked while the
+                // PostgreSQL step is still running.
+                self.connections.mark_unblocked_for_worker(worker);
+                self.park_if_idle(worker);
+            }
+
+            return Ok(broker::ObserveBlockedOutcome::Unblocked);
         };
 
-        for &blocker in &blockers {
+        for &blocker in &managed_blockers {
             self.ledger.record_wait_edge(worker, blocker);
         }
 
-        let obs = lock_graph::BlockerObservation {
+        let observation = lock_graph::BlockerObservation {
             waiter: worker,
-            blockers,
+            blockers: managed_blockers,
         };
-        let _ = self.engines.coordinator.record_wakeup_reblocked(obs);
+
+        if is_blocked {
+            self.engines
+                .coordinator
+                .record_wakeup_reblocked(observation)?;
+        } else {
+            self.engines.coordinator.mark_blocked(observation)?;
+        }
 
         if let Some(cycle) = self.engines.coordinator.observe_deadlock() {
             self.ledger.record_deadlock(&cycle);
-            return;
+            return Ok(broker::ObserveBlockedOutcome::Deadlock(cycle));
         }
 
-        if self.health.is_healthy() {
-            self.pump_decisions_with_drain_delay(out, Some(worker));
-        }
+        Ok(broker::ObserveBlockedOutcome::Blocked)
     }
 
     fn partition_blockers(

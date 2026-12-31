@@ -31,6 +31,7 @@ import { Worker } from "./worker.ts";
 export type { CompletedEvent, ErrorDetail, ErrorEvent, ReadyEvent, SidecarEvent } from "./protocol.ts";
 export { buildSidecarArgs } from "./sidecar-args.ts";
 export type {
+  AttributionMode,
   FaultPolicy,
   ProxySidecarOptions,
   ReplayDivergence,
@@ -176,6 +177,7 @@ export class ProxySidecar {
       ...(options.yieldBudget !== undefined ? { yieldBudget: options.yieldBudget } : {}),
       ...(options.faults !== undefined ? { faults: options.faults } : {}),
       ...(options.faultPolicy !== undefined ? { faultPolicy: options.faultPolicy } : {}),
+      ...(options.attribution !== undefined ? { attribution: options.attribution } : {}),
       ...(options.setupSql !== undefined ? { setupSql: options.setupSql } : {}),
       ...(options.resetSql !== undefined ? { resetSql: options.resetSql } : {}),
       ...(options.traceOut !== undefined ? { traceOut: options.traceOut } : {}),
@@ -210,6 +212,7 @@ export class ProxySidecar {
       ...(options.listen !== undefined ? { listen: options.listen } : {}),
       ...(options.rpcListen !== undefined ? { rpcListen: options.rpcListen } : {}),
       ...(options.faultPolicy !== undefined ? { faultPolicy: options.faultPolicy } : {}),
+      ...(options.attribution !== undefined ? { attribution: options.attribution } : {}),
       ...(options.setupSql !== undefined ? { setupSql: options.setupSql } : {}),
       ...(options.resetSql !== undefined ? { resetSql: options.resetSql } : {}),
       ...(options.divergence !== undefined ? { divergence: options.divergence } : {}),

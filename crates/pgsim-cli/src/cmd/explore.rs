@@ -79,7 +79,8 @@ impl ExploreCmd {
             .with_max_preemptions(self.max_preemptions.map(ids::PreemptionBound))
             .with_max_steps(self.max_steps);
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql);
+            .with_reset_sql(parsed.reset_sql)
+            .with_attribution(parsed.attribution);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

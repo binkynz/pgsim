@@ -13,10 +13,11 @@ from ._protocol import (
 from ._sidecar_async import AsyncProxySidecar
 from ._sidecar_common import ProxyMode, ReplayMode, SidecarConfig, SidecarMode
 from ._sidecar_sync import ProxySidecar
-from .types import DivergenceMode, FaultPolicy
+from .types import AttributionMode, DivergenceMode, FaultPolicy
 
 __all__ = [
     "AsyncProxySidecar",
+    "AttributionMode",
     "CompletedEvent",
     "DEFAULT_SHUTDOWN_TIMEOUT_SECONDS",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",

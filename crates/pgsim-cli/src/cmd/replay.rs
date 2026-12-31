@@ -243,8 +243,7 @@ impl ParsedReplayCmd {
         server: args::ServerListenArgs,
         divergence: DivergenceMode,
     ) -> Result<ExitCode, error::CliError> {
-        let raw = trace_io::read(&trace_path)?;
-        let recorded = trace::Trace::from_json(&raw)?;
+        let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
         let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
@@ -256,6 +255,7 @@ impl ParsedReplayCmd {
                 mode: policy::ExplorationMode::Scripted,
                 reset_sql: server.reset_sql,
                 lock_observation: plan.lock_observation,
+                attribution: server.attribution.to_attribution_mode(),
             },
             setup_sql: server.setup_sql,
             trace_out: server.trace_out,
@@ -283,11 +283,11 @@ impl ParsedReplayCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let raw = trace_io::read(&trace_path)?;
-        let recorded = trace::Trace::from_json(&raw)?;
+        let recorded = trace_io::read_and_parse(&trace_path)?;
         let upstream = server.upstream.clone();
         let ext_harness = harness::ExternalHarness::new(command, server.upstream)
-            .with_reset_sql(server.reset_sql);
+            .with_reset_sql(server.reset_sql)
+            .with_attribution(server.attribution.to_attribution_mode());
 
         ext_harness
             .run_setup_sql(server.setup_sql.as_deref())

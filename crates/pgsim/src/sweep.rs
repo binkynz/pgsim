@@ -87,6 +87,44 @@ pub enum SweepOutcome {
     },
 }
 
+impl diagnostics::HasFailureArtifacts for SweepOutcome {
+    fn failure_artifacts(&self) -> Option<diagnostics::FailureArtifactsRef<'_>> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed {
+                outcome,
+                reason,
+                shrunk,
+                trace_path,
+            }
+            | Self::FailureFound {
+                outcome,
+                reason,
+                shrunk,
+                trace_path,
+                ..
+            } => Some(diagnostics::FailureArtifactsRef {
+                outcome,
+                reason,
+                shrunk: shrunk.as_deref(),
+                trace_path: trace_path.as_deref(),
+            }),
+        }
+    }
+
+    fn failure_artifacts_mut(&mut self) -> Option<diagnostics::FailureArtifactsMut<'_>> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed {
+                shrunk, trace_path, ..
+            }
+            | Self::FailureFound {
+                shrunk, trace_path, ..
+            } => Some(diagnostics::FailureArtifactsMut { shrunk, trace_path }),
+        }
+    }
+}
+
 impl SweepOutcome {
     /// Returns `true` when the baseline and every single-fault run satisfied the invariant.
     #[must_use]
@@ -103,53 +141,26 @@ impl SweepOutcome {
     /// Returns the invariant violation message when the sweep stopped on a failure.
     #[must_use]
     pub fn failure_reason(&self) -> Option<&str> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::BaselineFailed { reason, .. } | Self::FailureFound { reason, .. } => {
-                Some(reason.as_str())
-            }
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.reason)
     }
 
     /// Returns the auto-shrink outcome when shrinking ran after a failure.
     #[must_use]
     pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::BaselineFailed { shrunk, .. } | Self::FailureFound { shrunk, .. } => {
-                shrunk.as_deref()
-            }
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.shrunk)
     }
 
     /// Returns the saved failing trace path, if `save_trace()` persisted one.
     #[must_use]
     pub fn trace_path(&self) -> Option<&Path> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::BaselineFailed { trace_path, .. } | Self::FailureFound { trace_path, .. } => {
-                trace_path.as_deref()
-            }
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.trace_path)
     }
 
     /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
     /// trace, or the initial failing trace otherwise.
     #[must_use]
     pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::BaselineFailed {
-                outcome, shrunk, ..
-            }
-            | Self::FailureFound {
-                outcome, shrunk, ..
-            } => shrunk
-                .as_deref()
-                .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
-                .and_then(shrink::ShrinkOutcome::trace)
-                .or_else(|| Some(outcome.trace())),
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.failing_trace())
     }
 
     /// Asserts that the baseline and every single-fault run passed the invariant.
@@ -160,69 +171,36 @@ impl SweepOutcome {
 
     /// Formats a rich multi-line diagnostic report for failure variants.
     pub(crate) fn format_failure_report(&self) -> String {
+        let Some(artifacts) = diagnostics::HasFailureArtifacts::failure_artifacts(self) else {
+            return String::new();
+        };
+
         match self {
             Self::AllPassed { .. } => String::new(),
-            Self::BaselineFailed {
-                outcome,
-                reason,
-                shrunk,
-                trace_path,
-            } => {
-                let has_shrunk_trace = shrunk
-                    .as_deref()
-                    .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
-                    .and_then(shrink::ShrinkOutcome::trace)
-                    .is_some();
-                let seed = outcome.trace().seed();
-                let seed_label = if has_shrunk_trace {
-                    "initial_seed"
-                } else {
-                    "seed"
-                };
-                let context_lines = [format!("{seed_label}={seed} | phase=baseline")];
-
+            Self::BaselineFailed { .. } => {
                 diagnostics::format_failure_report(&diagnostics::FailureReport {
                     heading: "sweep baseline failed",
-                    reason,
-                    context_lines: &context_lines,
-                    shrunk: shrunk.as_deref(),
-                    trace_path: trace_path.as_deref(),
-                    failing_trace: self.failing_trace(),
+                    artifacts,
+                    seed_override: None,
+                    primary_prefix: None,
+                    primary_suffix: Some("phase=baseline".to_owned()),
+                    secondary_field: None,
+                    primary_initial_field: None,
                 })
             }
             Self::FailureFound {
                 fault,
-                outcome,
-                reason,
                 faults_tested,
-                shrunk,
-                trace_path,
-            } => {
-                let has_shrunk_trace = shrunk
-                    .as_deref()
-                    .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
-                    .and_then(shrink::ShrinkOutcome::trace)
-                    .is_some();
-                let seed = outcome.trace().seed();
-                let context_lines = if has_shrunk_trace {
-                    [format!(
-                        "initial_fault={fault} | faults_tested={faults_tested} | initial_seed={seed}"
-                    )]
-                } else {
-                    [format!(
-                        "fault={fault} | faults_tested={faults_tested} | seed={seed}"
-                    )]
-                };
-
-                diagnostics::format_failure_report(&diagnostics::FailureReport {
-                    heading: "sweep failed",
-                    reason,
-                    context_lines: &context_lines,
-                    shrunk: shrunk.as_deref(),
-                    trace_path: trace_path.as_deref(),
-                    failing_trace: self.failing_trace(),
-                })
-            }
+                ..
+            } => diagnostics::format_failure_report(&diagnostics::FailureReport {
+                heading: "sweep failed",
+                artifacts,
+                seed_override: None,
+                primary_prefix: Some(format!("faults_tested={faults_tested}")),
+                primary_suffix: None,
+                secondary_field: None,
+                primary_initial_field: Some(("fault", fault.to_string())),
+            }),
         }
     }
 
@@ -241,17 +219,8 @@ impl SweepOutcome {
         shrunk_outcome: Option<shrink::ShrinkOutcome>,
         saved_trace_path: Option<PathBuf>,
     ) {
-        match self {
-            Self::AllPassed { .. } => {}
-            Self::BaselineFailed {
-                shrunk, trace_path, ..
-            }
-            | Self::FailureFound {
-                shrunk, trace_path, ..
-            } => {
-                *shrunk = shrunk_outcome.map(Box::new);
-                *trace_path = saved_trace_path;
-            }
+        if let Some(slot) = diagnostics::HasFailureArtifacts::failure_artifacts_mut(self) {
+            slot.attach(shrunk_outcome, saved_trace_path);
         }
     }
 }

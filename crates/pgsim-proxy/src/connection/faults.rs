@@ -197,7 +197,7 @@ pub(super) async fn emit_frames(
 /// closes its socket on an injected SQLSTATE from racing ahead of step metadata recording and
 /// `pg_locks` capture.
 pub(super) async fn apply_backend_continue(
-    peer: connection::PeerIdentity,
+    peer: Option<connection::PeerIdentity>,
     broker: &broker::BrokerHandle,
     client_writer: &mut transport::FramedWriter,
     current: &frame::RawFrame,
@@ -206,9 +206,10 @@ pub(super) async fn apply_backend_continue(
 ) -> Result<(), error::ProxyError> {
     match disposition {
         Some(pipeline::UnitDisposition::BrokerGranted(completion)) => {
-            if let Err(err) = broker
-                .complete_step(peer.conn, peer.worker, completion)
-                .await
+            if let Some(peer) = peer
+                && let Err(err) = broker
+                    .complete_step(peer.conn, peer.worker, completion)
+                    .await
                 && !(broker.is_stopping() && matches!(err, error::ProxyError::BrokerClosed))
             {
                 return Err(err);
@@ -225,7 +226,7 @@ pub(super) async fn apply_backend_continue(
 
 /// Applies the broker's fault decision for a [`pipeline::CommitSiteEvent`].
 pub(super) async fn apply_commit_site_action(
-    peer: connection::PeerIdentity,
+    peer: Option<connection::PeerIdentity>,
     broker: &broker::BrokerHandle,
     client_writer: &mut transport::FramedWriter,
     pipeline: &mut pipeline::ConnectionPipeline,
@@ -238,9 +239,10 @@ pub(super) async fn apply_commit_site_action(
         fault::FaultAction::PassThrough => {
             match disposition {
                 pipeline::UnitDisposition::BrokerGranted(completion) => {
-                    if let Err(err) = broker
-                        .complete_step(peer.conn, peer.worker, completion)
-                        .await
+                    if let Some(peer) = peer
+                        && let Err(err) = broker
+                            .complete_step(peer.conn, peer.worker, completion)
+                            .await
                         && !(broker.is_stopping() && matches!(err, error::ProxyError::BrokerClosed))
                     {
                         return Err(err);
@@ -319,6 +321,99 @@ pub(super) async fn record_pending_wire_signals(
     }
 }
 
+/// Single-step result of popping and processing the head item of a deferred backend queue.
+pub(super) enum PendingItemStep {
+    /// A buffered `Continue` frame was forwarded (and its broker disposition recorded).
+    Continued,
+    /// A commit boundary awaiting broker fault evaluation.
+    CommitSite(pipeline::CommitSiteEvent),
+    /// A terminal or bypass frame completed draining early.
+    Early(ExtendedFaultOutcome),
+}
+
+/// Pops the front item from `pending`, forwarding normal frames and handling terminal
+/// `BypassCopyBoth`/`Disconnect` items (flushing remaining buffered wire signals).
+pub(super) async fn drain_next_pending_item(
+    peer: Option<connection::PeerIdentity>,
+    control: &connection::SessionControl,
+    client_writer: &mut transport::FramedWriter,
+    pending: &mut VecDeque<PendingBackendItem>,
+) -> Result<Option<PendingItemStep>, error::ProxyError> {
+    let Some(item) = pending.pop_front() else {
+        return Ok(None);
+    };
+
+    match item {
+        PendingBackendItem::Continue {
+            frame,
+            emit,
+            disposition,
+        } => {
+            apply_backend_continue(
+                peer,
+                &control.broker,
+                client_writer,
+                &frame,
+                emit,
+                disposition,
+            )
+            .await?;
+            Ok(Some(PendingItemStep::Continued))
+        }
+        PendingBackendItem::CommitSite(event) => Ok(Some(PendingItemStep::CommitSite(event))),
+        PendingBackendItem::BypassCopyBoth(frame) => {
+            client_writer.write_frame(&frame).await?;
+            record_pending_wire_signals(&control.broker, pending).await;
+            Ok(Some(PendingItemStep::Early(
+                ExtendedFaultOutcome::BypassCopyBoth,
+            )))
+        }
+        PendingBackendItem::Disconnect => {
+            record_pending_wire_signals(&control.broker, pending).await;
+            Ok(Some(PendingItemStep::Early(
+                ExtendedFaultOutcome::Disconnect,
+            )))
+        }
+    }
+}
+
+/// Decodes one backend frame through `pipeline` and enqueues it onto `pending`, reporting any
+/// [`pipeline::DrainSignal`] observed on normal `Continue` frames.
+fn push_buffered_backend_frame(
+    pipeline: &mut pipeline::ConnectionPipeline,
+    be_frame: frame::RawFrame,
+    pending: &mut VecDeque<PendingBackendItem>,
+) -> Result<pipeline::DrainSignal, error::ProxyError> {
+    match pipeline.on_backend(&be_frame)? {
+        pipeline::BackendOutcome::Continue {
+            emit,
+            disposition,
+            drain,
+        } => {
+            // Defer forwarding and broker completion until preceding commit sites finish
+            // evaluating so wire order and RST semantics stay intact.
+            pending.push_back(PendingBackendItem::Continue {
+                frame: be_frame,
+                emit,
+                disposition,
+            });
+            Ok(drain)
+        }
+        pipeline::BackendOutcome::CommitSite(nested) => {
+            pending.push_back(PendingBackendItem::CommitSite(*nested));
+            Ok(pipeline::DrainSignal::None)
+        }
+        pipeline::BackendOutcome::BypassCopyBoth => {
+            pending.push_back(PendingBackendItem::BypassCopyBoth(be_frame));
+            Ok(pipeline::DrainSignal::None)
+        }
+        pipeline::BackendOutcome::Disconnect => {
+            pending.push_back(PendingBackendItem::Disconnect);
+            Ok(pipeline::DrainSignal::None)
+        }
+    }
+}
+
 /// Processes one or more [`pipeline::CommitSiteEvent`]s against the broker before forwarding
 /// buffered frames, continuously buffering subsequent backend frames in FIFO order and watching
 /// shutdown while awaiting broker fault evaluation.
@@ -330,33 +425,18 @@ async fn handle_commit_site(
     let mut pending = VecDeque::from([PendingBackendItem::CommitSite(initial_site)]);
     let mut drained = false;
 
-    while let Some(item) = pending.pop_front() {
-        match item {
-            PendingBackendItem::Continue {
-                frame,
-                emit,
-                disposition,
-            } => {
-                apply_backend_continue(
-                    io.peer,
-                    &io.control.broker,
-                    &mut io.sockets.client.writer,
-                    &frame,
-                    emit,
-                    disposition,
-                )
-                .await?;
-            }
-            PendingBackendItem::BypassCopyBoth(frame) => {
-                io.sockets.client.writer.write_frame(&frame).await?;
-                record_pending_wire_signals(&io.control.broker, &mut pending).await;
-                return Ok((drained, Some(ExtendedFaultOutcome::BypassCopyBoth)));
-            }
-            PendingBackendItem::Disconnect => {
-                record_pending_wire_signals(&io.control.broker, &mut pending).await;
-                return Ok((drained, Some(ExtendedFaultOutcome::Disconnect)));
-            }
-            PendingBackendItem::CommitSite(event) => {
+    while let Some(step) = drain_next_pending_item(
+        Some(io.peer),
+        io.control,
+        &mut io.sockets.client.writer,
+        &mut pending,
+    )
+    .await?
+    {
+        match step {
+            PendingItemStep::Continued => {}
+            PendingItemStep::Early(outcome) => return Ok((drained, Some(outcome))),
+            PendingItemStep::CommitSite(event) => {
                 let action = match wait_for_commit_eval(
                     io,
                     event.site(),
@@ -376,7 +456,7 @@ async fn handle_commit_site(
                 };
 
                 let resolution = apply_commit_site_action(
-                    io.peer,
+                    Some(io.peer),
                     &io.control.broker,
                     &mut io.sockets.client.writer,
                     io.pipeline,
@@ -440,32 +520,9 @@ async fn wait_for_commit_eval(
                 let Some(be_frame) = be_res? else {
                     return Ok(CommitEvalWait::Early(ExtendedFaultOutcome::BackendClosed));
                 };
-                match io.pipeline.on_backend(&be_frame)? {
-                    pipeline::BackendOutcome::Continue {
-                        emit,
-                        disposition,
-                        drain,
-                    } => {
-                        if barrier.is_satisfied(drain) {
-                            *drained = true;
-                        }
-                        // Defer forwarding and broker completion until all preceding commit
-                        // sites finish evaluating so wire order and RST semantics stay intact.
-                        pending.push_back(PendingBackendItem::Continue {
-                            frame: be_frame,
-                            emit,
-                            disposition,
-                        });
-                    }
-                    pipeline::BackendOutcome::CommitSite(nested) => {
-                        pending.push_back(PendingBackendItem::CommitSite(*nested));
-                    }
-                    pipeline::BackendOutcome::BypassCopyBoth => {
-                        pending.push_back(PendingBackendItem::BypassCopyBoth(be_frame));
-                    }
-                    pipeline::BackendOutcome::Disconnect => {
-                        pending.push_back(PendingBackendItem::Disconnect);
-                    }
+                let signal = push_buffered_backend_frame(io.pipeline, be_frame, pending)?;
+                if barrier.is_satisfied(signal) {
+                    *drained = true;
                 }
             }
             res = &mut eval_fut => {
@@ -493,7 +550,7 @@ async fn step_backend_frame_in_drain(
             drain,
         } => {
             apply_backend_continue(
-                io.peer,
+                Some(io.peer),
                 &io.control.broker,
                 &mut io.sockets.client.writer,
                 be_frame,

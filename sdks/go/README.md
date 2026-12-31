@@ -78,7 +78,7 @@ if !res.OK {
 }
 ```
 
-Use `pgsim.ReplaySidecar(...)` when you want a managed streaming sidecar instead of the one-shot `pgsim.Replay(...)` runner. Use `pgsim.Verify(ctx, traceDir, cmd, opts)` (or `pgsim.ReplayDir(t, ctx, traceDir, cmd, opts)` in Go tests) to replay a directory of `.trace` v1 files in deterministic filename order. `WithSetupSQL(...)` is also available for `StartSidecar` and `ReplaySidecar`.
+Use `pgsim.ReplaySidecar(...)` when you want a managed streaming sidecar instead of the one-shot `pgsim.Replay(...)` runner. Use `pgsim.Verify(ctx, traceDir, cmd, opts)` (or `pgsim.ReplayDir(t, ctx, traceDir, cmd, opts)` in Go tests) to replay a directory of `.trace` v1 files in deterministic filename order. `WithSetupSQL(...)` and `WithAttribution(...)` (`AttributionModeExplicit`, `AttributionModeDynamicSession`, `AttributionModeAutoAssign`) are available for `StartSidecar` and `ReplaySidecar`, and `Attribution` is supported on all runner option structs. In `dynamic_session` mode, `worker.BindTxSQL()` and `worker.BindSessionSQL()` return `SELECT set_config('application_name', 'pgsim:<id>', true|false)` helpers to bind a pooled transaction or session.
 
 Positive-int option fields (`MaxDporRuns`, `MaxSteps`, `MaxChoiceRuns`, `MaxIterations`, `YieldBudget`) are plain `int` where `0` uses the CLI default and `< 0` returns an error. Pointers (`pgsim.Ptr`) are kept only where `0` is a distinct valid value (`Seed`, `MaxPreemptions`, `MaxChoiceDepth`, `InitialSeeds`, `SweepOptions.MaxFaults`, `FuzzOptions.MaxFaults`).
 

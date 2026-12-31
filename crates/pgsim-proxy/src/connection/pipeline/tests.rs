@@ -49,7 +49,7 @@ fn send_fe(
         }
         FrontendPlan::Injectable(inj) => {
             let ownership = inj.pass_through_ownership();
-            pipe.commit_injectable(view, inj, ownership, WaitProbe::Disarmed)
+            pipe.commit_injectable(inj, ownership, WaitProbe::Disarmed)
                 .unwrap();
         }
     }
@@ -579,8 +579,7 @@ fn bolero_pipeline_arbitrary_interleaved_frames_preserve_invariants() {
                         }
                         FrontendPlan::Injectable(inj) => {
                             let ownership = inj.pass_through_ownership();
-                            let _ =
-                                pipe.commit_injectable(&view, inj, ownership, WaitProbe::Disarmed);
+                            let _ = pipe.commit_injectable(inj, ownership, WaitProbe::Disarmed);
                         }
                     }
                 } else {
@@ -641,12 +640,7 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
     let FrontendPlan::Injectable(plan1) = pipe.plan_frontend(&exec1) else {
         panic!("expected injectable Execute plan");
     };
-    let _ = pipe.commit_injectable(
-        &exec1,
-        plan1,
-        StepOwnership::BrokerGranted,
-        WaitProbe::Disarmed,
-    );
+    let _ = pipe.commit_injectable(plan1, StepOwnership::BrokerGranted, WaitProbe::Disarmed);
     let exec2 = frontend::FrontendView::Execute {
         portal: wstr("p2"),
         max_rows: 0,
@@ -654,7 +648,7 @@ fn extended_batch_error_attributes_failing_statement_fingerprint() {
     let FrontendPlan::Injectable(plan2) = pipe.plan_frontend(&exec2) else {
         panic!("expected injectable Execute plan");
     };
-    let _ = pipe.commit_injectable(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_injectable(plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
     let _ = pipe.commit_extended_sync();
 
     // Statement 1 succeeds, statement 2 fails.
@@ -708,12 +702,7 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
     let FrontendPlan::Injectable(plan1) = pipe.plan_frontend(&exec1) else {
         panic!("expected injectable Execute plan");
     };
-    let _ = pipe.commit_injectable(
-        &exec1,
-        plan1,
-        StepOwnership::BrokerGranted,
-        WaitProbe::Disarmed,
-    );
+    let _ = pipe.commit_injectable(plan1, StepOwnership::BrokerGranted, WaitProbe::Disarmed);
     let exec2 = frontend::FrontendView::Execute {
         portal: wstr("missing"),
         max_rows: 0,
@@ -721,7 +710,7 @@ fn extended_batch_error_clears_fingerprint_when_failing_statement_has_none() {
     let FrontendPlan::Injectable(plan2) = pipe.plan_frontend(&exec2) else {
         panic!("expected injectable Execute plan");
     };
-    let _ = pipe.commit_injectable(&exec2, plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
+    let _ = pipe.commit_injectable(plan2, StepOwnership::Ungranted, WaitProbe::Disarmed);
     let _ = pipe.commit_extended_sync();
 
     let _ = pipe.on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"SELECT 1\0"));
@@ -845,11 +834,10 @@ fn pipeline_keeps_invariants_across_function_call_round_trip() {
     const PROBE_DELAY: Duration = Duration::from_millis(10);
 
     let plan = pipe.plan_frontend(&fc);
-    let FrontendPlan::Injectable(inj @ InjectablePlan::FunctionCall) = plan else {
+    let FrontendPlan::Injectable(inj @ InjectablePlan::FunctionCall { .. }) = plan else {
         panic!("expected InjectablePlan::FunctionCall");
     };
     pipe.commit_injectable(
-        &fc,
         inj,
         StepOwnership::BrokerGranted,
         WaitProbe::Armed {
@@ -1246,11 +1234,10 @@ fn function_call_preserves_unnamed_portal_handles_error_pipelines_and_rejects_un
     let FrontendPlan::Injectable(inj) = plan else {
         panic!("expected InjectablePlan::FunctionCall");
     };
-    let err =
-        match pipe.commit_injectable(&fc, inj, StepOwnership::BrokerGranted, WaitProbe::Disarmed) {
-            Ok(_) => panic!("expected FunctionCall rejection during unsynced extended batch"),
-            Err(err) => err,
-        };
+    let err = match pipe.commit_injectable(inj, StepOwnership::BrokerGranted, WaitProbe::Disarmed) {
+        Ok(_) => panic!("expected FunctionCall rejection during unsynced extended batch"),
+        Err(err) => err,
+    };
     assert!(matches!(
         err,
         error::ProxyError::Wire(pgwire_core::error::WireError::InvalidProtocolState {
@@ -1315,4 +1302,77 @@ fn function_call_preserves_unnamed_portal_handles_error_pipelines_and_rejects_un
         .unwrap();
     assert!(pipe.catalog.portals.get("").is_some());
     assert_eq!(pipe.units.len(), 0);
+}
+
+#[test]
+fn parameter_status_application_name_defers_rebind_until_idle() {
+    let mut pipe = ready_pipeline(limits::FrameLimits::default());
+
+    // Start a simple query so the pipeline is not idle when ParameterStatus arrives.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("SELECT set_config('application_name', 'pgsim:7', true)"),
+        },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(
+            backend::BE_PARAMETER_STATUS,
+            b"application_name\0pgsim:7\0",
+        ))
+        .unwrap();
+    assert_eq!(
+        pipe.take_pending_binding_if_idle(),
+        PendingAppNameBinding::Unchanged,
+        "must not expose rebind while a unit is in flight"
+    );
+
+    // Non-application_name ParameterStatus must not clobber the pending binding.
+    let _ = pipe
+        .on_backend(&raw_frame(
+            backend::BE_PARAMETER_STATUS,
+            b"client_encoding\0UTF8\0",
+        ))
+        .unwrap();
+
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"SELECT 1\0"))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"T"))
+        .unwrap();
+    assert_eq!(
+        pipe.take_pending_binding_if_idle(),
+        PendingAppNameBinding::Rebind(broker::ConnectionBinding::Bound(pgsim_core::ids::WorkerId(
+            7
+        )))
+    );
+    assert_eq!(
+        pipe.take_pending_binding_if_idle(),
+        PendingAppNameBinding::Unchanged
+    );
+
+    // Non-pgsim application_name resets back to Unbound only after COMMIT drains.
+    send_fe(
+        &mut pipe,
+        &frontend::FrontendView::Query {
+            sql: wstr("COMMIT"),
+        },
+    );
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_COMMAND_COMPLETE, b"COMMIT\0"))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(
+            backend::BE_PARAMETER_STATUS,
+            b"application_name\0\0",
+        ))
+        .unwrap();
+    let _ = pipe
+        .on_backend(&raw_frame(backend::BE_READY_FOR_QUERY, b"I"))
+        .unwrap();
+    assert_eq!(
+        pipe.take_pending_binding_if_idle(),
+        PendingAppNameBinding::Rebind(broker::ConnectionBinding::Unbound)
+    );
 }

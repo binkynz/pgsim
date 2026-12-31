@@ -24,6 +24,7 @@ Standalone `pgsim` CLI binary that lets any language harness (Rust, Python, Type
 - Errors emit `{"schema_version": 1, "command": "...", "outcome": "error", "error": {"code": "...", "message": "..."}}`.
 - Wire enums use `snake_case`, trace events are tagged by `"type"`, command buckets by `"kind"`, diffs by `"status"`, event divergences by `"kind"`, choice domains by `"domain_len"`, fault site indices by `"site_index"`, and SQL fingerprints as 16-char lowercase hex.
 - `--upstream` falls back to `DATABASE_URL` on all commands that accept it.
+- `--attribution explicit|dynamic_session|auto_assign` (default `explicit`) selects how the proxy attributes connections to logical workers across `proxy`, `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz`. `pgsim-control` connections always pass through unmanaged.
 - `--setup-sql` runs **once** on the control connection before `--reset-sql` and before listeners start; `--reset-sql` runs before every iteration (or before listeners start in sidecar mode).
 - Exit codes: `0` success/identical/healthy, `1` domain failure, `2` usage/input/trace-parse error, `3` runtime/infrastructure error or strict replay divergence, `130` `SIGINT`, `143` `SIGTERM`.
 

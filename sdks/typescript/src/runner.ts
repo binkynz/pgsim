@@ -43,6 +43,7 @@ import type {
 import type { NonEmptyCommand } from "./types.ts";
 
 export type {
+  AttributionMode,
   ChoiceDecision,
   EvolutionInput,
   ExploreDivergence,

@@ -3,7 +3,6 @@
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 use clap::Args;
-use pgsim::core::trace;
 
 use crate::{error, output, trace_io};
 
@@ -25,10 +24,8 @@ impl DiffCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let left_raw = trace_io::read(&self.left_path)?;
-        let right_raw = trace_io::read(&self.right_path)?;
-        let left = trace::Trace::from_json(&left_raw)?;
-        let right = trace::Trace::from_json(&right_raw)?;
+        let left = trace_io::read_and_parse(&self.left_path)?;
+        let right = trace_io::read_and_parse(&self.right_path)?;
         let diff = left.diff(&right);
         let identical = diff.is_identical();
         let outcome = if identical { "identical" } else { "different" };

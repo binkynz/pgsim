@@ -6,6 +6,50 @@ use pgsim_core::ids;
 use pgwire_core::cancel;
 use thiserror::Error;
 
+/// Focused error type for Control RPC NDJSON framing, timeouts, version negotiation, and JSON
+/// codec failures.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RpcError {
+    /// Attempted to send on a client whose connection has already been closed or poisoned.
+    #[error("control RPC client is closed")]
+    ClientClosed,
+    /// An NDJSON request or response line exceeded [`crate::rpc::MAX_RPC_LINE_BYTES`].
+    #[error("{kind} line exceeds {limit} bytes")]
+    LineTooLong {
+        /// Whether the oversized line was a `"request"` or `"response"`.
+        kind: &'static str,
+        /// Configured byte limit.
+        limit: usize,
+    },
+    /// An NDJSON request or response line contained invalid UTF-8.
+    #[error("invalid UTF-8 {kind} line: {source}")]
+    InvalidUtf8 {
+        /// Whether the malformed line was a `"request"` or `"response"`.
+        kind: &'static str,
+        /// Underlying UTF-8 decoding error.
+        #[source]
+        source: std::string::FromUtf8Error,
+    },
+    /// An RPC read, write, or flush operation exceeded the per-message timeout.
+    #[error("control RPC {op} timed out")]
+    Timeout {
+        /// Static operation label (for example `"request read"`, `"write"`, or `"flush"`).
+        op: &'static str,
+    },
+    /// Client requested a Control RPC protocol version unsupported by this proxy.
+    #[error("unsupported control RPC protocol_version {got} (expected {expected})")]
+    UnsupportedVersion {
+        /// Protocol version supplied by the client.
+        got: u32,
+        /// Protocol version supported by this proxy.
+        expected: u32,
+    },
+    /// Serializing or deserializing a Control RPC JSON message failed.
+    #[error("control RPC JSON codec error: {0}")]
+    Codec(#[from] serde_json::Error),
+}
+
 /// Errors returned by `pgsim-proxy` operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -33,9 +77,9 @@ pub enum ProxyError {
         /// Static explanation of the parse error.
         reason: &'static str,
     },
-    /// Control RPC framing or JSON codec failure.
-    #[error("control RPC error: {0}")]
-    RpcProtocol(String),
+    /// Control RPC framing, timeout, version, or JSON codec failure.
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
     /// The broker event loop closed before processing a request.
     #[error("simulation broker closed")]
     BrokerClosed,
@@ -108,6 +152,18 @@ pub enum ProxyError {
         /// Static description of the session boundary failure.
         detail: &'static str,
     },
+    /// Auto-assign attribution exhausted all available `u32` worker identifiers.
+    #[error("auto-assign worker ID space exhausted starting from {first_worker}")]
+    WorkerIdExhausted {
+        /// Configured starting worker ID for auto-assignment.
+        first_worker: ids::WorkerId,
+    },
+    /// A dynamic connection attempted to rebind while still holding an active step token.
+    #[error("cannot rebind connection {conn} while it holds an active step token")]
+    RebindWhileActive {
+        /// Connection attempting the unsafe rebind.
+        conn: ids::ConnectionId,
+    },
     /// A fault injector returned an action incompatible with the current wire site.
     #[error("unexpected fault action `{action}` at {site}")]
     UnexpectedFaultAction {
@@ -154,7 +210,23 @@ impl ProxyError {
                 url: url.clone(),
                 reason,
             },
-            Self::RpcProtocol(msg) => Self::RpcProtocol(msg.clone()),
+            Self::Rpc(RpcError::ClientClosed) => Self::Rpc(RpcError::ClientClosed),
+            Self::Rpc(RpcError::LineTooLong { kind, limit }) => Self::Rpc(RpcError::LineTooLong {
+                kind,
+                limit: *limit,
+            }),
+            Self::Rpc(RpcError::InvalidUtf8 { kind, source }) => Self::Rpc(RpcError::InvalidUtf8 {
+                kind,
+                source: source.clone(),
+            }),
+            Self::Rpc(RpcError::Timeout { op }) => Self::Rpc(RpcError::Timeout { op }),
+            Self::Rpc(RpcError::UnsupportedVersion { got, expected }) => {
+                Self::Rpc(RpcError::UnsupportedVersion {
+                    got: *got,
+                    expected: *expected,
+                })
+            }
+            Self::Rpc(RpcError::Codec(_)) => Self::Shared(Arc::clone(fatal)),
             Self::UnsupportedLockType { locktype } => Self::UnsupportedLockType {
                 locktype: locktype.clone(),
             },
@@ -164,6 +236,10 @@ impl ProxyError {
                 mode: mode.clone(),
             },
             Self::SessionClosed { detail } => Self::SessionClosed { detail },
+            Self::WorkerIdExhausted { first_worker } => Self::WorkerIdExhausted {
+                first_worker: *first_worker,
+            },
+            Self::RebindWhileActive { conn } => Self::RebindWhileActive { conn: *conn },
             Self::UnexpectedFaultAction { site, action } => Self::UnexpectedFaultAction {
                 site,
                 action: action.clone(),

@@ -2,7 +2,7 @@
 
 use std::{
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
 };
 
 use pgsim_core::{choice, error as core_error, fault, ids, policy, shrink as core_shrink, trace};
@@ -60,14 +60,7 @@ impl<'a> ScenarioShrink<'a> {
         super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self.worker_errors;
-        let invariant = Arc::new(invariant);
-        let eval_fallible = move |outcome: sim::SimOutcome| {
-            let upstream = upstream.clone();
-            let invariant = Arc::clone(&invariant);
-            async move { check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await }
-        };
+        let evaluator = self.scenario.check_evaluator(self.worker_errors, invariant);
 
         let shrink_ctx = super::ShrinkContext {
             lock_observation: self.scenario.config.proxy.lock_observation,
@@ -76,7 +69,10 @@ impl<'a> ScenarioShrink<'a> {
             estimated_steps: ids::EstimatedSteps::DEFAULT,
         };
 
-        shrink_with_lock_observation(self.scenario, self.recorded, shrink_ctx, eval_fallible).await
+        shrink_with_lock_observation(self.scenario, self.recorded, shrink_ctx, |outcome| {
+            evaluator.eval_owned(outcome)
+        })
+        .await
     }
 }
 
@@ -96,7 +92,7 @@ where
     let seed = recorded.seed();
     let schedule_mode = core_shrink::ShrinkScheduleMode::from_trace(recorded);
 
-    if recorded.mode() == policy::ExplorationMode::BoundedExhaustive {
+    if recorded.requires_relation_lock_observation() {
         shrink_ctx.lock_observation = proxy_config::LockObservationMode::WaitAndRelationLocks;
     }
 
@@ -152,11 +148,7 @@ where
     ) {
         let report = core_shrink::ShrinkReport::not_reproduced(initial, 1);
 
-        return Ok(shrink::ShrinkOutcome::new(
-            shrink::ReproductionStatus::NotReproduced,
-            report,
-            None,
-        ));
+        return Ok(shrink::ShrinkOutcome::not_reproduced(report));
     }
 
     let best_trace: Mutex<Option<(usize, trace::Trace)>> = Mutex::new(None);
@@ -198,11 +190,7 @@ where
         .take()
         .map(|(_, recorded_trace)| recorded_trace);
 
-    Ok(shrink::ShrinkOutcome::new(
-        shrink::ReproductionStatus::Reproduced,
-        report,
-        trace,
-    ))
+    Ok(shrink::ShrinkOutcome::reproduced_outcome(report, trace))
 }
 
 fn build_shrink_policy_and_plan(

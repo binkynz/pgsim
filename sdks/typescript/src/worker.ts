@@ -114,6 +114,22 @@ export class Worker {
     return workerApplicationName(this.id);
   }
 
+  /**
+   * SQL statement binding the current transaction's `application_name` to this worker
+   * (`is_local = true`).
+   */
+  bindTxSql(): string {
+    return `SELECT set_config('application_name', '${this.applicationName}', true)`;
+  }
+
+  /**
+   * SQL statement binding the current session's `application_name` to this worker
+   * (`is_local = false`).
+   */
+  bindSessionSql(): string {
+    return `SELECT set_config('application_name', '${this.applicationName}', false)`;
+  }
+
   get url(): string {
     if (this.proxyEndpoint === undefined) {
       throw new ParseError("Worker has no proxy endpoint configured", "proxyEndpoint");

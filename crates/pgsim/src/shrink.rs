@@ -27,76 +27,109 @@ impl ReproductionStatus {
 }
 
 /// Result returned by [`crate::scenario::Scenario::shrink`] and `auto_shrink()`, pairing the
-/// reproduction verdict, delta-debugging report, and trace of the smallest reproducing candidate.
+/// reproduction verdict, delta-debugging report, and optional trace of the smallest reproducing
+/// candidate so [`Self::NotReproduced`] cannot carry a reproducing trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ShrinkOutcome {
-    /// Whether the initial failing candidate reproduced during verification.
-    pub reproduction: ReproductionStatus,
-    /// Four-stage delta-debugging minimization report (unminimized when `reproduction` is
-    /// [`ReproductionStatus::NotReproduced`]).
-    pub report: shrink::ShrinkReport,
-    /// Validated redacted trace captured for the smallest candidate that reproduced failure during
-    /// shrinking, if at least one candidate reproduced failure.
-    pub trace: Option<trace::Trace>,
+pub enum ShrinkOutcome {
+    /// The initial candidate reproduced the target failure and delta debugging completed.
+    Reproduced {
+        /// Four-stage delta-debugging minimization report.
+        report: shrink::ShrinkReport,
+        /// Validated redacted trace captured for the smallest candidate that reproduced failure
+        /// during shrinking, if at least one candidate reproduced failure.
+        trace: Option<trace::Trace>,
+    },
+    /// The initial candidate passed, diverged, or failed for an unrelated reason; delta debugging
+    /// was skipped after the initial verification evaluation.
+    NotReproduced {
+        /// Unminimized delta-debugging report capturing the initial evaluation count.
+        report: shrink::ShrinkReport,
+    },
 }
 
 impl ShrinkOutcome {
-    /// Creates a [`ShrinkOutcome`] from a reproduction status, minimization report, and optional
-    /// reproducing trace.
+    /// Creates a [`ShrinkOutcome::Reproduced`] from a minimization report and optional trace.
     #[must_use]
-    pub const fn new(
-        reproduction: ReproductionStatus,
+    pub const fn reproduced_outcome(
         report: shrink::ShrinkReport,
         trace: Option<trace::Trace>,
     ) -> Self {
-        Self {
-            reproduction,
-            report,
-            trace,
+        Self::Reproduced { report, trace }
+    }
+
+    /// Creates a [`ShrinkOutcome::NotReproduced`] from an unminimized report.
+    #[must_use]
+    pub const fn not_reproduced(report: shrink::ShrinkReport) -> Self {
+        Self::NotReproduced { report }
+    }
+
+    /// Returns the underlying delta-debugging report.
+    #[must_use]
+    pub const fn report(&self) -> &shrink::ShrinkReport {
+        match self {
+            Self::Reproduced { report, .. } | Self::NotReproduced { report } => report,
         }
     }
 
     /// Returns whether the initial candidate reproduced the target failure.
     #[must_use]
     pub const fn reproduction(&self) -> ReproductionStatus {
-        self.reproduction
+        match self {
+            Self::Reproduced { .. } => ReproductionStatus::Reproduced,
+            Self::NotReproduced { .. } => ReproductionStatus::NotReproduced,
+        }
     }
 
     /// Returns `true` when the initial candidate reproduced the target failure.
     #[must_use]
     pub const fn reproduced(&self) -> bool {
-        self.reproduction.is_reproduced()
+        matches!(self, Self::Reproduced { .. })
     }
 
     /// Returns the size of the initial candidate before shrinking.
     #[must_use]
     pub const fn initial_size(&self) -> usize {
-        self.report.initial_size
+        self.report().initial_size
     }
 
     /// Returns the size of the minimized candidate after shrinking.
     #[must_use]
     pub const fn final_size(&self) -> usize {
-        self.report.final_size
+        self.report().final_size
     }
 
     /// Returns the total number of oracle evaluations executed during shrinking.
     #[must_use]
     pub const fn evaluations(&self) -> usize {
-        self.report.evaluations
+        self.report().evaluations
     }
 
     /// Returns the minimized causally valid candidate.
     #[must_use]
     pub const fn minimal(&self) -> &shrink::ShrinkCandidate {
-        &self.report.minimal
+        &self.report().minimal
     }
 
     /// Returns the trace captured for the smallest reproducing candidate, if available.
     #[must_use]
     pub const fn trace(&self) -> Option<&trace::Trace> {
-        self.trace.as_ref()
+        match self {
+            Self::Reproduced { trace, .. } => trace.as_ref(),
+            Self::NotReproduced { .. } => None,
+        }
+    }
+
+    /// Returns the minimized trace only when shrinking reproduced the failure and strictly reduced
+    /// candidate size.
+    #[must_use]
+    pub const fn minimized_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::Reproduced { report, trace } if report.final_size < report.initial_size => {
+                trace.as_ref()
+            }
+            Self::Reproduced { .. } | Self::NotReproduced { .. } => None,
+        }
     }
 }
 

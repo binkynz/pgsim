@@ -24,6 +24,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use connections::ConnectionBinding;
 pub use handle::BrokerHandle;
 
 /// Internal command channel bound between connections/RPC clients and the broker loop.
@@ -317,8 +318,8 @@ where
         let handle = BrokerHandle::new(cmd_tx, shutdown_tx.clone(), shutdown_rx);
         let executor = effects::ControlExecutor::new(
             control,
-            config.proxy.teardown_timeout,
-            config.proxy.teardown_poll_interval,
+            config.proxy.timings.teardown_timeout,
+            config.proxy.timings.teardown_poll_interval,
         );
         let state =
             state::BrokerState::new(config, coordinator, fault_injector, shutdown_tx.clone());

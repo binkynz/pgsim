@@ -1,11 +1,11 @@
 //! Bounded exhaustive exploration builder for [`super::Scenario`].
 
-use std::{future::Future, num::NonZeroUsize, path::PathBuf, sync::Arc};
+use std::{future::Future, num::NonZeroUsize, path::PathBuf};
 
 use pgsim_core::{choice, ids};
 use pgsim_proxy::config as proxy_config;
 
-use crate::{check, error, explore, sim};
+use crate::{check, error, explore};
 
 /// Builder configuring bounded exhaustive exploration for a [`super::Scenario`].
 ///
@@ -117,14 +117,9 @@ impl<'a> ScenarioExplore<'a> {
     {
         self.scenario.run_setup_sql_once().await?;
 
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self.run.worker_errors;
-        let invariant = Arc::new(invariant);
-        let eval_fallible = move |outcome: sim::SimOutcome| {
-            let upstream = upstream.clone();
-            let invariant = Arc::clone(&invariant);
-            async move { check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await }
-        };
+        let evaluator = self
+            .scenario
+            .check_evaluator(self.run.worker_errors, invariant);
 
         let runner = explore::BoundedExhaustiveRunner::new(self.config);
         let mut outcome = runner
@@ -142,7 +137,7 @@ impl<'a> ScenarioExplore<'a> {
 
                     async move { builder.run_with_policy().await.into_dpor_outcome() }
                 },
-                |outcome| eval_fallible(outcome.clone()),
+                |outcome| evaluator.eval_ref(outcome),
             )
             .await?;
 
@@ -157,7 +152,7 @@ impl<'a> ScenarioExplore<'a> {
             shrink_ctx,
             &self.run,
             outcome.failing_trace(),
-            &eval_fallible,
+            &evaluator,
         )
         .await?;
 

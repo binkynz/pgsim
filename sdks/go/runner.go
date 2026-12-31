@@ -227,6 +227,16 @@ func appendReplayPolicyArgs(subcommand string, args []string, divergence Diverge
 	return args, nil
 }
 
+func appendAttributionArg(subcommand string, args []string, mode AttributionMode) ([]string, error) {
+	if mode == "" {
+		return args, nil
+	}
+	if !mode.Valid() {
+		return nil, fmt.Errorf("pgsim %s: invalid attribution mode %q: expected %q, %q, or %q", subcommand, mode, AttributionModeExplicit, AttributionModeDynamicSession, AttributionModeAutoAssign)
+	}
+	return append(args, "--attribution", mode.String()), nil
+}
+
 func validateFaultKinds(subcommand string, kinds []FaultKind) error {
 	for _, kind := range kinds {
 		if !kind.Valid() {
@@ -275,6 +285,10 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 	}
 	if opts.Divergence != "" {
 		args = append(args, "--divergence", opts.Divergence.String())
+	}
+	args, err = appendAttributionArg("explore", args, opts.Attribution)
+	if err != nil {
+		return nil, err
 	}
 	if opts.AutoShrink {
 		args = append(args, "--auto-shrink")
@@ -328,6 +342,10 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 	}
 	if opts.FaultPolicy != "" {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())
+	}
+	args, err = appendAttributionArg("sweep", args, opts.Attribution)
+	if err != nil {
+		return nil, err
 	}
 	if opts.MaxFaults != nil {
 		args = append(args, "--max-faults", strconv.Itoa(*opts.MaxFaults))
@@ -396,6 +414,10 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if opts.FaultPolicy != "" {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())
 	}
+	args, err = appendAttributionArg("fuzz", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
@@ -437,6 +459,10 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	if opts.FaultPolicy != "" {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())
 	}
+	args, err = appendAttributionArg("shrink", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
 	return appendCommonRunnerArgs(args, common), nil
 }
 
@@ -451,6 +477,10 @@ func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]
 
 	args := []string{"replay", normalizeTracePathArg(tracePath), "--upstream", common.upstream.String()}
 	args, err = appendReplayPolicyArgs("replay", args, opts.Divergence, opts.FaultPolicy)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendAttributionArg("replay", args, opts.Attribution)
 	if err != nil {
 		return nil, err
 	}
@@ -475,6 +505,10 @@ func buildVerifyArgs(traceDir string, command []string, opts VerifyOptions) ([]s
 		args = append(args, "--upstream", parsedUpstream.String())
 	}
 	args, err = appendReplayPolicyArgs("verify", args, opts.Divergence, opts.FaultPolicy)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendAttributionArg("verify", args, opts.Attribution)
 	if err != nil {
 		return nil, err
 	}

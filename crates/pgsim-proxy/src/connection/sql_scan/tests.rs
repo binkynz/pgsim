@@ -336,3 +336,16 @@ fn classifies_pure_tx_control_statements_strictly() {
         assert_eq!(scanned.tx_control_site(), fault::TxControlSite::Regular);
     }
 }
+
+#[test]
+fn set_session_transaction_updates_effects_and_is_pure_tx_control() {
+    let scanned = scan_sql("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+
+    assert!(scanned.is_pure_tx_control());
+    assert_eq!(
+        scanned.into_flat_effects(),
+        vec![StmtEffect::Change(IsolationChange::Transaction(
+            fault::IsolationLevel::Serializable
+        ))]
+    );
+}

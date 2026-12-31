@@ -10,11 +10,11 @@ use std::{
 };
 
 use pgsim_core::{
-    choice, coordinator, error as core_error, fault, ids, observer,
+    choice, coordinator, fault, ids, observer,
     policy::{self, pct},
     trace,
 };
-use pgsim_proxy::{broker, config as proxy_config, error as proxy_error, pg_control, runtime};
+use pgsim_proxy::{broker, config as proxy_config, pg_control, runtime};
 use pgwire_core::limits;
 use tokio::task::JoinSet;
 
@@ -197,20 +197,15 @@ impl SimRunOutput<policy::dpor::DporPolicy> {
             SimRunState::Completed { outcome, policy } => {
                 Ok(crate::explore::DporRunOutcome::Completed { outcome, policy })
             }
-            SimRunState::FailedWithPolicy {
-                error:
-                    error::SimError::Core(core_error::CoreError::SleepSetPruned)
-                    | error::SimError::Proxy(proxy_error::ProxyError::Core(
-                        core_error::CoreError::SleepSetPruned,
-                    )),
-                policy,
-            } => Ok(crate::explore::DporRunOutcome::SleepSetPruned { policy }),
+            SimRunState::FailedWithPolicy { error, policy } if error.is_sleep_set_pruned() => {
+                Ok(crate::explore::DporRunOutcome::SleepSetPruned { policy })
+            }
             SimRunState::FailedWithPolicy { error, .. }
             | SimRunState::FailedBeforeStart { error } => {
                 match error.schedule_diverged_expected() {
-                    Some(expected) => {
-                        Ok(crate::explore::DporRunOutcome::ScheduleDiverged { expected })
-                    }
+                    Some(div) => Ok(crate::explore::DporRunOutcome::ScheduleDiverged {
+                        expected: div.expected,
+                    }),
                     None => Err(error),
                 }
             }
@@ -376,14 +371,14 @@ impl<P, F> SimBuilder<P, F> {
     /// Configures the maximum wait for terminated backends to leave `pg_stat_activity`.
     #[must_use]
     pub const fn teardown_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.teardown_timeout = timeout;
+        self.config.proxy.timings.teardown_timeout = timeout;
         self
     }
 
     /// Configures the delay before querying `pg_blocking_pids()` for an active unit.
     #[must_use]
     pub const fn wait_observation_delay(mut self, delay: Duration) -> Self {
-        self.config.proxy.wait_observation_delay = delay;
+        self.config.proxy.timings.wait_observation_delay = delay;
         self
     }
 
@@ -391,7 +386,7 @@ impl<P, F> SimBuilder<P, F> {
     /// worker to arrive before emitting `ScheduleDiverged`.
     #[must_use]
     pub const fn prefix_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.prefix_arrival_timeout = timeout;
+        self.config.proxy.timings.prefix_arrival_timeout = timeout;
         self
     }
 
@@ -399,7 +394,7 @@ impl<P, F> SimBuilder<P, F> {
     /// before dispatching a non-strict step in `WaitAndRelationLocks` mode.
     #[must_use]
     pub const fn step_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.step_arrival_timeout = timeout;
+        self.config.proxy.timings.step_arrival_timeout = timeout;
         self
     }
 
@@ -422,6 +417,13 @@ impl<P, F> SimBuilder<P, F> {
     #[must_use]
     pub const fn lock_observation(mut self, mode: proxy_config::LockObservationMode) -> Self {
         self.config.proxy.lock_observation = mode;
+        self
+    }
+
+    /// Configures how `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[must_use]
+    pub const fn attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
+        self.config.proxy.attribution = mode;
         self
     }
 
@@ -544,20 +546,15 @@ where
                 };
 
                 let selected_err = match broker_err {
-                    Some(broker_err)
-                        if matches!(
-                            broker_err,
-                            proxy_error::ProxyError::Core(
-                                core_error::CoreError::SleepSetPruned
-                                    | core_error::CoreError::ScheduleDiverged { .. }
-                                    | core_error::CoreError::ChoiceDiverged { .. }
-                                    | core_error::CoreError::MaxStepsExceeded { .. }
-                            )
-                        ) =>
-                    {
-                        broker_err.into()
+                    Some(broker_err) => {
+                        let sim_err = error::SimError::from(broker_err);
+                        if sim_err.is_early_stop() {
+                            sim_err
+                        } else {
+                            err
+                        }
                     }
-                    _ => err,
+                    None => err,
                 };
 
                 return match recovered_policy {
@@ -661,6 +658,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use pgsim_core::error as core_error;
+
     use super::*;
 
     #[test]

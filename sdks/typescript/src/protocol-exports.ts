@@ -61,6 +61,7 @@ export {
   formatPostgresEndpoint,
   isWorkerActive,
   parseActiveWorkers,
+  parseAttributionMode,
   parseCheckpointLabel,
   parseChoiceDomain,
   parseExploreDivergence,
@@ -87,6 +88,7 @@ export {
 } from "./types.ts";
 export type {
   ActiveWorkers,
+  AttributionMode,
   CheckpointLabel,
   ChoiceDomain,
   HarnessEnv,

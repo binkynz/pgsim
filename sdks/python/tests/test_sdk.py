@@ -29,6 +29,7 @@ from pgsim import (  # noqa: E402
     AsyncHarness,
     AsyncProxySidecar,
     AsyncWorker,
+    AttributionMode,
     ChoiceDecision,
     ControlRpcClient,
     ControlRpcError,
@@ -65,6 +66,7 @@ from pgsim import (  # noqa: E402
 )
 from pgsim.protocol import (  # noqa: E402
     ActiveWorkers,
+    AttributionModeInput,
     CheckpointLabel,
     CheckpointRequest,
     ChoiceDomain,
@@ -2966,7 +2968,9 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim
         import pgsim.protocol as protocol_mod
 
-        self.assertEqual(len(pgsim.__all__), 38)
+        self.assertEqual(len(pgsim.__all__), 39)
+        self.assertIn("AttributionMode", pgsim.__all__)
+        self.assertIs(pgsim.AttributionMode, AttributionMode)
         self.assertIn("ExploreDivergence", pgsim.__all__)
         self.assertNotIn("encode_request_line", pgsim.__all__)
         self.assertNotIn("WorkerId", pgsim.__all__)
@@ -2980,6 +2984,8 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         self.assertIn("VerifyTraceStatus", pgsim.__all__)
         self.assertIn("encode_request_line", protocol_mod.__all__)
         self.assertIn("WorkerId", protocol_mod.__all__)
+        self.assertIn("AttributionMode", protocol_mod.__all__)
+        self.assertIn("AttributionModeInput", protocol_mod.__all__)
 
         doc = json.loads((VECTORS_DIR / "cli-envelopes.json").read_text(encoding="utf-8"))
         for ev in doc["server_events"]:
@@ -4830,6 +4836,346 @@ exit 0
             self.assertIn("'traces'", div_msg)
             self.assertIn("exit_code=3", div_msg)
             self.assertIn("02.trace (diverged): strict replay diverged at step 4", div_msg)
+
+
+class Wave2AttributionTests(unittest.TestCase):
+    def test_attribution_mode_parse_coerce_and_rejection(self) -> None:
+        self.assertEqual(AttributionMode.EXPLICIT.value, "explicit")
+        self.assertEqual(AttributionMode.DYNAMIC_SESSION.value, "dynamic_session")
+        self.assertEqual(AttributionMode.AUTO_ASSIGN.value, "auto_assign")
+
+        self.assertIs(AttributionMode.parse("explicit"), AttributionMode.EXPLICIT)
+        self.assertIs(
+            AttributionMode.parse("dynamic_session"), AttributionMode.DYNAMIC_SESSION
+        )
+        self.assertIs(AttributionMode.parse("auto_assign"), AttributionMode.AUTO_ASSIGN)
+
+        self.assertIs(
+            AttributionMode.coerce(AttributionMode.DYNAMIC_SESSION),
+            AttributionMode.DYNAMIC_SESSION,
+        )
+        self.assertIs(AttributionMode.coerce("auto_assign"), AttributionMode.AUTO_ASSIGN)
+        self.assertIsNotNone(AttributionModeInput)
+
+        for bad in (
+            "",
+            "EXPLICIT",
+            "auto-assign",
+            "dynamic-session",
+            "unknown",
+            " explicit",
+            123,
+            True,
+            False,
+            None,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    AttributionMode.parse(bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    AttributionMode.coerce(bad)  # type: ignore[arg-type]
+
+    def test_sidecar_config_and_wrappers_emit_attribution_flag(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+
+        default_cfg = SidecarConfig.create(upstream, binary="/usr/bin/pgsim")
+        self.assertIsNone(default_cfg.attribution)
+        self.assertNotIn("--attribution", default_cfg.build_command())
+
+        for mode in (
+            AttributionMode.EXPLICIT,
+            AttributionMode.DYNAMIC_SESSION,
+            AttributionMode.AUTO_ASSIGN,
+        ):
+            with self.subTest(mode=mode):
+                cfg = SidecarConfig.create(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    attribution=mode,
+                )
+                cmd = cfg.build_command()
+                idx = cmd.index("--attribution")
+                self.assertEqual(cmd[idx + 1], mode.value)
+
+                replay_cfg = SidecarConfig.create(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    replay_trace="/tmp/in.trace",
+                    attribution=mode.value,
+                )
+                rcmd = replay_cfg.build_command()
+                ridx = rcmd.index("--attribution")
+                self.assertEqual(rcmd[ridx + 1], mode.value)
+
+        with self.assertRaises(ValueError):
+            SidecarConfig.create(
+                upstream,
+                binary="/usr/bin/pgsim",
+                attribution="auto-assign",  # type: ignore[arg-type]
+            )
+
+        with self.assertRaises(ValueError):
+            ProxySidecar(
+                upstream,
+                binary="/usr/bin/pgsim",
+                attribution="invalid",  # type: ignore[arg-type]
+            )
+
+        sync_sc = ProxySidecar(
+            upstream,
+            binary="/usr/bin/pgsim",
+            attribution="dynamic_session",
+        )
+        self.assertIs(sync_sc.config.attribution, AttributionMode.DYNAMIC_SESSION)
+        scmd = sync_sc.config.build_command()
+        self.assertEqual(scmd[scmd.index("--attribution") + 1], "dynamic_session")
+
+        sync_replay = ProxySidecar.replay(
+            "/tmp/in.trace",
+            upstream=upstream,
+            binary="/usr/bin/pgsim",
+            attribution=AttributionMode.AUTO_ASSIGN,
+        )
+        srcmd = sync_replay.config.build_command()
+        self.assertEqual(srcmd[srcmd.index("--attribution") + 1], "auto_assign")
+
+        async def check_async_and_helpers() -> None:
+            captured_cfgs: list[SidecarConfig] = []
+
+            async def _fake_from_config(cfg: SidecarConfig) -> Any:
+                captured_cfgs.append(cfg)
+                return object()
+
+            with patch.object(AsyncProxySidecar, "from_config", _fake_from_config):
+                await AsyncProxySidecar.start(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    attribution="dynamic_session",
+                )
+                await AsyncProxySidecar.replay(
+                    "/tmp/in.trace",
+                    upstream=upstream,
+                    binary="/usr/bin/pgsim",
+                    attribution=AttributionMode.AUTO_ASSIGN,
+                )
+            self.assertEqual(len(captured_cfgs), 2)
+            self.assertIs(captured_cfgs[0].attribution, AttributionMode.DYNAMIC_SESSION)
+            self.assertIs(captured_cfgs[1].attribution, AttributionMode.AUTO_ASSIGN)
+
+            with self.assertRaises(ValueError):
+                await AsyncProxySidecar.start(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    attribution="bogus",  # type: ignore[arg-type]
+                )
+
+        asyncio.run(check_async_and_helpers())
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeSidecar:
+            def __init__(self, up: str, **kwargs: Any) -> None:
+                captured_kwargs.append({"upstream": up, **kwargs})
+
+            def __enter__(self) -> _FakeSidecar:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar):
+            with pytest_helpers.pgsim_sidecar(
+                upstream,
+                attribution=AttributionMode.DYNAMIC_SESSION,
+            ):
+                pass
+        self.assertIs(
+            captured_kwargs[-1]["attribution"], AttributionMode.DYNAMIC_SESSION
+        )
+
+        fake_pytest = types.ModuleType("pytest")
+
+        def _fake_fixture(*, scope: str = "function") -> Callable[[Any], Any]:
+            def _wrap(fn: Any) -> Any:
+                return fn
+
+            return _wrap
+
+        fake_pytest.fixture = _fake_fixture  # type: ignore[attr-defined]
+        with (
+            patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar),
+            patch.object(
+                pytest_helpers.importlib, "import_module", return_value=fake_pytest
+            ),
+        ):
+            fixture_fn = pytest_helpers.make_sidecar_fixture(
+                upstream,
+                attribution="auto_assign",
+            )
+            gen = fixture_fn()
+            next(gen)
+            with self.assertRaises(StopIteration):
+                next(gen)
+        self.assertEqual(captured_kwargs[-1]["attribution"], "auto_assign")
+
+    def test_all_runners_emit_and_validate_attribution(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        envelopes: dict[str, dict[str, Any]] = {
+            "explore": {
+                "schema_version": 1,
+                "command": "explore",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "choices": [],
+                    "observed_site_count": 0,
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "sweep": {
+                "schema_version": 1,
+                "command": "sweep",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "faults_tested": 0,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "fuzz": {
+                "schema_version": 1,
+                "command": "fuzz",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "runs_attempted": 1,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "shrink": {
+                "schema_version": 1,
+                "command": "shrink",
+                "outcome": "reproduced",
+                "duration_ms": 1,
+                "data": {
+                    "initial_size": 1,
+                    "final_size": 1,
+                    "evaluations": 1,
+                    "workers": [],
+                    "faults": [],
+                    "preemptions": [],
+                    "choices": [],
+                },
+            },
+            "replay": {
+                "schema_version": 1,
+                "command": "replay",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "verify": {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "traces_replayed": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "results": [],
+                },
+            },
+        }
+
+        calls: list[tuple[str, Callable[..., Any]]] = [
+            ("explore", lambda **kw: explore(["app"], upstream=upstream, **kw)),
+            ("sweep", lambda **kw: sweep(["app"], upstream=upstream, **kw)),
+            ("fuzz", lambda **kw: fuzz(["app"], upstream=upstream, **kw)),
+            (
+                "shrink",
+                lambda **kw: shrink("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "replay",
+                lambda **kw: replay("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "verify",
+                lambda **kw: verify("/tmp/traces", ["app"], upstream=upstream, **kw),
+            ),
+        ]
+
+        for name, invoke in calls:
+            recorded: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, dict[str, Any], str]:
+                recorded.append(list(cmd))
+                return 0, envelopes[name], ""
+
+            with self.subTest(runner=name):
+                with patch("pgsim.runner._run_cli_json", side_effect=_fake_run):
+                    res_none = invoke(binary="/usr/bin/pgsim")
+                    self.assertTrue(res_none.ok)
+                    self.assertNotIn("--attribution", recorded[-1])
+
+                    res_enum = invoke(
+                        binary="/usr/bin/pgsim",
+                        attribution=AttributionMode.DYNAMIC_SESSION,
+                    )
+                    self.assertTrue(res_enum.ok)
+                    idx = recorded[-1].index("--attribution")
+                    self.assertEqual(recorded[-1][idx + 1], "dynamic_session")
+
+                    res_str = invoke(
+                        binary="/usr/bin/pgsim",
+                        attribution="auto_assign",
+                    )
+                    self.assertTrue(res_str.ok)
+                    idx = recorded[-1].index("--attribution")
+                    self.assertEqual(recorded[-1][idx + 1], "auto_assign")
+
+                    before = len(recorded)
+                    with self.assertRaises(ValueError):
+                        invoke(binary="/usr/bin/pgsim", attribution="not_a_mode")
+                    self.assertEqual(len(recorded), before)
+
+    def test_worker_and_async_worker_bind_sql(self) -> None:
+        sync_worker = Worker(7, object())  # type: ignore[arg-type]
+        self.assertEqual(
+            sync_worker.bind_tx_sql(),
+            "SELECT set_config('application_name', 'pgsim:7', true)",
+        )
+        self.assertEqual(
+            sync_worker.bind_session_sql(),
+            "SELECT set_config('application_name', 'pgsim:7', false)",
+        )
+
+        async_worker = AsyncWorker(WorkerId(42), object())  # type: ignore[arg-type]
+        self.assertEqual(
+            async_worker.bind_tx_sql(),
+            "SELECT set_config('application_name', 'pgsim:42', true)",
+        )
+        self.assertEqual(
+            async_worker.bind_session_sql(),
+            "SELECT set_config('application_name', 'pgsim:42', false)",
+        )
 
 
 if __name__ == "__main__":

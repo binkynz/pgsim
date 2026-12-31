@@ -8,7 +8,7 @@
 
 use std::{collections::VecDeque, future::Future};
 
-use pgsim_core::fault;
+use pgsim_core::{fault, ids};
 use pgwire_core::{frame, frontend};
 use tokio::{
     io::{AsyncWriteExt, copy_bidirectional},
@@ -33,25 +33,16 @@ enum LoopAction {
     Stop(ShutdownDisposition),
 }
 
-/// Controls how deferred commit boundaries are handled while waiting on a broker future.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitDrainMode {
-    /// Drain queued commit boundaries before polling the broker future (used for `request_step`).
-    DrainDeferred,
-    /// Leave nested commit boundaries queued to avoid recursive evaluation (used for `evaluate_site`).
-    DeferNested,
-}
-
-/// Outcome of polling a broker future while keeping the backend reader drained.
-enum PollStep<T> {
-    Ready(T),
-    DrainDeferred,
-    Stop(ShutdownDisposition),
-}
-
 /// Outcome of waiting for a broker future while keeping the backend reader drained.
 enum BrokerWait<T> {
     Ready(T),
+    Stop(ShutdownDisposition),
+}
+
+/// Outcome of polling `request_step` while breaking out when deferred commit boundaries arrive.
+enum StepPoll<T> {
+    Ready(T),
+    DrainDeferred,
     Stop(ShutdownDisposition),
 }
 
@@ -64,7 +55,9 @@ enum CommitEvalState {
 
 /// Single-task driver for one authenticated managed worker connection.
 pub(super) struct ManagedConnection {
-    peer: connection::PeerIdentity,
+    conn: ids::ConnectionId,
+    binding: broker::ConnectionBinding,
+    attribution: config::AttributionMode,
     timings: connection::WaitPollTimings,
     control: connection::SessionControl,
     sockets: connection::ProxySockets,
@@ -83,15 +76,26 @@ impl ManagedConnection {
         parts: handshake::AuthenticatedConnection,
     ) -> Result<Self, error::ProxyError> {
         let pipeline = pipeline::ConnectionPipeline::new(parts.session);
-        let conn = broker
-            .attach_connection(parts.worker, pipeline.backend_pid())
-            .await?;
+        let pid = pipeline.backend_pid();
+        let (conn, binding) = match parts.binding {
+            handshake::AuthenticatedBinding::Bound(worker) => {
+                let conn = broker.attach_connection(worker, pid).await?;
+                (conn, broker::ConnectionBinding::Bound(worker))
+            }
+            handshake::AuthenticatedBinding::Unbound => {
+                let conn = broker.attach_unbound(pid).await?;
+                (conn, broker::ConnectionBinding::Unbound)
+            }
+            handshake::AuthenticatedBinding::AutoAssign => {
+                let (conn, worker) = broker.attach_auto_assigned(pid).await?;
+                (conn, broker::ConnectionBinding::Bound(worker))
+            }
+        };
 
         Ok(Self {
-            peer: connection::PeerIdentity {
-                conn,
-                worker: parts.worker,
-            },
+            conn,
+            binding,
+            attribution: config.attribution,
             timings: connection::WaitPollTimings::from_config(config),
             control: connection::SessionControl::new(broker),
             sockets: parts.sockets,
@@ -102,13 +106,50 @@ impl ManagedConnection {
         })
     }
 
+    const fn bound_peer(&self) -> Option<connection::PeerIdentity> {
+        match self.binding {
+            broker::ConnectionBinding::Bound(worker) => Some(connection::PeerIdentity {
+                conn: self.conn,
+                worker,
+            }),
+            broker::ConnectionBinding::Unbound => None,
+        }
+    }
+
+    async fn apply_pending_binding(&mut self) -> Result<(), error::ProxyError> {
+        if !self.pipeline.is_idle()
+            || !self.deferred_backend.is_empty()
+            || self.eval_state != CommitEvalState::Idle
+        {
+            return Ok(());
+        }
+
+        let pending = self.pipeline.take_pending_binding_if_idle();
+        if self.attribution != config::AttributionMode::DynamicSession {
+            return Ok(());
+        }
+
+        let pipeline::PendingAppNameBinding::Rebind(target) = pending else {
+            return Ok(());
+        };
+
+        if target == self.binding {
+            return Ok(());
+        }
+
+        self.control
+            .broker
+            .rebind_connection(self.conn, target)
+            .await?;
+        self.binding = target;
+
+        Ok(())
+    }
+
     /// Runs the single-task `tokio::select!` loop until EOF, fault abort, `COPY BOTH`, or error.
     pub(super) async fn run(mut self) -> Result<(), error::ProxyError> {
-        let span = tracing::debug_span!(
-            "conn",
-            conn = %self.peer.conn,
-            worker = %self.peer.worker
-        );
+        let initial_worker = self.binding.worker().map(|w| w.0);
+        let span = tracing::debug_span!("conn", conn = %self.conn, ?initial_worker);
 
         async move {
             let disposition = self.drive_loop().await;
@@ -137,10 +178,19 @@ impl ManagedConnection {
 
             if !self.deferred_backend.is_empty() {
                 match self.drain_deferred_backend().await {
-                    Ok(LoopAction::Continue) => continue,
+                    Ok(LoopAction::Continue) => {
+                        if let Err(err) = self.apply_pending_binding().await {
+                            return ShutdownDisposition::Error(err);
+                        }
+                        continue;
+                    }
                     Ok(LoopAction::Stop(disp)) => return disp,
                     Err(err) => return ShutdownDisposition::Error(err),
                 }
+            }
+
+            if let Err(err) = self.apply_pending_binding().await {
+                return ShutdownDisposition::Error(err);
             }
 
             let probe_deadline = self.sync_probe_deadline();
@@ -153,7 +203,14 @@ impl ManagedConnection {
                 }
                 be_res = self.sockets.backend.reader.read_frame() => {
                     match be_res {
-                        Ok(Some(be_frame)) => self.handle_backend_frame(be_frame).await,
+                        Ok(Some(be_frame)) => {
+                            let res = self.handle_backend_frame(be_frame).await;
+                            if matches!(res, Ok(LoopAction::Continue)) {
+                                self.apply_pending_binding().await.map(|()| LoopAction::Continue)
+                            } else {
+                                res
+                            }
+                        }
                         Ok(None) => Ok(LoopAction::Stop(ShutdownDisposition::Clean)),
                         Err(err) => Err(err),
                     }
@@ -202,8 +259,7 @@ impl ManagedConnection {
                 self.write_frontend_outcome(outcome, frame).await
             }
             pipeline::FrontendPlan::Injectable(injectable) => {
-                self.handle_injectable_frontend(view, injectable, frame)
-                    .await
+                self.handle_injectable_frontend(injectable, frame).await
             }
         }
     }
@@ -228,20 +284,26 @@ impl ManagedConnection {
 
     async fn handle_injectable_frontend(
         &mut self,
-        view: frontend::FrontendView<'_>,
-        injectable: pipeline::InjectablePlan,
+        injectable: pipeline::InjectablePlan<'_>,
         frame: &frame::RawFrame,
     ) -> Result<LoopAction, error::ProxyError> {
+        let Some(peer) = self.bound_peer() else {
+            // Unbound connections in DynamicSession mode bypass scheduling, lock observation,
+            // and fault injection while preserving pipeline framing and ParameterStatus tracking.
+            let outcome = self.pipeline.commit_injectable(
+                injectable,
+                pipeline::StepOwnership::Ungranted,
+                pipeline::WaitProbe::Disarmed,
+            )?;
+            return self.write_frontend_outcome(outcome, frame).await;
+        };
+
         if matches!(
             injectable.batch_grant(),
             pipeline::ExtendedBatchGrant::NotHeld
         ) {
             let broker = self.control.broker.clone();
-            let step_fut = broker.request_step(
-                self.peer.conn,
-                self.peer.worker,
-                self.pipeline.backend_pid(),
-            );
+            let step_fut = broker.request_step(peer.conn, peer.worker, self.pipeline.backend_pid());
             match self.wait_for_step_with_drain(step_fut).await {
                 BrokerWait::Ready(Ok(())) => {}
                 BrokerWait::Ready(Err(error::ProxyError::BrokerClosed))
@@ -259,20 +321,16 @@ impl ManagedConnection {
         let fresh_isolation = self.pipeline.isolation_for_plan(&injectable);
         let broker = self.control.broker.clone();
         let eval_fut = broker.evaluate_site(
-            self.peer.worker,
+            peer.worker,
             fault::SiteKind::ExecutableQuery,
             injectable.sql_fingerprint(),
             fresh_isolation,
             injectable.tx_control(),
         );
         tokio::pin!(eval_fut);
-        let action = match self
-            .poll_broker_with_drain(CommitDrainMode::DeferNested, eval_fut)
-            .await
-        {
-            PollStep::Ready(res) => res?,
-            PollStep::DrainDeferred => return Ok(LoopAction::Continue),
-            PollStep::Stop(disp) => return Ok(LoopAction::Stop(disp)),
+        let action = match self.poll_broker_deferring_nested(eval_fut).await {
+            BrokerWait::Ready(res) => res?,
+            BrokerWait::Stop(disp) => return Ok(LoopAction::Stop(disp)),
         };
 
         // Drain any prior commit sites and buffered frames captured during evaluate_site before
@@ -289,7 +347,7 @@ impl ManagedConnection {
                 let wait_probe = self.wait_probe();
                 let outcome = self
                     .pipeline
-                    .commit_injectable(&view, injectable, ownership, wait_probe)?;
+                    .commit_injectable(injectable, ownership, wait_probe)?;
                 self.write_frontend_outcome(outcome, frame).await
             }
             fault::FaultAction::InjectSqlState(sqlstate_fault) => {
@@ -333,8 +391,13 @@ impl ManagedConnection {
                 Ok(LoopAction::Continue)
             }
             pipeline::UnitKind::Extended => {
+                let Some(peer) = self.bound_peer() else {
+                    return Err(error::ProxyError::SessionClosed {
+                        detail: "cannot inject extended SQLSTATE fault on unbound connection",
+                    });
+                };
                 let mut io = faults::ExtendedFaultIo {
-                    peer: self.peer,
+                    peer,
                     control: &mut self.control,
                     sockets: &mut self.sockets,
                     pipeline: &mut self.pipeline,
@@ -366,31 +429,57 @@ impl ManagedConnection {
                 }
             }
 
-            match self
-                .poll_broker_with_drain(CommitDrainMode::DrainDeferred, fut.as_mut())
-                .await
-            {
-                PollStep::Ready(val) => return BrokerWait::Ready(val),
-                PollStep::DrainDeferred => {}
-                PollStep::Stop(disp) => return BrokerWait::Stop(disp),
+            match self.poll_broker_until_deferred(fut.as_mut()).await {
+                StepPoll::Ready(val) => return BrokerWait::Ready(val),
+                StepPoll::DrainDeferred => {}
+                StepPoll::Stop(disp) => return BrokerWait::Stop(disp),
             }
         }
     }
 
-    /// Single shared `tokio::select!` loop polling a broker future while continuously draining
-    /// `sockets.backend.reader` and lock-wait probes.
-    async fn poll_broker_with_drain<F, T>(
+    /// Polls a broker fault-evaluation future while buffering nested commit boundaries without
+    /// breaking out early, making `DrainDeferred` unrepresentable at call sites.
+    async fn poll_broker_deferring_nested<F, T>(
         &mut self,
-        mode: CommitDrainMode,
         mut fut: std::pin::Pin<&mut F>,
-    ) -> PollStep<T>
+    ) -> BrokerWait<T>
     where
         F: Future<Output = T>,
     {
         if self.control.is_stopping() {
-            return PollStep::Stop(ShutdownDisposition::Clean);
+            return BrokerWait::Stop(ShutdownDisposition::Clean);
         }
 
+        loop {
+            match self.poll_broker_step(fut.as_mut(), false).await {
+                StepPoll::Ready(val) => return BrokerWait::Ready(val),
+                StepPoll::DrainDeferred => {}
+                StepPoll::Stop(disp) => return BrokerWait::Stop(disp),
+            }
+        }
+    }
+
+    /// Polls `request_step` while returning [`StepPoll::DrainDeferred`] as soon as a deferred
+    /// commit boundary enters `self.deferred_backend`.
+    async fn poll_broker_until_deferred<F, T>(&mut self, fut: std::pin::Pin<&mut F>) -> StepPoll<T>
+    where
+        F: Future<Output = T>,
+    {
+        if self.control.is_stopping() {
+            return StepPoll::Stop(ShutdownDisposition::Clean);
+        }
+
+        self.poll_broker_step(fut, true).await
+    }
+
+    async fn poll_broker_step<F, T>(
+        &mut self,
+        mut fut: std::pin::Pin<&mut F>,
+        break_on_deferred: bool,
+    ) -> StepPoll<T>
+    where
+        F: Future<Output = T>,
+    {
         loop {
             let probe_deadline = self.sync_probe_deadline();
 
@@ -398,24 +487,22 @@ impl ManagedConnection {
                 biased;
 
                 () = self.control.wait_shutdown() => {
-                    return PollStep::Stop(ShutdownDisposition::Clean);
+                    return StepPoll::Stop(ShutdownDisposition::Clean);
                 }
                 be_res = self.sockets.backend.reader.read_frame() => {
                     let frame = match be_res {
                         Ok(Some(f)) => f,
-                        Ok(None) => return PollStep::Stop(ShutdownDisposition::Clean),
-                        Err(err) => return PollStep::Stop(ShutdownDisposition::Error(err)),
+                        Ok(None) => return StepPoll::Stop(ShutdownDisposition::Clean),
+                        Err(err) => return StepPoll::Stop(ShutdownDisposition::Error(err)),
                     };
                     match self.handle_backend_frame(frame).await {
                         Ok(LoopAction::Continue) => {
-                            if matches!(mode, CommitDrainMode::DrainDeferred)
-                                && !self.deferred_backend.is_empty()
-                            {
-                                return PollStep::DrainDeferred;
+                            if break_on_deferred && !self.deferred_backend.is_empty() {
+                                return StepPoll::DrainDeferred;
                             }
                         }
-                        Ok(LoopAction::Stop(disp)) => return PollStep::Stop(disp),
-                        Err(err) => return PollStep::Stop(ShutdownDisposition::Error(err)),
+                        Ok(LoopAction::Stop(disp)) => return StepPoll::Stop(disp),
+                        Err(err) => return StepPoll::Stop(ShutdownDisposition::Error(err)),
                     }
                 }
                 () = sleep_until(probe_deadline.unwrap_or_else(Instant::now)), if probe_deadline.is_some() => {
@@ -423,7 +510,7 @@ impl ManagedConnection {
                     self.poll_lock_wait().await;
                 }
                 val = &mut fut => {
-                    return PollStep::Ready(val);
+                    return StepPoll::Ready(val);
                 }
             }
         }
@@ -451,7 +538,7 @@ impl ManagedConnection {
                 }
 
                 faults::apply_backend_continue(
-                    self.peer,
+                    self.bound_peer(),
                     &self.control.broker,
                     &mut self.sockets.client.writer,
                     &frame,
@@ -489,44 +576,25 @@ impl ManagedConnection {
     }
 
     async fn drain_deferred_backend(&mut self) -> Result<LoopAction, error::ProxyError> {
-        while let Some(item) = self.deferred_backend.pop_front() {
-            match item {
-                faults::PendingBackendItem::Continue {
-                    frame,
-                    emit,
-                    disposition,
-                } => {
-                    faults::apply_backend_continue(
-                        self.peer,
-                        &self.control.broker,
-                        &mut self.sockets.client.writer,
-                        &frame,
-                        emit,
-                        disposition,
-                    )
-                    .await?;
-                }
-                faults::PendingBackendItem::CommitSite(site) => {
+        let peer = self.bound_peer();
+
+        while let Some(step) = faults::drain_next_pending_item(
+            peer,
+            &self.control,
+            &mut self.sockets.client.writer,
+            &mut self.deferred_backend,
+        )
+        .await?
+        {
+            match step {
+                faults::PendingItemStep::Continued => {}
+                faults::PendingItemStep::CommitSite(site) => {
                     if let LoopAction::Stop(disp) = self.resolve_commit_site(site).await? {
                         return Ok(LoopAction::Stop(disp));
                     }
                 }
-                faults::PendingBackendItem::BypassCopyBoth(frame) => {
-                    self.sockets.client.writer.write_frame(&frame).await?;
-                    faults::record_pending_wire_signals(
-                        &self.control.broker,
-                        &mut self.deferred_backend,
-                    )
-                    .await;
-                    return Ok(LoopAction::Stop(ShutdownDisposition::BypassCopyBoth));
-                }
-                faults::PendingBackendItem::Disconnect => {
-                    faults::record_pending_wire_signals(
-                        &self.control.broker,
-                        &mut self.deferred_backend,
-                    )
-                    .await;
-                    return Ok(LoopAction::Stop(ShutdownDisposition::Clean));
+                faults::PendingItemStep::Early(outcome) => {
+                    return Ok(map_fault_outcome(outcome));
                 }
             }
         }
@@ -538,10 +606,33 @@ impl ManagedConnection {
         &mut self,
         event: pipeline::CommitSiteEvent,
     ) -> Result<LoopAction, error::ProxyError> {
+        let Some(peer) = self.bound_peer() else {
+            // Unbound connections never evaluate fault rules or inject commit faults.
+            let resolution = faults::apply_commit_site_action(
+                None,
+                &self.control.broker,
+                &mut self.sockets.client.writer,
+                &mut self.pipeline,
+                event,
+                fault::FaultAction::PassThrough,
+            )
+            .await?;
+
+            return Ok(match resolution {
+                faults::CommitResolution::Continue => LoopAction::Continue,
+                faults::CommitResolution::AbortWithRst => {
+                    LoopAction::Stop(ShutdownDisposition::AbortWithRst)
+                }
+                faults::CommitResolution::Disconnect => {
+                    LoopAction::Stop(ShutdownDisposition::Clean)
+                }
+            });
+        };
+
         let site = event.site();
         let broker = self.control.broker.clone();
         let eval_fut = broker.evaluate_site(
-            self.peer.worker,
+            peer.worker,
             site.kind,
             site.sql_fingerprint,
             site.isolation,
@@ -550,15 +641,12 @@ impl ManagedConnection {
         tokio::pin!(eval_fut);
 
         self.eval_state = CommitEvalState::Evaluating;
-        let wait_outcome = self
-            .poll_broker_with_drain(CommitDrainMode::DeferNested, eval_fut)
-            .await;
+        let wait_outcome = self.poll_broker_deferring_nested(eval_fut).await;
         self.eval_state = CommitEvalState::Idle;
 
         let action = match wait_outcome {
-            PollStep::Ready(res) => res?,
-            PollStep::DrainDeferred => return Ok(LoopAction::Continue),
-            PollStep::Stop(disp) => {
+            BrokerWait::Ready(res) => res?,
+            BrokerWait::Stop(disp) => {
                 self.deferred_backend
                     .push_front(faults::PendingBackendItem::CommitSite(event));
                 return Ok(LoopAction::Stop(disp));
@@ -566,7 +654,7 @@ impl ManagedConnection {
         };
 
         let resolution = faults::apply_commit_site_action(
-            self.peer,
+            Some(peer),
             &self.control.broker,
             &mut self.sockets.client.writer,
             &mut self.pipeline,
@@ -612,6 +700,11 @@ impl ManagedConnection {
     }
 
     async fn poll_lock_wait(&mut self) {
+        let Some(peer) = self.bound_peer() else {
+            self.pipeline.disarm_probe();
+            return;
+        };
+
         let Some(pid) = self.pipeline.backend_pid() else {
             self.pipeline.disarm_probe();
             return;
@@ -620,7 +713,7 @@ impl ManagedConnection {
         match self
             .control
             .broker
-            .observe_blocked(self.peer.conn, self.peer.worker, pid)
+            .observe_blocked(peer.conn, peer.worker, pid)
             .await
         {
             Ok(
@@ -661,11 +754,7 @@ impl ManagedConnection {
         }
         .await;
 
-        let _ = self
-            .control
-            .broker
-            .detach_connection(self.peer.conn, self.peer.worker)
-            .await;
+        let _ = self.control.broker.detach_connection(self.conn).await;
 
         flush_res
     }
@@ -676,19 +765,14 @@ impl ManagedConnection {
     ) -> Result<(), error::ProxyError> {
         drop(self.sockets.backend);
 
-        let teardown_res = match self.pipeline.backend_pid() {
-            Some(pid) => {
+        let teardown_res = match (self.binding, self.pipeline.backend_pid()) {
+            (broker::ConnectionBinding::Bound(worker), Some(pid)) => {
                 self.control
                     .broker
-                    .teardown_and_terminate(self.peer.conn, self.peer.worker, pid)
+                    .teardown_and_terminate(self.conn, worker, pid)
                     .await
             }
-            None => {
-                self.control
-                    .broker
-                    .detach_connection(self.peer.conn, self.peer.worker)
-                    .await
-            }
+            _ => self.control.broker.detach_connection(self.conn).await,
         };
 
         let rst_res = if matches!(disposition, ShutdownDisposition::AbortWithRst) {

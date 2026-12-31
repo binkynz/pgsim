@@ -16,6 +16,7 @@ from .harness import Harness
 from .runner import VerifyResult, verify
 from .sidecar import ProxySidecar
 from .types import (
+    AttributionModeInput,
     DivergenceModeInput,
     FaultPolicyInput,
     NonEmptyCommand,
@@ -33,6 +34,7 @@ class VerifyOptions(TypedDict, total=False):
     setup_sql: str | None
     reset_sql: str | None
     fault_policy: FaultPolicyInput | None
+    attribution: AttributionModeInput | None
     divergence: DivergenceModeInput | None
     fail_fast: bool
     binary: str | None
@@ -77,6 +79,7 @@ def pgsim_sidecar(
     yield_budget: int | None = None,
     faults: Sequence[str] = (),
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -97,6 +100,7 @@ def pgsim_sidecar(
         yield_budget=yield_budget,
         faults=faults,
         fault_policy=fault_policy,
+        attribution=attribution,
         setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=trace_out,
@@ -121,6 +125,7 @@ def make_sidecar_fixture(
     yield_budget: int | None = None,
     faults: Sequence[str] = (),
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -152,6 +157,7 @@ def make_sidecar_fixture(
             yield_budget=yield_budget,
             faults=faults,
             fault_policy=fault_policy,
+            attribution=attribution,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,

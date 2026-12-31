@@ -114,6 +114,9 @@ pub(crate) struct VerifyCmd {
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = args::FaultPolicyArg::Strict)]
     pub(crate) fault_policy: args::FaultPolicyArg,
+    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[arg(long, value_enum, default_value_t = args::AttributionModeArg::Explicit)]
+    pub(crate) attribution: args::AttributionModeArg,
     /// Divergence handling mode when scheduling steps or choices no longer match a trace.
     #[arg(long, value_enum, default_value_t = replay::DivergenceMode::Strict)]
     pub(crate) divergence: replay::DivergenceMode,
@@ -138,8 +141,9 @@ impl VerifyCmd {
         let loaded_suite =
             suite::TraceSuite::load_dir(&self.trace_dir).map_err(sim_error::SimError::from)?;
 
-        let ext_harness =
-            harness::ExternalHarness::new(command, self.upstream).with_reset_sql(self.reset_sql);
+        let ext_harness = harness::ExternalHarness::new(command, self.upstream)
+            .with_reset_sql(self.reset_sql)
+            .with_attribution(self.attribution.to_attribution_mode());
         ext_harness.run_setup_sql(self.setup_sql.as_deref()).await?;
 
         let session = harness::HarnessSession::new(ext_harness);

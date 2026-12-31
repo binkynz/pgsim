@@ -9,6 +9,7 @@ Standalone Rust examples (`pgsim-examples`) run directly against an isolated eph
 | Example | Command | Demonstrates |
 | --- | --- | --- |
 | `lost_update` | `cargo run -p pgsim-examples --example lost_update` | `explore()` catching `READ COMMITTED` lost update & verifying `SELECT ... FOR UPDATE` fix |
+| `pooled_http_race` | `cargo run -p pgsim-examples --example pooled_http_race` | `AttributionMode::DynamicSession` + `worker.bind_tx_sql()` catching lost update on a pooled connection & verifying `FOR UPDATE` fix |
 | `write_skew` | `cargo run -p pgsim-examples --example write_skew` | `explore()` catching `REPEATABLE READ` write skew & verifying `SERIALIZABLE` + `40001` retry fix |
 | `ambiguous_commit` | `cargo run -p pgsim-examples --example ambiguous_commit` | `sweep()` catching duplicate writes after `AmbiguousCommit` RST & verifying `ON CONFLICT DO NOTHING` fix |
 | `catch_shrink_replay` | `cargo run -p pgsim-examples --example catch_shrink_replay` | Full 6-step loop: catch + auto-shrink (drops noise worker) + save -> inspect -> replay bug -> replay fix |

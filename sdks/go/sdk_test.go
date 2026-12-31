@@ -740,6 +740,25 @@ func TestEnumValidation(t *testing.T) {
 		t.Error("expected error for invalid DivergenceMode")
 	}
 
+	for _, valid := range []AttributionMode{
+		AttributionModeExplicit,
+		AttributionModeDynamicSession,
+		AttributionModeAutoAssign,
+	} {
+		got, err := ParseAttributionMode(valid.String())
+		if err != nil || got != valid || !got.Valid() {
+			t.Errorf("ParseAttributionMode(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	for _, invalid := range []string{"", "implicit", "auto-assign"} {
+		if _, err := ParseAttributionMode(invalid); err == nil {
+			t.Errorf("expected error for invalid AttributionMode %q", invalid)
+		}
+		if AttributionMode(invalid).Valid() {
+			t.Errorf("expected AttributionMode(%q).Valid() to be false", invalid)
+		}
+	}
+
 	for _, valid := range []WorkerState{
 		WorkerStateRunnable,
 		WorkerStateInFlight,
@@ -1115,6 +1134,12 @@ func TestWorkerHelpersAndValidation(t *testing.T) {
 	w := NewWorker(5, rpc, mustParseHostPort(t, "127.0.0.1:6432"))
 	if w.ID() != 5 || w.ApplicationName() != "pgsim:5" || w.Proxy().String() != "127.0.0.1:6432" || w.URL() != "" {
 		t.Fatalf("unexpected worker metadata: id=%d app=%q proxy=%q url=%q", w.ID(), w.ApplicationName(), w.Proxy(), w.URL())
+	}
+	if got, want := w.BindTxSQL(), "SELECT set_config('application_name', 'pgsim:5', true)"; got != want {
+		t.Fatalf("BindTxSQL() = %q, want %q", got, want)
+	}
+	if got, want := w.BindSessionSQL(), "SELECT set_config('application_name', 'pgsim:5', false)"; got != want {
+		t.Fatalf("BindSessionSQL() = %q, want %q", got, want)
 	}
 
 	baseEP := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/app?sslmode=disable")
@@ -4219,6 +4244,156 @@ func TestVerifyRunnerAndReplayDir(t *testing.T) {
 		}
 		if strings.Contains(msg, "001.trace") {
 			t.Errorf("formatVerifyFailure should omit passing trace, got %q", msg)
+		}
+	})
+}
+
+func TestAttributionModeArgsAndValidation(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+	const tracePath = "/tmp/fail.trace"
+	cmd := []string{"app"}
+
+	recordArgs := func(t *testing.T, launch func(argsFile string) error) []string {
+		t.Helper()
+		argsFile := filepath.Join(t.TempDir(), "args.json")
+		if err := launch(argsFile); err == nil {
+			t.Fatal("expected recorder failure")
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argsFile: %v", err)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal args: %v", err)
+		}
+		return got
+	}
+
+	t.Run("sidecar_args_and_validation", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		proxyArgs := recordArgs(t, func(argsFile string) error {
+			_, err := StartSidecar(
+				ctx,
+				upstream,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithAttribution(AttributionModeDynamicSession),
+			)
+			return err
+		})
+		if idx := slices.Index(proxyArgs, "--attribution"); idx == -1 || idx+1 >= len(proxyArgs) || proxyArgs[idx+1] != "dynamic_session" {
+			t.Errorf("StartSidecar args missing --attribution dynamic_session: %v", proxyArgs)
+		}
+
+		replayArgs := recordArgs(t, func(argsFile string) error {
+			_, err := ReplaySidecar(
+				ctx,
+				upstream,
+				tracePath,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithAttribution(AttributionModeAutoAssign),
+			)
+			return err
+		})
+		if idx := slices.Index(replayArgs, "--attribution"); idx == -1 || idx+1 >= len(replayArgs) || replayArgs[idx+1] != "auto_assign" {
+			t.Errorf("ReplaySidecar args missing --attribution auto_assign: %v", replayArgs)
+		}
+
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		if slices.Contains(defaultArgs, "--attribution") {
+			t.Errorf("default sidecar args should omit --attribution: %v", defaultArgs)
+		}
+
+		for _, bad := range []AttributionMode{"", "bogus"} {
+			if _, err := StartSidecar(ctx, upstream, WithAttribution(bad)); err == nil {
+				t.Errorf("StartSidecar accepted invalid attribution mode %q", bad)
+			}
+			if _, err := ReplaySidecar(ctx, upstream, tracePath, WithAttribution(bad)); err == nil {
+				t.Errorf("ReplaySidecar accepted invalid attribution mode %q", bad)
+			}
+		}
+	})
+
+	t.Run("runner_args_and_validation", func(t *testing.T) {
+		builders := []struct {
+			name  string
+			build func(mode AttributionMode) ([]string, error)
+		}{
+			{
+				name: "explore",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildExploreArgs(cmd, ExploreOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+			{
+				name: "sweep",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildSweepArgs(cmd, SweepOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+			{
+				name: "fuzz",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildFuzzArgs(cmd, FuzzOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+			{
+				name: "shrink",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildShrinkArgs(tracePath, cmd, ShrinkOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+			{
+				name: "replay",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildReplayArgs(tracePath, cmd, ReplayOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+			{
+				name: "verify",
+				build: func(mode AttributionMode) ([]string, error) {
+					return buildVerifyArgs("./traces", cmd, VerifyOptions{Upstream: upstream, Attribution: mode})
+				},
+			},
+		}
+
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				unsetArgs, err := b.build("")
+				if err != nil {
+					t.Fatalf("unexpected error for unset attribution: %v", err)
+				}
+				if slices.Contains(unsetArgs, "--attribution") {
+					t.Errorf("expected --attribution to be omitted when unset, got %v", unsetArgs)
+				}
+
+				for _, mode := range []AttributionMode{
+					AttributionModeExplicit,
+					AttributionModeDynamicSession,
+					AttributionModeAutoAssign,
+				} {
+					args, err := b.build(mode)
+					if err != nil {
+						t.Fatalf("unexpected error for mode %q: %v", mode, err)
+					}
+					idx := slices.Index(args, "--attribution")
+					if idx == -1 || idx+1 >= len(args) || args[idx+1] != mode.String() {
+						t.Errorf("args missing --attribution %s: %v", mode, args)
+					}
+					sepIdx := slices.Index(args, "--")
+					if sepIdx != -1 && idx >= sepIdx {
+						t.Errorf("--attribution must precede \"--\" separator: %v", args)
+					}
+				}
+
+				if _, err := b.build(AttributionMode("bogus")); err == nil {
+					t.Errorf("expected error for invalid attribution mode")
+				}
+			})
 		}
 	})
 }

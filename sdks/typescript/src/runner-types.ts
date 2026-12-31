@@ -1,5 +1,6 @@
 import type { JsonObject } from "./json.ts";
 import type {
+  AttributionMode,
   ChoiceDomain,
   ExploreDivergence,
   FaultKind,
@@ -16,6 +17,7 @@ import type {
 } from "./types.ts";
 
 export type {
+  AttributionMode,
   ExploreDivergence,
   FaultKind,
   FaultPolicy,
@@ -101,6 +103,7 @@ export interface CommonRunnerOptions {
   readonly binary?: string;
   readonly setupSql?: string;
   readonly resetSql?: string;
+  readonly attribution?: AttributionMode;
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;

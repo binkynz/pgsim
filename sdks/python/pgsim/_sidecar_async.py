@@ -56,6 +56,7 @@ from .errors import (
 )
 from .rpc import AsyncControlRpcClient
 from .types import (
+    AttributionModeInput,
     DivergenceModeInput,
     FaultPolicyInput,
     HostPort,
@@ -398,6 +399,7 @@ class AsyncProxySidecar(_BaseProxySidecar):
         yield_budget: int | None = None,
         faults: Sequence[str] = (),
         fault_policy: FaultPolicyInput | None = None,
+        attribution: AttributionModeInput | None = None,
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
@@ -418,6 +420,7 @@ class AsyncProxySidecar(_BaseProxySidecar):
             yield_budget=yield_budget,
             faults=faults,
             fault_policy=fault_policy,
+            attribution=attribution,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,
@@ -439,6 +442,7 @@ class AsyncProxySidecar(_BaseProxySidecar):
         listen: ListenAddress | HostPort | str = "127.0.0.1:0",
         rpc_listen: ListenAddress | HostPort | str = "127.0.0.1:0",
         fault_policy: FaultPolicyInput | None = None,
+        attribution: AttributionModeInput | None = None,
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         divergence: DivergenceModeInput | None = None,
@@ -454,6 +458,7 @@ class AsyncProxySidecar(_BaseProxySidecar):
             listen=listen,
             rpc_listen=rpc_listen,
             fault_policy=fault_policy,
+            attribution=attribution,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,

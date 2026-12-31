@@ -124,7 +124,7 @@ async fn sibling_connection_and_pending_done_prevent_premature_done() {
         Some(&coordinator::WorkerState::Done)
     );
 
-    handle.detach_connection(c_a, w1).await.unwrap();
+    handle.detach_connection(c_a).await.unwrap();
     assert_ne!(
         handle.status().await.unwrap().workers.get(&w1),
         Some(&coordinator::WorkerState::Done)
@@ -135,7 +135,7 @@ async fn sibling_connection_and_pending_done_prevent_premature_done() {
         let c_w2 = h.attach_connection(w2, None).await.unwrap();
         tokio::spawn(async move { h.request_step(c_w2, w2, None).await })
     };
-    handle.detach_connection(c_b, w1).await.unwrap();
+    handle.detach_connection(c_b).await.unwrap();
 
     assert_eq!(
         handle.status().await.unwrap().workers.get(&w1),
@@ -635,7 +635,6 @@ async fn done_pending_completes_when_last_terminating_conn_finishes_after_siblin
     let _ = state.handle_cmd(handle::BrokerCmd::Control(
         handle::ControlCmd::DetachConnection {
             conn: conn_b,
-            worker: w1,
             reply: detach_tx,
         },
     ));
@@ -722,7 +721,6 @@ async fn stale_blocking_poll_and_drain_pid_reuse_are_ignored() {
     let _ = state.handle_cmd(handle::BrokerCmd::Control(
         handle::ControlCmd::DetachConnection {
             conn: c1,
-            worker: w1,
             reply: c2_step_tx,
         },
     ));
@@ -924,7 +922,6 @@ async fn detach_blocked_conn_with_live_sibling_clears_wait_state() {
     let _ = state.handle_cmd(handle::BrokerCmd::Control(
         handle::ControlCmd::DetachConnection {
             conn: c1,
-            worker: w1,
             reply: detach_tx,
         },
     ));
@@ -940,7 +937,7 @@ async fn blocking_poll_ignored_while_capture_step_locks_in_flight() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = Duration::ZERO;
+    proxy_cfg.timings.step_arrival_timeout = Duration::ZERO;
     let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
     let coord = coordinator::Coordinator::with_observer(
         policy::round_robin::RoundRobin::new(),
@@ -1061,7 +1058,7 @@ async fn step_quiescence_waits_for_second_worker_and_records_both_enabled() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1114,7 +1111,7 @@ async fn step_quiescence_does_not_wait_for_explicitly_parked_worker() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1202,7 +1199,7 @@ async fn step_quiescence_times_out_for_stalled_non_parked_worker() {
     let control = Arc::new(test_support::StubControl::new());
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1238,7 +1235,7 @@ async fn step_quiescence_does_not_wait_for_done_or_blocked_worker() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1316,7 +1313,7 @@ async fn step_quiescence_wakes_immediately_when_sibling_parks_or_marks_done_pend
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1411,7 +1408,7 @@ async fn should_wait_for_arrival_fails_fast_on_exhausted_strict_script() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Scripted);
     let coord = coordinator::Coordinator::with_observer(
         policy::scripted::Scripted::new(Vec::new()),
@@ -1446,8 +1443,8 @@ async fn should_wait_for_arrival_fails_fast_on_exhausted_strict_script() {
 async fn should_wait_for_arrival_skips_strict_prefix_when_expected_worker_is_done_pending() {
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
-    proxy_cfg.prefix_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.prefix_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
     let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Scripted);
     let w1 = ids::WorkerId(1);
     let w2 = ids::WorkerId(2);
@@ -1486,7 +1483,7 @@ async fn broker_run_drains_ready_request_step_before_elapsed_arrival_timeout() {
     let control = Arc::new(test_support::StubControl::new());
     let mut proxy_cfg = test_support::default_proxy_config();
     proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
-    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
+    proxy_cfg.timings.step_arrival_timeout = TEST_QUIESCENCE_SHORT_TIMEOUT;
     let cfg = BrokerConfig::new(
         proxy_cfg,
         ids::Seed(1),
@@ -1562,7 +1559,7 @@ async fn drain_waiter_repoll_uses_lock_poll_interval_delay() {
 
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
     let mut proxy_cfg = test_support::default_proxy_config();
-    proxy_cfg.lock_poll_interval = TEST_LOCK_POLL_INTERVAL;
+    proxy_cfg.timings.lock_poll_interval = TEST_LOCK_POLL_INTERVAL;
     let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
     let coord = coordinator::Coordinator::with_observer(
         policy::round_robin::RoundRobin::new(),
@@ -1917,7 +1914,7 @@ async fn reconnect_during_termination_unblocks_and_dispatches_waiter() {
         .complete_step(c2, w1, idle_completion(Some(pid2)))
         .await
         .unwrap();
-    handle.detach_connection(c2, w1).await.unwrap();
+    handle.detach_connection(c2).await.unwrap();
     handle.mark_done(w1).await.unwrap();
     handle.shutdown().await.unwrap();
     task.await.unwrap().outcome.unwrap();
@@ -1982,7 +1979,6 @@ async fn reconnect_during_termination_preserves_done_pending_and_finalizes_on_de
     let _ = state.handle_cmd(handle::BrokerCmd::Control(
         handle::ControlCmd::DetachConnection {
             conn: c2,
-            worker: w1,
             reply: detach_tx,
         },
     ));
@@ -2227,4 +2223,312 @@ async fn observe_blocked_empty_clears_blocked_and_sibling_terminate_enqueues_dra
         state.worker_state(w2),
         Some(coordinator::WorkerState::Blocked)
     );
+}
+
+#[tokio::test]
+async fn unbound_connection_is_invisible_and_rebind_enforces_safe_boundaries() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid = cancel::BackendPid(2100);
+
+    let conn = state.test_attach_unbound(Some(pid));
+    assert_eq!(state.test_worker_for_pid(pid), None);
+    assert!(state.worker_state(w1).is_none());
+    state.assert_invariants();
+
+    // Unbound -> Bound(w1) registers w1 and exposes pid_index under w1.
+    state
+        .test_rebind(conn, ConnectionBinding::Bound(w1))
+        .unwrap();
+    assert_eq!(state.test_worker_for_pid(pid), Some(w1));
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+    state.assert_invariants();
+
+    // Rebinding while holding an active step token is rejected with RebindWhileActive.
+    let (req_tx, req_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn,
+        worker: w1,
+        pid: Some(pid),
+        reply: req_tx,
+    }));
+    req_rx.await.unwrap().unwrap();
+    assert!(matches!(
+        state.test_rebind(conn, ConnectionBinding::Unbound),
+        Err(error::ProxyError::RebindWhileActive { conn: c }) if c == conn
+    ));
+    assert!(matches!(
+        state.test_rebind(conn, ConnectionBinding::Bound(w2)),
+        Err(error::ProxyError::RebindWhileActive { conn: c }) if c == conn
+    ));
+    assert!(state.worker_state(w2).is_none());
+
+    // Complete step, then rebind Bound(w1) -> Unbound -> Bound(w2).
+    let (comp_tx, comp_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn,
+        worker: w1,
+        completion: idle_completion(Some(pid)),
+        reply: comp_tx,
+    }));
+    comp_rx.await.unwrap().unwrap();
+
+    state.test_rebind(conn, ConnectionBinding::Unbound).unwrap();
+    assert_eq!(state.test_worker_for_pid(pid), None);
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+    state.assert_invariants();
+
+    state
+        .test_rebind(conn, ConnectionBinding::Bound(w2))
+        .unwrap();
+    assert_eq!(state.test_worker_for_pid(pid), Some(w2));
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Parked)
+    );
+    state.assert_invariants();
+
+    // Cleanly detaching an unbound connection touches no worker state.
+    state.test_rebind(conn, ConnectionBinding::Unbound).unwrap();
+    state.test_detach(conn).unwrap();
+    assert_eq!(state.test_worker_for_pid(pid), None);
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Parked)
+    );
+    assert!(matches!(
+        state.test_rebind(conn, ConnectionBinding::Bound(w1)),
+        Err(error::ProxyError::SessionClosed { .. })
+    ));
+    state.assert_invariants();
+}
+
+#[tokio::test]
+async fn auto_assign_skips_taken_ids_and_respects_disconnect_policy() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.attribution = config::AttributionMode::AutoAssign(config::AutoAssignConfig::new(
+        ids::WorkerId(1),
+        config::DisconnectPolicy::MarkDone,
+    ));
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+
+    // Pre-register explicit worker 2; auto-assign must mint 1 then skip 2 and mint 3.
+    state.test_ensure_registered(ids::WorkerId(2));
+    let (c1, w1) = state
+        .test_attach_auto_assigned(Some(cancel::BackendPid(3001)))
+        .unwrap();
+
+    // Test KeepRegistered with a second broker state configured directly via AttributionMode.
+    let (shutdown_tx2, _shutdown_rx2) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut keep_proxy_cfg = test_support::default_proxy_config();
+    keep_proxy_cfg.attribution = config::AttributionMode::AutoAssign(
+        config::AutoAssignConfig::new(ids::WorkerId(3), config::DisconnectPolicy::KeepRegistered),
+    );
+    let keep_cfg = BrokerConfig::new(keep_proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let keep_coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut keep_state =
+        state::BrokerState::new(keep_cfg, keep_coord, fault::NoFaults, shutdown_tx2);
+    let (c3, w3) = keep_state
+        .test_attach_auto_assigned(Some(cancel::BackendPid(3003)))
+        .unwrap();
+
+    // Also verify the first broker skips pre-registered worker 2 and mints 3.
+    let (_c1_next, w1_next) = state
+        .test_attach_auto_assigned(Some(cancel::BackendPid(3004)))
+        .unwrap();
+    assert_eq!(w1_next, ids::WorkerId(3));
+
+    assert_eq!(w1, ids::WorkerId(1));
+    assert_eq!(w3, ids::WorkerId(3));
+
+    // MarkDone worker transitions to Done on terminate completion.
+    let (term_tx, term_rx) = oneshot::channel();
+    let effects = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::TeardownAndTerminate {
+            conn: c1,
+            worker: w1,
+            pid: cancel::BackendPid(3001),
+            reply: term_tx,
+        },
+    ));
+    let term_reply = effects
+        .into_iter()
+        .find_map(|e| match e {
+            effects::BrokerEffect::TerminateBackend { reply, .. } => Some(reply),
+            _ => None,
+        })
+        .unwrap();
+    let _ = state.handle_control_event(effects::ControlEvent::TerminateFinished {
+        conn: c1,
+        worker: w1,
+        result: Ok(()),
+        reply: term_reply,
+    });
+    term_rx.await.unwrap().unwrap();
+    assert_eq!(state.worker_state(w1), Some(coordinator::WorkerState::Done));
+
+    // KeepRegistered worker stays Parked on detach.
+    keep_state.test_detach(c3).unwrap();
+    assert_eq!(
+        keep_state.worker_state(w3),
+        Some(coordinator::WorkerState::Parked)
+    );
+    keep_state.assert_invariants();
+}
+
+#[tokio::test]
+async fn auto_assign_reports_exhaustion_at_u32_max() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    let last_cfg =
+        config::AutoAssignConfig::new(ids::WorkerId(u32::MAX), config::DisconnectPolicy::MarkDone);
+    proxy_cfg.attribution = config::AttributionMode::AutoAssign(last_cfg);
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+
+    let (_conn, assigned) = state
+        .test_attach_auto_assigned(Some(cancel::BackendPid(4001)))
+        .unwrap();
+    assert_eq!(assigned, ids::WorkerId(u32::MAX));
+    assert!(matches!(
+        state.test_attach_auto_assigned(Some(cancel::BackendPid(4002))),
+        Err(error::ProxyError::WorkerIdExhausted { first_worker }) if first_worker == ids::WorkerId(u32::MAX)
+    ));
+}
+
+#[tokio::test]
+async fn done_pending_completes_and_releases_locks_when_last_conn_rebinds_unbound() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(4101);
+    let pid2 = cancel::BackendPid(4102);
+
+    let c1 = state.test_attach(w1, Some(pid1));
+    let c2 = state.test_attach(w2, Some(pid2));
+
+    // Block w2 on w1 so releasing w1's holder lock edges produces a DrainWaiter effect.
+    let (req_tx, req_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c2,
+        worker: w2,
+        pid: Some(pid2),
+        reply: req_tx,
+    }));
+    req_rx.await.unwrap().unwrap();
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: ids::StepIndex(0),
+        result: Ok(vec![pid1]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+
+    // Worker calls done() before its last connection rebinds to Unbound.
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Done {
+        worker: w1,
+        reply: done_tx,
+    }));
+    done_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+
+    // Rebinding the last connection to Unbound must consume done_pending, finalize w1 to Done,
+    // and release its holder lock edges so w2 is drained.
+    let (rebind_tx, rebind_rx) = oneshot::channel();
+    let effects = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::RebindConnection {
+            conn: c1,
+            target: ConnectionBinding::Unbound,
+            reply: rebind_tx,
+        },
+    ));
+    rebind_rx.await.unwrap().unwrap();
+    assert_eq!(state.worker_state(w1), Some(coordinator::WorkerState::Done));
+    assert_eq!(state.test_worker_for_pid(pid1), None);
+    assert!(
+        effects.iter().any(
+            |e| matches!(e, effects::BrokerEffect::DrainWaiter { worker, .. } if *worker == w2)
+        ),
+        "rebind finalization must release lock-graph holder edges and drain blocked waiter w2"
+    );
+    state.assert_invariants();
+
+    // AutoAssigned(MarkDone) also finalizes when its last connection rebinds to Unbound.
+    let (shutdown_tx2, _shutdown_rx2) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut auto_proxy_cfg = test_support::default_proxy_config();
+    auto_proxy_cfg.attribution = config::AttributionMode::AutoAssign(
+        config::AutoAssignConfig::new(ids::WorkerId(1), config::DisconnectPolicy::MarkDone),
+    );
+    let auto_cfg = BrokerConfig::new(auto_proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let auto_coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut auto_state =
+        state::BrokerState::new(auto_cfg, auto_coord, fault::NoFaults, shutdown_tx2);
+    let (c3, w3) = auto_state
+        .test_attach_auto_assigned(Some(cancel::BackendPid(4103)))
+        .unwrap();
+    auto_state
+        .test_rebind(c3, ConnectionBinding::Unbound)
+        .unwrap();
+    assert_eq!(
+        auto_state.worker_state(w3),
+        Some(coordinator::WorkerState::Done)
+    );
+    auto_state.assert_invariants();
 }

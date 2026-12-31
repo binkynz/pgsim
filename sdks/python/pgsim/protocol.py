@@ -50,6 +50,8 @@ from .sidecar import ProxyMode, ReplayMode, SidecarConfig, SidecarMode
 from .types import (
     APP_NAME_PREFIX,
     ActiveWorkers,
+    AttributionMode,
+    AttributionModeInput,
     CheckpointLabel,
     ChoiceDomain,
     DEFAULT_POSTGRES_PORT,
@@ -82,6 +84,8 @@ from .url import parse_host_port, rewrite_endpoint_with_app_name
 __all__ = [
     "APP_NAME_PREFIX",
     "ActiveWorkers",
+    "AttributionMode",
+    "AttributionModeInput",
     "CLI_SCHEMA_VERSION",
     "CheckpointLabel",
     "CheckpointRequest",

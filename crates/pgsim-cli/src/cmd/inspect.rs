@@ -3,7 +3,6 @@
 use std::{io::Write as _, path::PathBuf, process::ExitCode, time::Instant};
 
 use clap::Args;
-use pgsim::core::trace;
 
 use crate::{error, output, trace_io};
 
@@ -85,8 +84,7 @@ impl ParsedInspectCmd {
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let raw = trace_io::read(&self.trace_path)?;
-        let recorded = trace::Trace::from_json(&raw).map_err(error::CliError::InvalidTraceInput)?;
+        let recorded = trace_io::read_and_parse(&self.trace_path)?;
 
         match self.format {
             InspectFormat::Timeline => write_text(&recorded.render_timeline()),

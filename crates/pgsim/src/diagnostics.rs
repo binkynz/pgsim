@@ -1,43 +1,119 @@
 //! Rich human-readable diagnostics for `assert_passed()` across exploration outcomes.
 
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
-use pgsim_core::trace;
+use pgsim_core::{ids, trace};
 
-use crate::shrink;
+use crate::{shrink, sim};
 
 /// Maximum number of trace events shown in `assert_passed()` timeline previews.
 const TIMELINE_PREVIEW_EVENTS: usize = 20;
+
+/// Shared borrowed failure metadata projected from outcome enums (`ExploreOutcome`, `FuzzOutcome`,
+/// and `SweepOutcome`).
+pub(crate) struct FailureArtifactsRef<'a> {
+    pub(crate) outcome: &'a sim::SimOutcome,
+    pub(crate) reason: &'a str,
+    pub(crate) shrunk: Option<&'a shrink::ShrinkOutcome>,
+    pub(crate) trace_path: Option<&'a Path>,
+}
+
+impl<'a> FailureArtifactsRef<'a> {
+    /// Returns the minimized trace when auto-shrink reduced the failure, or the initial trace.
+    pub(crate) const fn failing_trace(&self) -> &'a trace::Trace {
+        if let Some(shrunk) = self.shrunk
+            && let Some(minimized) = shrunk.minimized_trace()
+        {
+            return minimized;
+        }
+
+        self.outcome.trace()
+    }
+}
+
+/// Shared mutable slot for attaching post-failure auto-shrink and saved-trace metadata.
+pub(crate) struct FailureArtifactsMut<'a> {
+    pub(crate) shrunk: &'a mut Option<Box<shrink::ShrinkOutcome>>,
+    pub(crate) trace_path: &'a mut Option<PathBuf>,
+}
+
+impl FailureArtifactsMut<'_> {
+    pub(crate) fn attach(
+        self,
+        shrunk_outcome: Option<shrink::ShrinkOutcome>,
+        saved_trace_path: Option<PathBuf>,
+    ) {
+        *self.shrunk = shrunk_outcome.map(Box::new);
+        *self.trace_path = saved_trace_path;
+    }
+}
+
+/// Shared failure-artifact projection unifying accessors across exploration, fuzz, and sweep
+/// outcomes.
+pub(crate) trait HasFailureArtifacts {
+    fn failure_artifacts(&self) -> Option<FailureArtifactsRef<'_>>;
+    fn failure_artifacts_mut(&mut self) -> Option<FailureArtifactsMut<'_>>;
+}
 
 /// Borrowed failure details formatted into a single diagnostic assertion message.
 pub(crate) struct FailureReport<'a> {
     /// Short outcome heading (for example, `"exploration failed"` or `"sweep failed"`).
     pub(crate) heading: &'static str,
-    /// Invariant violation message reported by the checker.
-    pub(crate) reason: &'a str,
-    /// Preformatted key-value summary lines describing the failing run inputs.
-    pub(crate) context_lines: &'a [String],
-    /// Auto-shrink outcome attached to the failure, if shrinking ran.
-    pub(crate) shrunk: Option<&'a shrink::ShrinkOutcome>,
-    /// Path to the saved `.trace` v1 file, if persisted.
-    pub(crate) trace_path: Option<&'a Path>,
-    /// Minimized (or initial) failing trace to preview, if available.
-    pub(crate) failing_trace: Option<&'a trace::Trace>,
+    /// Shared failure metadata projected from the outcome.
+    pub(crate) artifacts: FailureArtifactsRef<'a>,
+    /// Optional run seed override (defaults to `artifacts.outcome.trace().seed()`).
+    pub(crate) seed_override: Option<ids::Seed>,
+    /// Optional preformatted key-value fields emitted on the primary context line alongside seed.
+    pub(crate) primary_prefix: Option<String>,
+    /// Optional extra key-value fields appended after seed on the primary context line.
+    pub(crate) primary_suffix: Option<String>,
+    /// Optional secondary context line (`(base_label, value)`), prefixed with `initial_` when
+    /// auto-shrink produced a strictly smaller reproducing trace.
+    pub(crate) secondary_field: Option<(&'static str, String)>,
+    /// Optional primary field (`(base_label, value)`) prefixed with `initial_` when minimized.
+    pub(crate) primary_initial_field: Option<(&'static str, String)>,
 }
 
 /// Renders a structured multi-line failure report without leaking connection credentials.
 pub(crate) fn format_failure_report(report: &FailureReport<'_>) -> String {
     let mut out = String::new();
+    let artifacts = &report.artifacts;
+    let is_minimized = artifacts
+        .shrunk
+        .and_then(shrink::ShrinkOutcome::minimized_trace)
+        .is_some();
+    let seed = report
+        .seed_override
+        .unwrap_or_else(|| artifacts.outcome.trace().seed());
+    let seed_label = if is_minimized { "initial_seed" } else { "seed" };
 
-    let safe_reason = escape_terminal_text(report.reason);
+    let safe_reason = escape_terminal_text(artifacts.reason);
     let _ = writeln!(out, "{}: {safe_reason}", report.heading);
 
-    for line in report.context_lines {
-        let safe_line = escape_terminal_text(line);
-        let _ = writeln!(out, "  {safe_line}");
+    let mut primary = String::new();
+    if let Some((label, value)) = &report.primary_initial_field {
+        let prefix = if is_minimized { "initial_" } else { "" };
+        let _ = write!(primary, "{prefix}{label}={value} | ");
+    }
+    if let Some(prefix) = &report.primary_prefix {
+        let _ = write!(primary, "{prefix} | ");
+    }
+    let _ = write!(primary, "{seed_label}={seed}");
+    if let Some(suffix) = &report.primary_suffix {
+        let _ = write!(primary, " | {suffix}");
+    }
+    let _ = writeln!(out, "  {}", escape_terminal_text(&primary));
+
+    if let Some((label, value)) = &report.secondary_field {
+        let prefix = if is_minimized { "initial_" } else { "" };
+        let secondary = format!("{prefix}{label}={value}");
+        let _ = writeln!(out, "  {}", escape_terminal_text(&secondary));
     }
 
-    if let Some(shrunk) = report.shrunk {
+    if let Some(shrunk) = artifacts.shrunk {
         match shrunk.reproduction() {
             shrink::ReproductionStatus::Reproduced => {
                 let _ = writeln!(
@@ -58,7 +134,7 @@ pub(crate) fn format_failure_report(report: &FailureReport<'_>) -> String {
         }
     }
 
-    if let Some(path) = report.trace_path {
+    if let Some(path) = artifacts.trace_path {
         let raw_path = path.display().to_string();
         let safe_path = escape_terminal_text(&raw_path);
         let cli_path = if safe_path.starts_with('-') {
@@ -76,18 +152,17 @@ pub(crate) fn format_failure_report(report: &FailureReport<'_>) -> String {
         );
     }
 
-    if let Some(recorded) = report.failing_trace {
-        let preview = if report.trace_path.is_some() {
-            recorded.render_timeline_preview_with_hint(TIMELINE_PREVIEW_EVENTS, None)
-        } else {
-            recorded.render_timeline_preview(TIMELINE_PREVIEW_EVENTS)
-        };
+    let recorded = artifacts.failing_trace();
+    let preview = if artifacts.trace_path.is_some() {
+        recorded.render_timeline_preview_with_hint(TIMELINE_PREVIEW_EVENTS, None)
+    } else {
+        recorded.render_timeline_preview(TIMELINE_PREVIEW_EVENTS)
+    };
 
-        let _ = writeln!(out, "  timeline:");
+    let _ = writeln!(out, "  timeline:");
 
-        for line in preview.lines() {
-            let _ = writeln!(out, "    {line}");
-        }
+    for line in preview.lines() {
+        let _ = writeln!(out, "    {line}");
     }
 
     out
@@ -210,10 +285,14 @@ mod tests {
             core_shrink::ShrinkReport::not_reproduced(candidate, 11)
         };
 
-        let trace = matches!(status, shrink::ReproductionStatus::Reproduced)
-            .then(|| sample_trace(mode, 25));
-
-        shrink::ShrinkOutcome::new(status, report, trace)
+        match status {
+            shrink::ReproductionStatus::Reproduced => {
+                shrink::ShrinkOutcome::reproduced_outcome(report, Some(sample_trace(mode, 25)))
+            }
+            shrink::ReproductionStatus::NotReproduced => {
+                shrink::ShrinkOutcome::not_reproduced(report)
+            }
+        }
     }
 
     #[test]

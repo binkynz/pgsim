@@ -78,9 +78,21 @@ pub(super) enum ControlCmd {
         pid: Option<cancel::BackendPid>,
         reply: oneshot::Sender<Result<ids::ConnectionId, error::ProxyError>>,
     },
+    AttachUnbound {
+        pid: Option<cancel::BackendPid>,
+        reply: oneshot::Sender<Result<ids::ConnectionId, error::ProxyError>>,
+    },
+    AttachAutoAssigned {
+        pid: Option<cancel::BackendPid>,
+        reply: oneshot::Sender<Result<(ids::ConnectionId, ids::WorkerId), error::ProxyError>>,
+    },
+    RebindConnection {
+        conn: ids::ConnectionId,
+        target: broker::ConnectionBinding,
+        reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
     DetachConnection {
         conn: ids::ConnectionId,
-        worker: ids::WorkerId,
         reply: oneshot::Sender<Result<(), error::ProxyError>>,
     },
     ObserveBlocked {
@@ -277,6 +289,55 @@ impl BrokerHandle {
         .await?
     }
 
+    /// Attaches an unbound connection slot in `DynamicSession` mode without registering a worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::BrokerClosed`] if the broker stopped.
+    pub(crate) async fn attach_unbound(
+        &self,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<ids::ConnectionId, error::ProxyError> {
+        self.request(|reply| BrokerCmd::Control(ControlCmd::AttachUnbound { pid, reply }))
+            .await?
+    }
+
+    /// Deterministically assigns and registers a worker ID, attaching the connection under
+    /// `config.on_disconnect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError`] if the worker ID space is exhausted, registration fails, or
+    /// the broker closed.
+    pub(crate) async fn attach_auto_assigned(
+        &self,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<(ids::ConnectionId, ids::WorkerId), error::ProxyError> {
+        self.request(|reply| BrokerCmd::Control(ControlCmd::AttachAutoAssigned { pid, reply }))
+            .await?
+    }
+
+    /// Rebinds an idle connection to `target` without disturbing its backend PID mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError`] if the connection holds an active step token, is detached or
+    /// terminating, worker registration fails, or the broker closed.
+    pub(crate) async fn rebind_connection(
+        &self,
+        conn: ids::ConnectionId,
+        target: broker::ConnectionBinding,
+    ) -> Result<(), error::ProxyError> {
+        self.request(|reply| {
+            BrokerCmd::Control(ControlCmd::RebindConnection {
+                conn,
+                target,
+                reply,
+            })
+        })
+        .await?
+    }
+
     /// Removes a connection slot without terminating a backend.
     ///
     /// # Errors
@@ -285,16 +346,9 @@ impl BrokerHandle {
     pub(crate) async fn detach_connection(
         &self,
         conn: ids::ConnectionId,
-        worker: ids::WorkerId,
     ) -> Result<(), error::ProxyError> {
-        self.request(|reply| {
-            BrokerCmd::Control(ControlCmd::DetachConnection {
-                conn,
-                worker,
-                reply,
-            })
-        })
-        .await?
+        self.request(|reply| BrokerCmd::Control(ControlCmd::DetachConnection { conn, reply }))
+            .await?
     }
 
     /// Acquires a scheduled step turn for `(worker, conn)`, respecting active teardown barriers.

@@ -37,6 +37,7 @@ from .runner import (
     verify,
 )
 from .sidecar import AsyncProxySidecar, ProxySidecar
+from .types import AttributionMode
 from .worker import AsyncWorker, Worker
 
 __all__ = [
@@ -44,6 +45,7 @@ __all__ = [
     "AsyncHarness",
     "AsyncProxySidecar",
     "AsyncWorker",
+    "AttributionMode",
     "ChoiceDecision",
     "ControlRpcClient",
     "ControlRpcError",

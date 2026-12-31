@@ -41,5 +41,9 @@ name = "lost_update"
 path = "lost_update.rs"
 
 [[example]]
+name = "pooled_http_race"
+path = "pooled_http_race.rs"
+
+[[example]]
 name = "write_skew"
 path = "write_skew.rs"

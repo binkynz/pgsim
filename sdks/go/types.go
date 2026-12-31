@@ -625,6 +625,42 @@ func (m DivergenceMode) Valid() bool {
 // String returns the CLI flag string value of m.
 func (m DivergenceMode) String() string { return string(m) }
 
+// AttributionMode selects how `pgsim-proxy` attributes accepted client connections to logical workers.
+type AttributionMode string
+
+const (
+	// AttributionModeExplicit manages only connections presenting startup application_name=pgsim:<id>.
+	AttributionModeExplicit AttributionMode = "explicit"
+	// AttributionModeDynamicSession attaches unbound connections and rebinds them on ParameterStatus.
+	AttributionModeDynamicSession AttributionMode = "dynamic_session"
+	// AttributionModeAutoAssign deterministically mints a worker ID for unbound connections.
+	AttributionModeAutoAssign AttributionMode = "auto_assign"
+)
+
+// ParseAttributionMode validates raw as an AttributionMode.
+func ParseAttributionMode(raw string) (AttributionMode, error) {
+	m := AttributionMode(raw)
+	if !m.Valid() {
+		return "", fmt.Errorf("invalid attribution mode %q: expected %q, %q, or %q", raw, AttributionModeExplicit, AttributionModeDynamicSession, AttributionModeAutoAssign)
+	}
+	return m, nil
+}
+
+// Valid reports whether m is a recognized AttributionMode value.
+func (m AttributionMode) Valid() bool {
+	switch m {
+	case AttributionModeExplicit,
+		AttributionModeDynamicSession,
+		AttributionModeAutoAssign:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the CLI flag string value of m.
+func (m AttributionMode) String() string { return string(m) }
+
 // WorkerState describes a managed worker's lifecycle state reported by Control RPC status.
 type WorkerState string
 

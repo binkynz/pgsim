@@ -72,6 +72,7 @@ export type IsolationLevel =
 export type SamplingStrategy = "uniform" | "prefix";
 export type ExploreDivergence = "fail_fast" | "skip_and_continue";
 export type FaultPolicy = "strict" | "permissive";
+export type AttributionMode = "explicit" | "dynamic_session" | "auto_assign";
 export type ReplayDivergence = "strict" | "fallback";
 export type VerifyTraceStatus = "passed" | "failed" | "diverged" | "error";
 
@@ -109,6 +110,11 @@ const EXPLORE_DIVERGENCES: ReadonlySet<string> = new Set<ExploreDivergence>([
 ]);
 
 const FAULT_POLICIES: ReadonlySet<string> = new Set<FaultPolicy>(["strict", "permissive"]);
+const ATTRIBUTION_MODES: ReadonlySet<string> = new Set<AttributionMode>([
+  "explicit",
+  "dynamic_session",
+  "auto_assign",
+]);
 const REPLAY_DIVERGENCES: ReadonlySet<string> = new Set<ReplayDivergence>(["strict", "fallback"]);
 const VERIFY_TRACE_STATUSES: ReadonlySet<string> = new Set<VerifyTraceStatus>([
   "passed",
@@ -446,6 +452,20 @@ export function parseFaultPolicy(raw: unknown, field = "faultPolicy"): FaultPoli
   }
 
   return raw as FaultPolicy;
+}
+
+/**
+ * Parse and validate a connection-to-worker {@link AttributionMode}.
+ */
+export function parseAttributionMode(raw: unknown, field = "attribution"): AttributionMode {
+  if (typeof raw !== "string" || !ATTRIBUTION_MODES.has(raw)) {
+    throw new ParseError(
+      `invalid ${field} '${String(raw)}': expected 'explicit', 'dynamic_session', or 'auto_assign'`,
+      field,
+    );
+  }
+
+  return raw as AttributionMode;
 }
 
 /**

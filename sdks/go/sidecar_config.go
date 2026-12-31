@@ -22,6 +22,7 @@ type commonSidecarConfig struct {
 	listen          listenAddr
 	rpcListen       listenAddr
 	faultPolicy     FaultPolicy
+	attribution     AttributionMode
 	setupSQL        string
 	resetSQL        string
 	traceOut        string
@@ -225,6 +226,17 @@ func WithFaultPolicy(policy FaultPolicy) CommonOption {
 	})
 }
 
+// WithAttribution sets --attribution for proxy or replay mode.
+func WithAttribution(mode AttributionMode) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if !mode.Valid() {
+			return fmt.Errorf("invalid attribution mode %q: expected %q, %q, or %q", mode, AttributionModeExplicit, AttributionModeDynamicSession, AttributionModeAutoAssign)
+		}
+		c.attribution = mode
+		return nil
+	})
+}
+
 // WithSeed sets the deterministic PCT seed for proxy mode.
 func WithSeed(seed uint64) ProxyOption {
 	return proxyOptionFunc(func(m *proxyModeConfig) error {
@@ -325,6 +337,9 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 
 	if common.faultPolicy != "" {
 		args = append(args, "--fault-policy", common.faultPolicy.String())
+	}
+	if common.attribution != "" {
+		args = append(args, "--attribution", common.attribution.String())
 	}
 	if common.setupSQL != "" {
 		args = append(args, "--setup-sql", common.setupSQL)

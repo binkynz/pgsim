@@ -29,6 +29,7 @@ from ._runner_exec import (
     _format_worker_arg,
     _parse_enum_sequence,
     _parse_fingerprints,
+    _parse_optional_attribution,
     _parse_optional_fault_policy,
     _run_cli_json,
     _start_cli_command,
@@ -64,6 +65,7 @@ from ._runner_types import (
     _VALID_SWEEP_OUTCOMES,
 )
 from .types import (
+    AttributionModeInput,
     DivergenceMode,
     DivergenceModeInput,
     ExploreDivergenceInput,
@@ -151,6 +153,7 @@ def explore(
     max_preemptions: int | None = None,
     max_steps: int | None = None,
     divergence: ExploreDivergenceInput | None = None,
+    attribution: AttributionModeInput | None = None,
     auto_shrink: bool = False,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -180,6 +183,7 @@ def explore(
     parsed_divergence = (
         ExploreDivergence.coerce(divergence).value if divergence is not None else None
     )
+    parsed_attribution = _parse_optional_attribution(attribution)
     validated_trace_out = _validate_optional_trace_out(trace_out)
     _validate_optional_sql("setup_sql", setup_sql)
     _validate_optional_sql("reset_sql", reset_sql)
@@ -201,6 +205,8 @@ def explore(
         cmd.extend(["--max-steps", str(max_steps)])
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     if auto_shrink:
         cmd.append("--auto-shrink")
     if validated_trace_out is not None:
@@ -275,6 +281,7 @@ def sweep(
     workers: Sequence[WorkerId | int | str] = (),
     fingerprints: Sequence[SqlFingerprint | str] = (),
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     sampling: SamplingStrategyInput | None = None,
     include_tx_control: bool = False,
     max_faults: int | None = None,
@@ -310,6 +317,7 @@ def sweep(
     fingerprint_tokens = _parse_fingerprints(fingerprints)
     _validate_int_bound("max_faults", max_faults, minimum=0)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_attribution = _parse_optional_attribution(attribution)
     parsed_sampling = (
         SamplingStrategy.coerce(sampling).value if sampling is not None else None
     )
@@ -333,6 +341,8 @@ def sweep(
         cmd.extend(["--fingerprint", fingerprint])
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     if parsed_sampling is not None:
         cmd.extend(["--sampling", parsed_sampling])
     if include_tx_control:
@@ -424,6 +434,7 @@ def fuzz(
     max_faults: int | None = None,
     fault_kinds: Sequence[FaultKind | str] = (),
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     auto_shrink: bool = False,
@@ -453,6 +464,7 @@ def fuzz(
     _validate_int_bound("max_faults", max_faults, minimum=0)
     parsed_fault_kinds = _parse_enum_sequence("fault_kinds", fault_kinds, FaultKind)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_attribution = _parse_optional_attribution(attribution)
     _validate_int_bound(
         "max_preemptions", max_preemptions, minimum=0, maximum=MAX_WORKER_ID
     )
@@ -472,6 +484,8 @@ def fuzz(
         cmd.extend(["--fault-kind", kind])
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     if max_preemptions is not None:
         cmd.extend(["--max-preemptions", str(max_preemptions)])
     if yield_budget is not None:
@@ -558,6 +572,7 @@ def shrink(
     upstream: PostgresEndpoint | str,
     yield_budget: int | None = None,
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -580,6 +595,7 @@ def shrink(
     _validate_timeout_arg(timeout)
     _validate_int_bound("yield_budget", yield_budget, minimum=1)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_attribution = _parse_optional_attribution(attribution)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("shrink", upstream=upstream, binary=binary)
@@ -587,6 +603,8 @@ def shrink(
         cmd.extend(["--yield-budget", str(yield_budget)])
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -657,6 +675,7 @@ def replay(
     upstream: PostgresEndpoint | str,
     divergence: DivergenceModeInput | None = None,
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -682,6 +701,7 @@ def replay(
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_attribution = _parse_optional_attribution(attribution)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
@@ -689,6 +709,8 @@ def replay(
         cmd.extend(["--divergence", parsed_divergence])
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -779,6 +801,7 @@ def verify(
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     fault_policy: FaultPolicyInput | None = None,
+    attribution: AttributionModeInput | None = None,
     divergence: DivergenceModeInput | None = None,
     fail_fast: bool = False,
     binary: str | None = None,
@@ -810,6 +833,7 @@ def verify(
     _validate_timeout_arg(timeout)
     _validate_bool_flag("fail_fast", fail_fast)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_attribution = _parse_optional_attribution(attribution)
     parsed_divergence = (
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
@@ -817,6 +841,8 @@ def verify(
     cmd = _start_cli_command("verify", upstream=upstream, binary=binary)
     if parsed_fault_policy is not None:
         cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_attribution is not None:
+        cmd.extend(["--attribution", parsed_attribution])
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])
     if fail_fast:

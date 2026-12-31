@@ -220,6 +220,8 @@ def _redact_url_credentials(url: str) -> str:
 __all__ = [
     "APP_NAME_PREFIX",
     "ActiveWorkers",
+    "AttributionMode",
+    "AttributionModeInput",
     "CheckpointLabel",
     "ChoiceDomain",
     "DEFAULT_POSTGRES_PORT",
@@ -573,6 +575,14 @@ class _ParsedStrEnum(str, Enum):
         return cls.parse(raw)
 
 
+class AttributionMode(_ParsedStrEnum):
+    """Connection-to-worker attribution mode for ``pgsim-proxy``."""
+
+    EXPLICIT = "explicit"
+    DYNAMIC_SESSION = "dynamic_session"
+    AUTO_ASSIGN = "auto_assign"
+
+
 class FaultPolicy(_ParsedStrEnum):
     """Policy controlling how ``pgsim`` handles unmatched scheduled faults."""
 
@@ -639,6 +649,9 @@ class VerifyTraceStatus(_ParsedStrEnum):
     ERROR = "error"
 
 
+AttributionModeInput: TypeAlias = (
+    AttributionMode | Literal["explicit", "dynamic_session", "auto_assign"]
+)
 FaultPolicyInput: TypeAlias = FaultPolicy | Literal["strict", "permissive"]
 DivergenceModeInput: TypeAlias = DivergenceMode | Literal["strict", "fallback"]
 ExploreDivergenceInput: TypeAlias = (

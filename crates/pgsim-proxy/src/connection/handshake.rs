@@ -9,9 +9,19 @@ use tokio::{io::copy_bidirectional, net::TcpStream, sync::watch};
 
 use crate::{broker, config, connection, error, transport};
 
+/// Authenticated connection attribution determined during startup handshake.
+pub(super) enum AuthenticatedBinding {
+    /// Explicitly bound to `worker` via startup `application_name=pgsim:<id>`.
+    Bound(ids::WorkerId),
+    /// Attached unbound in [`config::AttributionMode::DynamicSession`] mode.
+    Unbound,
+    /// Pending deterministic worker ID minting in [`config::AttributionMode::AutoAssign`] mode.
+    AutoAssign,
+}
+
 /// Split client/backend socket halves and established protocol session returned after auth.
 pub(super) struct AuthenticatedConnection {
-    pub(super) worker: ids::WorkerId,
+    pub(super) binding: AuthenticatedBinding,
     pub(super) sockets: connection::ProxySockets,
     pub(super) session: session::Session,
 }
@@ -74,16 +84,26 @@ impl HandshakeHandler {
             return Ok(HandshakeOutcome::Done);
         };
 
-        let worker_id = authenticating
-            .application_name()
-            .and_then(ids::WorkerId::parse_application_name);
+        let app_name = authenticating.application_name();
 
-        let Some(worker) = worker_id else {
+        // Out-of-band control connections always pass through unmanaged in every attribution mode.
+        if app_name == Some(config::CONTROL_APPLICATION_NAME) {
             self.run_passthrough(client, &startup_packet).await?;
             return Ok(HandshakeOutcome::Done);
+        }
+
+        let explicit_worker = app_name.and_then(ids::WorkerId::parse_application_name);
+        let binding = match (explicit_worker, self.config.attribution) {
+            (Some(worker), _) => AuthenticatedBinding::Bound(worker),
+            (None, config::AttributionMode::Explicit) => {
+                self.run_passthrough(client, &startup_packet).await?;
+                return Ok(HandshakeOutcome::Done);
+            }
+            (None, config::AttributionMode::DynamicSession) => AuthenticatedBinding::Unbound,
+            (None, config::AttributionMode::AutoAssign(_)) => AuthenticatedBinding::AutoAssign,
         };
 
-        self.authenticate(worker, client, &startup_packet, authenticating)
+        self.authenticate(binding, client, &startup_packet, authenticating)
             .await
     }
 
@@ -176,7 +196,7 @@ impl HandshakeHandler {
 
     async fn authenticate(
         &mut self,
-        worker: ids::WorkerId,
+        binding: AuthenticatedBinding,
         client: transport::FramedStream,
         startup_packet: &frame::StartupPacket,
         mut authenticating: handshake::Authenticating,
@@ -252,7 +272,7 @@ impl HandshakeHandler {
 
         Ok(HandshakeOutcome::Authenticated(Box::new(
             AuthenticatedConnection {
-                worker,
+                binding,
                 sockets: connection::ProxySockets {
                     client: client_halves,
                     backend: backend_halves,

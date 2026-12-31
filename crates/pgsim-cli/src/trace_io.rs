@@ -14,6 +14,15 @@ pub(crate) fn read(path: &Path) -> Result<String, error::CliError> {
     })
 }
 
+/// Reads and parses a `.trace` v1 JSON file, mapping codec/validation failures to
+/// [`error::CliError::InvalidTraceInput`] so callers exit with input-error status (`2`) rather
+/// than divergence status (`3`).
+pub(crate) fn read_and_parse(path: &Path) -> Result<trace::Trace, error::CliError> {
+    let raw = read(path)?;
+
+    trace::Trace::from_json(&raw).map_err(error::CliError::InvalidTraceInput)
+}
+
 /// Serializes `recorded` and writes it atomically via [`sim_trace_io::save_trace_with_path`],
 /// preserving path context on I/O errors.
 pub(crate) fn write_atomic(path: &Path, recorded: &trace::Trace) -> Result<(), error::CliError> {
@@ -72,6 +81,19 @@ mod tests {
         let missing_dest = dir.join("missing").join("sample.trace");
         let err = write_atomic(&missing_dest, &sample_trace()).unwrap_err();
         assert!(matches!(err, error::CliError::FileIo { .. }));
+
+        let bad_trace_path = dir.join("bad_choice.trace");
+        fs::write(&bad_trace_path, r#"{"version":1,"seed":1,"mode":"scripted","workers":[1],"faults":[],"events":[{"kind":"choice","index":0,"worker":1,"domain_len":2,"value":5}]}"#).unwrap();
+        let bad_err = read_and_parse(&bad_trace_path).unwrap_err();
+        assert!(
+            matches!(bad_err, error::CliError::InvalidTraceInput(_)),
+            "expected InvalidTraceInput, got {bad_err:?}"
+        );
+        assert_eq!(
+            bad_err.exit_code(),
+            std::process::ExitCode::from(error::EXIT_USAGE_OR_INPUT)
+        );
+        assert!(!bad_err.is_divergence());
 
         let _ = fs::remove_dir_all(&dir);
     }

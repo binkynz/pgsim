@@ -70,14 +70,14 @@ impl SimConfig {
     /// Configures the maximum wait for terminated backends to leave `pg_stat_activity`.
     #[must_use]
     pub const fn with_teardown_timeout(mut self, timeout: Duration) -> Self {
-        self.proxy.teardown_timeout = timeout;
+        self.proxy.timings.teardown_timeout = timeout;
         self
     }
 
     /// Configures the delay before querying `pg_blocking_pids()` for an active unit.
     #[must_use]
     pub const fn with_wait_observation_delay(mut self, delay: Duration) -> Self {
-        self.proxy.wait_observation_delay = delay;
+        self.proxy.timings.wait_observation_delay = delay;
         self
     }
 
@@ -85,7 +85,7 @@ impl SimConfig {
     /// worker to arrive before emitting `ScheduleDiverged`.
     #[must_use]
     pub const fn with_prefix_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.proxy.prefix_arrival_timeout = timeout;
+        self.proxy.timings.prefix_arrival_timeout = timeout;
         self
     }
 
@@ -93,7 +93,7 @@ impl SimConfig {
     /// before dispatching a non-strict step in `WaitAndRelationLocks` mode.
     #[must_use]
     pub const fn with_step_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.proxy.step_arrival_timeout = timeout;
+        self.proxy.timings.step_arrival_timeout = timeout;
         self
     }
 
@@ -101,6 +101,13 @@ impl SimConfig {
     #[must_use]
     pub const fn with_lock_observation(mut self, mode: proxy_config::LockObservationMode) -> Self {
         self.proxy.lock_observation = mode;
+        self
+    }
+
+    /// Configures how `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[must_use]
+    pub const fn with_attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
+        self.proxy.attribution = mode;
         self
     }
 

@@ -35,7 +35,7 @@ with ProxySidecar(upstream, seed=42, reset_sql="TRUNCATE items;") as sidecar:
     worker.done()
 ```
 
-Use `worker.connection_url(custom_url)` when overriding the connection URL, and `AsyncProxySidecar` / `AsyncHarness` / `AsyncWorker` / `AsyncControlRpcClient` for `asyncio` workloads.
+Use `worker.connection_url(custom_url)` when overriding the connection URL, and `AsyncProxySidecar` / `AsyncHarness` / `AsyncWorker` / `AsyncControlRpcClient` for `asyncio` workloads. For dynamic session pooling or unattributed connections, pass `attribution="dynamic_session"` or `attribution="auto_assign"` (via `AttributionMode`) to sidecars, pytest helpers, or runners (`--attribution`), and use `worker.bind_tx_sql()` / `worker.bind_session_sql()` to emit `SELECT set_config('application_name', 'pgsim:<id>', true|false)`.
 
 ## Catch -> Shrink -> Replay Loop
 
@@ -92,7 +92,7 @@ Use `harness.run_workers({1: w1, 2: w2})` when you need explicit worker IDs.
 
 ## API Surface
 
-- **Root (`pgsim`)**: `Harness`, `AsyncHarness`, `Worker`, `AsyncWorker`, `ProxySidecar`, `AsyncProxySidecar`, `ControlRpcClient`, `AsyncControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `replay`, `verify`, `resolve_binary`, result/DTO dataclasses (`ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`, `ReplayResult`, `VerifyResult`, `VerifyEntryResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`), and errors (`PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`).
+- **Root (`pgsim`)**: `Harness`, `AsyncHarness`, `Worker`, `AsyncWorker`, `ProxySidecar`, `AsyncProxySidecar`, `ControlRpcClient`, `AsyncControlRpcClient`, `AttributionMode`, `explore`, `sweep`, `fuzz`, `shrink`, `replay`, `verify`, `resolve_binary`, result/DTO dataclasses (`ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`, `ReplayResult`, `VerifyResult`, `VerifyEntryResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`), and errors (`PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`).
 - **Low-level (`pgsim.protocol`)**: wire framing (`encode_request_line`, `decode_response_line`, `parse_sidecar_event_line`), RPC request/response dataclasses, `PROTOCOL_VERSION`, `SDK_VERSION`, `CLI_SCHEMA_VERSION`, `SidecarConfig`, proof-carrying value types (`WorkerId`, `ChoiceDomain`, `CheckpointLabel`, `HostPort`, `ListenAddress`, `PostgresEndpoint`, `ActiveWorkers`, `HarnessEnv`, `SqlFingerprint`, `NonEmptyCommand`, enums), and URL/env helpers (`parse_host_port`, `rewrite_endpoint_with_app_name`, `parse_active_workers`, `validate_checkpoint_label`).
 - Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers` (`pgsim_sidecar`, `make_sidecar_fixture`, `harness_from_env`, `replay_traces`, `assert_traces_pass`).
 

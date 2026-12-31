@@ -183,17 +183,24 @@ impl<S> Scenario<S> {
         self
     }
 
+    /// Configures how `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[must_use]
+    pub const fn attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
+        self.config.proxy.attribution = mode;
+        self
+    }
+
     /// Configures the maximum wait for terminated backends to leave `pg_stat_activity`.
     #[must_use]
     pub const fn teardown_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.teardown_timeout = timeout;
+        self.config.proxy.timings.teardown_timeout = timeout;
         self
     }
 
     /// Configures the delay before querying `pg_blocking_pids()` for an active unit.
     #[must_use]
     pub const fn wait_observation_delay(mut self, delay: Duration) -> Self {
-        self.config.proxy.wait_observation_delay = delay;
+        self.config.proxy.timings.wait_observation_delay = delay;
         self
     }
 
@@ -201,7 +208,7 @@ impl<S> Scenario<S> {
     /// worker to arrive before emitting `ScheduleDiverged`.
     #[must_use]
     pub const fn prefix_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.prefix_arrival_timeout = timeout;
+        self.config.proxy.timings.prefix_arrival_timeout = timeout;
         self
     }
 
@@ -209,7 +216,7 @@ impl<S> Scenario<S> {
     /// before dispatching a non-strict step in `WaitAndRelationLocks` mode.
     #[must_use]
     pub const fn step_arrival_timeout(mut self, timeout: Duration) -> Self {
-        self.config.proxy.step_arrival_timeout = timeout;
+        self.config.proxy.timings.step_arrival_timeout = timeout;
         self
     }
 
@@ -534,6 +541,73 @@ pub(super) struct ShrinkContext {
     pub(super) estimated_steps: ids::EstimatedSteps,
 }
 
+/// Shared invariant evaluator avoiding `SimOutcome` cloning when worker-error checking
+/// short-circuits.
+pub(super) struct CheckEvaluator<Inv> {
+    upstream: proxy_config::UpstreamEndpoint,
+    worker_errors: check::WorkerErrors,
+    invariant: std::sync::Arc<Inv>,
+}
+
+impl<Inv, InvFut> CheckEvaluator<Inv>
+where
+    Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
+    InvFut: Future<Output = check::CheckResult> + Send,
+{
+    pub(super) async fn eval_owned(
+        &self,
+        outcome: sim::SimOutcome,
+    ) -> Result<crate::sweep::InvariantStatus, error::SimError> {
+        check::evaluate_check(
+            outcome,
+            self.upstream.clone(),
+            self.worker_errors,
+            &*self.invariant,
+        )
+        .await
+    }
+
+    pub(super) fn eval_ref(
+        &self,
+        outcome: &sim::SimOutcome,
+    ) -> impl Future<Output = Result<crate::sweep::InvariantStatus, error::SimError>>
+    + Send
+    + use<Inv, InvFut> {
+        let short_circuit = check::check_worker_errors(outcome, self.worker_errors);
+        let owned = short_circuit.is_none().then(|| outcome.clone());
+        let upstream = self.upstream.clone();
+        let invariant = std::sync::Arc::clone(&self.invariant);
+
+        async move {
+            if let Some(status) = short_circuit {
+                return Ok(status);
+            }
+
+            let Some(outcome) = owned else {
+                return Ok(crate::sweep::InvariantStatus::Held);
+            };
+
+            check::invoke_check(outcome, upstream, &*invariant).await
+        }
+    }
+}
+
+impl Scenario<Ready> {
+    /// Builds a shared invariant evaluator reusing one `Arc`-wrapped closure across exploration,
+    /// fuzz, sweep, and shrink builders.
+    pub(super) fn check_evaluator<Inv>(
+        &self,
+        worker_errors: check::WorkerErrors,
+        invariant: Inv,
+    ) -> CheckEvaluator<Inv> {
+        CheckEvaluator {
+            upstream: self.config.proxy.upstream.clone(),
+            worker_errors,
+            invariant: std::sync::Arc::new(invariant),
+        }
+    }
+}
+
 /// Saves the failing trace (if configured) and runs optional delta-debugging auto-shrink,
 /// overwriting `trace_path` with the minimized trace only when a strictly smaller reproducing trace
 /// is captured.
@@ -542,11 +616,11 @@ pub(super) async fn finalize_failing_run<Inv, InvFut>(
     shrink_ctx: ShrinkContext,
     options: &RunOptions,
     failing_trace: Option<&trace::Trace>,
-    eval_fallible: &Inv,
+    evaluator: &CheckEvaluator<Inv>,
 ) -> Result<(Option<crate_shrink::ShrinkOutcome>, Option<PathBuf>), error::SimError>
 where
-    Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-    InvFut: Future<Output = Result<crate::sweep::InvariantStatus, error::SimError>> + Send,
+    Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
+    InvFut: Future<Output = check::CheckResult> + Send,
 {
     let trace_path = options.trace_path.as_deref();
     let mut saved_path = trace_io::save_trace_if_set(trace_path, failing_trace).await?;
@@ -554,13 +628,14 @@ where
     let shrunk = match (options.auto_shrink, failing_trace) {
         (AutoShrink::Enabled, Some(recorded)) => {
             let outcome =
-                shrink::shrink_with_lock_observation(scenario, recorded, shrink_ctx, eval_fallible)
-                    .await?;
+                shrink::shrink_with_lock_observation(scenario, recorded, shrink_ctx, |outcome| {
+                    evaluator.eval_owned(outcome)
+                })
+                .await?;
 
-            if outcome.reproduced()
-                && outcome.final_size() < outcome.initial_size()
+            if let Some(minimized) = outcome.minimized_trace()
                 && let Some(updated_path) =
-                    trace_io::save_trace_if_set(trace_path, outcome.trace.as_ref()).await?
+                    trace_io::save_trace_if_set(trace_path, Some(minimized)).await?
             {
                 saved_path = Some(updated_path);
             }
@@ -632,9 +707,12 @@ mod tests {
         assert_eq!(s.fault_policy, fault::FaultPolicy::permissive());
         assert_eq!(s.pct.max_preemptions, ids::PreemptionBound(5));
         assert_eq!(s.pct.yield_budget, budget);
-        assert_eq!(s.config.proxy.teardown_timeout, teardown);
-        assert_eq!(s.config.proxy.wait_observation_delay, wait_delay);
-        assert_eq!(s.config.proxy.prefix_arrival_timeout, prefix_timeout);
+        assert_eq!(s.config.proxy.timings.teardown_timeout, teardown);
+        assert_eq!(s.config.proxy.timings.wait_observation_delay, wait_delay);
+        assert_eq!(
+            s.config.proxy.timings.prefix_arrival_timeout,
+            prefix_timeout
+        );
 
         let sweep_builder = s
             .sweep()
@@ -744,11 +822,8 @@ mod tests {
         let expected_initial = report.initial_size;
         let expected_final = report.final_size;
         let expected_evals = report.evaluations;
-        let shrink_outcome = crate_shrink::ShrinkOutcome::new(
-            crate_shrink::ReproductionStatus::Reproduced,
-            report,
-            Some(min_trace.clone()),
-        );
+        let shrink_outcome =
+            crate_shrink::ShrinkOutcome::reproduced_outcome(report, Some(min_trace.clone()));
 
         assert!(shrink_outcome.reproduced());
         assert_eq!(
@@ -759,7 +834,7 @@ mod tests {
         assert_eq!(shrink_outcome.initial_size(), expected_initial);
         assert_eq!(shrink_outcome.final_size(), expected_final);
         assert_eq!(shrink_outcome.evaluations(), expected_evals);
-        assert_eq!(shrink_outcome.minimal(), &shrink_outcome.report.minimal);
+        assert_eq!(shrink_outcome.minimal(), &shrink_outcome.report().minimal);
         assert_eq!(shrink_outcome.trace(), Some(&min_trace));
 
         let saved_path = PathBuf::from("out.trace");

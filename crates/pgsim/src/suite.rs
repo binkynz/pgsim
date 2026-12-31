@@ -431,6 +431,10 @@ pub enum RuntimeFailureKind {
     DuplicateWorker,
     /// Trace suite loading error.
     TraceLoad,
+    /// Trace suite was constructed with zero `.trace` entries.
+    EmptyTraceSuite,
+    /// A trace suite entry failed `name` or `path` validation.
+    InvalidTraceSuiteEntry,
     /// Unrecognized future `SimError` variant.
     Other,
 }
@@ -447,10 +451,84 @@ impl fmt::Display for RuntimeFailureKind {
             Self::NoWorkersRegistered => "no_workers_registered",
             Self::DuplicateWorker => "duplicate_worker",
             Self::TraceLoad => "trace_load",
+            Self::EmptyTraceSuite => "empty_trace_suite",
+            Self::InvalidTraceSuiteEntry => "invalid_trace_suite_entry",
             Self::Other => "other",
         };
 
         f.write_str(label)
+    }
+}
+
+/// Maps a per-trace [`error::SimError`] into a structured [`TraceFailureKind`].
+pub(crate) fn classify_sim_error(err: &error::SimError) -> TraceFailureKind {
+    if let Some(div) = err.schedule_diverged_expected() {
+        return TraceFailureKind::ScheduleDiverged {
+            expected: div.expected,
+        };
+    }
+
+    if let Some(index) = err.choice_diverged_index() {
+        return TraceFailureKind::ChoiceDiverged { index };
+    }
+
+    if let Some(worker) = err.unknown_worker_id() {
+        return TraceFailureKind::UnknownWorker { worker };
+    }
+
+    match err {
+        error::SimError::WorkerFailed { worker, message } => TraceFailureKind::WorkerFailed {
+            worker: *worker,
+            message: message.clone(),
+        },
+        error::SimError::WorkerPanicked { worker, detail } => TraceFailureKind::WorkerPanicked {
+            worker: *worker,
+            detail: detail.clone(),
+        },
+        error::SimError::ScheduleDiverged { expected } => TraceFailureKind::ScheduleDiverged {
+            expected: *expected,
+        },
+        error::SimError::Proxy(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::Proxy,
+            message: err.to_string(),
+        },
+        error::SimError::Core(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::Core,
+            message: err.to_string(),
+        },
+        #[cfg(feature = "tokio-postgres")]
+        error::SimError::Postgres(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::Postgres,
+            message: err.to_string(),
+        },
+        error::SimError::Io(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::Io,
+            message: err.to_string(),
+        },
+        error::SimError::Check(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::Check,
+            message: err.to_string(),
+        },
+        error::SimError::NoWorkersRegistered => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::NoWorkersRegistered,
+            message: err.to_string(),
+        },
+        error::SimError::DuplicateWorker(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::DuplicateWorker,
+            message: err.to_string(),
+        },
+        error::SimError::TraceLoadFailed(_) => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::TraceLoad,
+            message: err.to_string(),
+        },
+        error::SimError::EmptyTraceSuite => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::EmptyTraceSuite,
+            message: err.to_string(),
+        },
+        error::SimError::InvalidTraceSuiteEntry { .. } => TraceFailureKind::Runtime {
+            kind: RuntimeFailureKind::InvalidTraceSuiteEntry,
+            message: err.to_string(),
+        },
     }
 }
 

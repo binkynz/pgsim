@@ -61,6 +61,32 @@ impl FromStr for FaultSpecArg {
     }
 }
 
+/// CLI flag selecting how `pgsim-proxy` attributes accepted client connections to logical workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum AttributionModeArg {
+    /// Only connections presenting startup `application_name=pgsim:<id>` are managed.
+    #[default]
+    Explicit,
+    /// Connections without `pgsim:<id>` attach unbound and rebind on `ParameterStatus`.
+    DynamicSession,
+    /// Connections without `pgsim:<id>` deterministically receive a minted worker ID.
+    AutoAssign,
+}
+
+impl AttributionModeArg {
+    /// Converts this CLI flag value into a [`proxy_config::AttributionMode`].
+    pub(crate) fn to_attribution_mode(self) -> proxy_config::AttributionMode {
+        match self {
+            Self::Explicit => proxy_config::AttributionMode::Explicit,
+            Self::DynamicSession => proxy_config::AttributionMode::DynamicSession,
+            Self::AutoAssign => {
+                proxy_config::AttributionMode::AutoAssign(proxy_config::AutoAssignConfig::default())
+            }
+        }
+    }
+}
+
 /// CLI flag selecting a wire boundary site kind accepted by `pgsim sweep --site-kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "snake_case")]
@@ -220,6 +246,8 @@ pub(crate) struct ParsedHarnessArgs {
     pub(crate) setup_sql: Option<String>,
     /// Optional SQL executed on the control connection before every run.
     pub(crate) reset_sql: Option<String>,
+    /// Connection-to-worker attribution mode passed to the simulation proxy.
+    pub(crate) attribution: proxy_config::AttributionMode,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     pub(crate) trace_out: Option<PathBuf>,
 }
@@ -246,6 +274,9 @@ pub(crate) struct ExternalHarnessArgs {
     /// Optional SQL executed on the control connection before each run.
     #[arg(long)]
     pub(crate) reset_sql: Option<String>,
+    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
+    pub(crate) attribution: AttributionModeArg,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
@@ -264,6 +295,7 @@ impl ExternalHarnessArgs {
             upstream: self.upstream,
             setup_sql: self.setup_sql,
             reset_sql: self.reset_sql,
+            attribution: self.attribution.to_attribution_mode(),
             trace_out: self.trace_out,
         })
     }
@@ -292,6 +324,9 @@ pub(crate) struct ServerListenArgs {
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = FaultPolicyArg::Strict)]
     pub(crate) fault_policy: FaultPolicyArg,
+    /// How `pgsim-proxy` attributes accepted client connections to logical workers.
+    #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
+    pub(crate) attribution: AttributionModeArg,
     /// Optional output path for the redacted `.trace` v1 JSON file.
     ///
     /// Sidecar `proxy` / `replay` (without `-- <cmd>`) write `--trace-out` on completion.
@@ -482,5 +517,144 @@ mod tests {
         for &(args, needle) in cases {
             assert_cli_parse_error(args, needle);
         }
+    }
+
+    #[test]
+    fn attribution_flag_parses_on_all_supported_subcommands() {
+        let upstream = "postgres://postgres@127.0.0.1:1/postgres";
+        let commands: &[(&str, &[&str])] = &[
+            ("proxy", &["pgsim", "proxy", "--upstream", upstream]),
+            (
+                "replay",
+                &["pgsim", "replay", "in.trace", "--upstream", upstream],
+            ),
+            (
+                "replay_oneshot",
+                &[
+                    "pgsim",
+                    "replay",
+                    "in.trace",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "dynamic_session",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "sweep",
+                &[
+                    "pgsim",
+                    "sweep",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "auto_assign",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "shrink",
+                &[
+                    "pgsim",
+                    "shrink",
+                    "in.trace",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "dynamic_session",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "explore",
+                &[
+                    "pgsim",
+                    "explore",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "auto_assign",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "fuzz",
+                &[
+                    "pgsim",
+                    "fuzz",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "dynamic_session",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "verify",
+                &[
+                    "pgsim",
+                    "verify",
+                    "./traces",
+                    "--upstream",
+                    upstream,
+                    "--attribution",
+                    "auto_assign",
+                    "--",
+                    "true",
+                ],
+            ),
+        ];
+
+        for &(label, base_argv) in commands {
+            let cli = crate::Cli::try_parse_from(base_argv)
+                .unwrap_or_else(|e| panic!("failed parsing {label}: {e}"));
+            match cli.command {
+                crate::Command::Proxy(cmd) => {
+                    assert_eq!(cmd.server.attribution, AttributionModeArg::Explicit);
+                }
+                crate::Command::Replay(cmd) => {
+                    let expected = if label == "replay_oneshot" {
+                        AttributionModeArg::DynamicSession
+                    } else {
+                        AttributionModeArg::Explicit
+                    };
+                    assert_eq!(cmd.server.attribution, expected);
+                }
+                crate::Command::Sweep(cmd) => {
+                    assert_eq!(cmd.harness.attribution, AttributionModeArg::AutoAssign);
+                }
+                crate::Command::Shrink(cmd) => {
+                    assert_eq!(cmd.harness.attribution, AttributionModeArg::DynamicSession);
+                }
+                crate::Command::Explore(cmd) => {
+                    assert_eq!(cmd.harness.attribution, AttributionModeArg::AutoAssign);
+                }
+                crate::Command::Fuzz(cmd) => {
+                    assert_eq!(cmd.harness.attribution, AttributionModeArg::DynamicSession);
+                }
+                crate::Command::Verify(cmd) => {
+                    assert_eq!(cmd.attribution, AttributionModeArg::AutoAssign);
+                }
+                other => panic!("unexpected command variant for {label}: {other:?}"),
+            }
+        }
+
+        assert_cli_parse_error(
+            &[
+                "pgsim",
+                "proxy",
+                "--upstream",
+                upstream,
+                "--attribution",
+                "invalid_mode",
+            ],
+            "invalid_mode",
+        );
     }
 }

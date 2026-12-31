@@ -342,11 +342,11 @@ impl ShrinkCmd {
         let started = Instant::now();
         let parsed = self.harness.parse_command()?;
         let upstream = parsed.upstream.clone();
-        let raw = trace_io::read(&self.trace_path)?;
-        let recorded = trace::Trace::from_json(&raw)?;
+        let recorded = trace_io::read_and_parse(&self.trace_path)?;
         let fault_policy = self.fault_policy.to_fault_policy();
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql);
+            .with_reset_sql(parsed.reset_sql)
+            .with_attribution(parsed.attribution);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

@@ -28,7 +28,10 @@ macro_rules! nz {
 pub use pgsim_core as core;
 pub use pgsim_proxy::{
     broker::{BrokerOutcome, BrokerStatus, RunArtifacts},
-    config::{LockObservationMode, PgScheme, ProxyConfig, UpstreamEndpoint},
+    config::{
+        AttributionMode, AutoAssignConfig, DisconnectPolicy, LockObservationMode, PgScheme,
+        ProxyConfig, ProxyTimings, UpstreamEndpoint,
+    },
     error::ProxyError,
     pg_control::{DoctorCheck, DoctorReport, DoctorStatus},
 };

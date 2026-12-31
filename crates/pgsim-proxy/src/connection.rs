@@ -106,8 +106,8 @@ pub(super) struct WaitPollTimings {
 impl WaitPollTimings {
     pub(super) const fn from_config(cfg: &config::ProxyConfig) -> Self {
         Self {
-            observation_delay: cfg.wait_observation_delay,
-            poll_interval: cfg.lock_poll_interval,
+            observation_delay: cfg.timings.wait_observation_delay,
+            poll_interval: cfg.timings.lock_poll_interval,
         }
     }
 }

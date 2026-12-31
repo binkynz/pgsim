@@ -9,7 +9,7 @@ use pgwire_core::cancel;
 use tokio::sync::watch;
 
 use super::{connections, effects, handle, ledger};
-use crate::{broker, error};
+use crate::{broker, config, error};
 
 mod control;
 mod scheduling;
@@ -186,6 +186,15 @@ struct SimEngines<P, O, F> {
     choice_oracle: Box<dyn choice::ChoiceOracle + Send>,
 }
 
+/// Monotonic cursor for deterministic worker ID minting in `AttributionMode::AutoAssign`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AutoAssignCursor {
+    #[default]
+    Disabled,
+    Next(u32),
+    Exhausted,
+}
+
 /// Pure synchronous state machine for [`broker::SimBroker`].
 ///
 /// Every transition returns a `Vec<effects::BrokerEffect>` for [`effects::ControlExecutor`] to
@@ -194,6 +203,7 @@ pub(super) struct BrokerState<P, O, F> {
     config: broker::BrokerConfig,
     engines: SimEngines<P, O, F>,
     connections: connections::ConnectionRegistry,
+    auto_assign_cursor: AutoAssignCursor,
     ledger: ledger::RunLedger,
     shutdown_tx: watch::Sender<broker::ShutdownSignal>,
     health: BrokerHealth,
@@ -226,6 +236,10 @@ where
         shutdown_tx: watch::Sender<broker::ShutdownSignal>,
     ) -> Self {
         let seed = config.seed;
+        let auto_assign_cursor = match config.proxy.attribution {
+            config::AttributionMode::AutoAssign(cfg) => AutoAssignCursor::Next(cfg.first_worker.0),
+            _ => AutoAssignCursor::Disabled,
+        };
         let unified_coordinator =
             coordinator.map_observer(|obs| observer::Tee::new(observer::TraceRecorder::new(), obs));
 
@@ -237,6 +251,7 @@ where
                 choice_oracle: Box::new(choice::SeededChoices::new(seed)),
             },
             connections: connections::ConnectionRegistry::new(),
+            auto_assign_cursor,
             ledger: ledger::RunLedger::new(),
             shutdown_tx,
             health: BrokerHealth::healthy(),
@@ -248,7 +263,7 @@ where
     }
 
     pub(super) const fn teardown_timeout(&self) -> std::time::Duration {
-        self.config.proxy.teardown_timeout
+        self.config.proxy.timings.teardown_timeout
     }
 
     pub(super) const fn arrival_deadline(&self) -> Option<tokio::time::Instant> {
@@ -479,12 +494,8 @@ where
             handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Checkpoint { reply, .. }) => {
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
-            handle::BrokerCmd::Control(handle::ControlCmd::DetachConnection {
-                conn,
-                worker,
-                reply,
-            }) => {
-                let _ = reply.send(self.do_detach_connection(conn, worker));
+            handle::BrokerCmd::Control(handle::ControlCmd::DetachConnection { conn, reply }) => {
+                let _ = reply.send(self.do_detach_connection(conn));
             }
             handle::BrokerCmd::Control(handle::ControlCmd::TeardownAndTerminate {
                 conn,
@@ -517,7 +528,18 @@ where
             handle::BrokerCmd::Choice(handle::ChoiceCmd::Choose { reply, .. }) => {
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
-            handle::BrokerCmd::Control(handle::ControlCmd::AttachConnection { reply, .. }) => {
+            handle::BrokerCmd::Control(
+                handle::ControlCmd::AttachConnection { reply, .. }
+                | handle::ControlCmd::AttachUnbound { reply, .. },
+            ) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::AttachAutoAssigned {
+                reply, ..
+            }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Control(handle::ControlCmd::RebindConnection { reply, .. }) => {
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
             handle::BrokerCmd::Control(handle::ControlCmd::ObserveBlocked { reply, .. }) => {
@@ -638,12 +660,23 @@ where
             handle::ControlCmd::AttachConnection { worker, pid, reply } => {
                 let _ = reply.send(self.do_attach_connection(worker, pid));
             }
-            handle::ControlCmd::DetachConnection {
+            handle::ControlCmd::AttachUnbound { pid, reply } => {
+                let _ = reply.send(Ok(self.connections.attach_unbound(pid)));
+            }
+            handle::ControlCmd::AttachAutoAssigned { pid, reply } => {
+                let _ = reply.send(self.do_attach_auto_assigned(pid));
+            }
+            handle::ControlCmd::RebindConnection {
                 conn,
-                worker,
+                target,
                 reply,
             } => {
-                let _ = reply.send(self.do_detach_connection(conn, worker));
+                let res = self.do_rebind_connection(conn, target);
+                let _ = reply.send(res);
+                self.pump_decisions(out);
+            }
+            handle::ControlCmd::DetachConnection { conn, reply } => {
+                let _ = reply.send(self.do_detach_connection(conn));
                 self.pump_decisions(out);
             }
             handle::ControlCmd::ObserveBlocked {
@@ -706,6 +739,89 @@ where
         }
 
         Ok(self.connections.attach(worker, pid))
+    }
+
+    fn do_attach_auto_assigned(
+        &mut self,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<(ids::ConnectionId, ids::WorkerId), error::ProxyError> {
+        let config::AttributionMode::AutoAssign(auto_cfg) = self.config.proxy.attribution else {
+            return Err(error::ProxyError::UnhandledSchedulerState {
+                context: "attach_auto_assigned",
+                state: format!("{:?}", self.config.proxy.attribution),
+            });
+        };
+
+        let mut candidate = match self.auto_assign_cursor {
+            AutoAssignCursor::Disabled => {
+                return Err(error::ProxyError::UnhandledSchedulerState {
+                    context: "attach_auto_assigned",
+                    state: "AutoAssignCursor::Disabled".to_owned(),
+                });
+            }
+            AutoAssignCursor::Next(next) => next,
+            AutoAssignCursor::Exhausted => {
+                return Err(error::ProxyError::WorkerIdExhausted {
+                    first_worker: auto_cfg.first_worker,
+                });
+            }
+        };
+
+        loop {
+            let worker = ids::WorkerId(candidate);
+            let taken = self.engines.coordinator.worker_state(worker).is_some()
+                || self.connections.has_worker(worker);
+
+            if !taken {
+                self.auto_assign_cursor = match candidate.checked_add(1) {
+                    Some(next) => AutoAssignCursor::Next(next),
+                    None => AutoAssignCursor::Exhausted,
+                };
+                self.ensure_worker_registered(worker)?;
+                let conn = self.connections.attach(worker, pid);
+                self.connections.set_worker_lifecycle(
+                    worker,
+                    connections::WorkerLifecycle::AutoAssigned(auto_cfg.on_disconnect),
+                );
+
+                return Ok((conn, worker));
+            }
+
+            candidate = candidate.checked_add(1).ok_or_else(|| {
+                self.auto_assign_cursor = AutoAssignCursor::Exhausted;
+                error::ProxyError::WorkerIdExhausted {
+                    first_worker: auto_cfg.first_worker,
+                }
+            })?;
+        }
+    }
+
+    fn do_rebind_connection(
+        &mut self,
+        conn: ids::ConnectionId,
+        target: broker::ConnectionBinding,
+    ) -> Result<(), error::ProxyError> {
+        if let broker::ConnectionBinding::Bound(new_worker) = target {
+            self.connections.check_rebindable(conn)?;
+            self.ensure_worker_registered(new_worker)?;
+        }
+
+        let outcome = self.connections.rebind(conn, target)?;
+        if let connections::RebindOutcome::Rebound {
+            from: broker::ConnectionBinding::Bound(old_worker),
+            ..
+        } = outcome
+        {
+            if !self.connections.has_connections(old_worker)
+                && self.take_should_finish_done(old_worker)
+            {
+                return self.finish_worker_done(old_worker);
+            }
+
+            self.park_if_idle(old_worker);
+        }
+
+        Ok(())
     }
 
     fn handle_request_step(
@@ -809,15 +925,20 @@ where
         Ok(())
     }
 
-    fn do_detach_connection(
-        &mut self,
-        conn: ids::ConnectionId,
-        worker: ids::WorkerId,
-    ) -> Result<(), error::ProxyError> {
-        let (was_active, has_remaining) = self.connections.detach(conn, worker);
+    fn do_detach_connection(&mut self, conn: ids::ConnectionId) -> Result<(), error::ProxyError> {
+        let (worker, was_active, has_remaining) = match self.connections.detach(conn) {
+            connections::DetachOutcome::Missing | connections::DetachOutcome::Unbound => {
+                return Ok(());
+            }
+            connections::DetachOutcome::Bound {
+                worker,
+                was_active,
+                has_remaining,
+            } => (worker, was_active, has_remaining),
+        };
 
         if !has_remaining {
-            if self.connections.take_done_pending(worker) {
+            if self.take_should_finish_done(worker) {
                 return self.finish_worker_done(worker);
             }
 
@@ -849,16 +970,7 @@ where
 
         if was_active || !has_remaining {
             self.release_removed_step_state(worker)?;
-
-            if !self.connections.has_waiters(worker)
-                && !self.connections.worker_has_active(worker)
-                && matches!(
-                    self.engines.coordinator.worker_state(worker),
-                    Some(coordinator::WorkerState::Runnable)
-                )
-            {
-                let _ = self.engines.coordinator.mark_parked(worker);
-            }
+            self.park_if_idle(worker);
         }
 
         Ok(())
@@ -1123,5 +1235,65 @@ where
     #[cfg(test)]
     pub(super) fn test_ensure_registered(&mut self, worker: ids::WorkerId) {
         self.ensure_worker_registered(worker).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_attach_unbound(
+        &mut self,
+        pid: Option<cancel::BackendPid>,
+    ) -> ids::ConnectionId {
+        self.connections.attach_unbound(pid)
+    }
+
+    /// Clears `done_pending` and returns `true` when `worker` should transition to `Done`
+    /// because an explicit `done()` was recorded or auto-assign `MarkDone` applies with no queued
+    /// waiters.
+    pub(super) fn take_should_finish_done(&mut self, worker: ids::WorkerId) -> bool {
+        let done_pending = self.connections.take_done_pending(worker);
+        let auto_done =
+            self.connections.is_auto_mark_done(worker) && !self.connections.has_waiters(worker);
+
+        done_pending || auto_done
+    }
+
+    /// Parks `worker` when it is currently `Runnable` with neither queued waiters nor active
+    /// in-flight connections.
+    pub(super) fn park_if_idle(&mut self, worker: ids::WorkerId) {
+        if !self.connections.has_waiters(worker)
+            && !self.connections.worker_has_active(worker)
+            && matches!(
+                self.engines.coordinator.worker_state(worker),
+                Some(coordinator::WorkerState::Runnable)
+            )
+        {
+            let _ = self.engines.coordinator.mark_parked(worker);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_attach_auto_assigned(
+        &mut self,
+        pid: Option<cancel::BackendPid>,
+    ) -> Result<(ids::ConnectionId, ids::WorkerId), error::ProxyError> {
+        self.do_attach_auto_assigned(pid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_rebind(
+        &mut self,
+        conn: ids::ConnectionId,
+        target: broker::ConnectionBinding,
+    ) -> Result<(), error::ProxyError> {
+        self.do_rebind_connection(conn, target)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_detach(&mut self, conn: ids::ConnectionId) -> Result<(), error::ProxyError> {
+        self.do_detach_connection(conn)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_worker_for_pid(&self, pid: cancel::BackendPid) -> Option<ids::WorkerId> {
+        self.connections.worker_for_pid(pid)
     }
 }

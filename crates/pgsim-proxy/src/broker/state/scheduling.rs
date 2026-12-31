@@ -114,7 +114,7 @@ where
                 .is_some_and(|state| state.is_timed_out(current_step, target_kind));
 
             if !awaiting_arrival
-                || self.config.proxy.prefix_arrival_timeout.is_zero()
+                || self.config.proxy.timings.prefix_arrival_timeout.is_zero()
                 || already_timed_out
             {
                 self.clear_arrival_deadline();
@@ -122,14 +122,17 @@ where
             }
 
             if let Some(state) = self.health.arrival_wait_mut() {
-                state.arm_if_different(target_kind, self.config.proxy.prefix_arrival_timeout);
+                state.arm_if_different(
+                    target_kind,
+                    self.config.proxy.timings.prefix_arrival_timeout,
+                );
             }
 
             return true;
         }
 
         if self.config.proxy.lock_observation != config::LockObservationMode::WaitAndRelationLocks
-            || self.config.proxy.step_arrival_timeout.is_zero()
+            || self.config.proxy.timings.step_arrival_timeout.is_zero()
         {
             self.clear_arrival_deadline();
             return false;
@@ -150,7 +153,7 @@ where
         }
 
         if let Some(state) = self.health.arrival_wait_mut() {
-            state.arm_if_different(target_kind, self.config.proxy.step_arrival_timeout);
+            state.arm_if_different(target_kind, self.config.proxy.timings.step_arrival_timeout);
         }
 
         true
@@ -179,21 +182,8 @@ where
     }
 
     fn park_idle_runnable_workers(&mut self) {
-        let idle: Vec<ids::WorkerId> = self
-            .connections
-            .registered_workers()
-            .into_iter()
-            .filter(|&worker| {
-                matches!(
-                    self.engines.coordinator.worker_state(worker),
-                    Some(coordinator::WorkerState::Runnable)
-                ) && !self.connections.has_waiters(worker)
-                    && !self.connections.worker_has_active(worker)
-            })
-            .collect();
-
-        for worker in idle {
-            let _ = self.engines.coordinator.mark_parked(worker);
+        for worker in self.connections.registered_workers() {
+            self.park_if_idle(worker);
         }
     }
 
@@ -226,7 +216,7 @@ where
 
                 let targets = self.connections.live_pids_for_worker(worker);
                 let delay = if delayed_drain_worker == Some(worker) {
-                    self.config.proxy.lock_poll_interval
+                    self.config.proxy.timings.lock_poll_interval
                 } else {
                     Duration::ZERO
                 };
@@ -269,7 +259,7 @@ where
 
             if !self.connections.has_waiters(worker) && !self.connections.worker_has_active(worker)
             {
-                let _ = self.engines.coordinator.mark_parked(worker);
+                self.park_if_idle(worker);
             } else {
                 let _ = self.engines.coordinator.mark_runnable(worker);
             }

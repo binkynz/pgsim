@@ -10,7 +10,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use pgsim_core::{fault, observer, trace};
+use pgsim_core::{fault, ids, observer, trace};
 use pgwire_core::{
     backend, cancel, command_tag, frame, frontend, session, sqlstate, version, wire,
 };
@@ -24,48 +24,56 @@ mod unit;
 pub(super) use unit::{ExtendedBatchGrant, RfqDisposition, StepOwnership, UnitKind, WaitProbe};
 
 /// Pre-scanned payload for an injectable frontend unit (`Query`, `Execute`, or `FunctionCall`).
-pub(super) enum InjectablePlan {
+///
+/// Carries the borrowed wire fields directly so [`ConnectionPipeline::commit_injectable`] cannot
+/// pair a plan with a mismatched [`frontend::FrontendView`].
+pub(super) enum InjectablePlan<'a> {
     /// Simple query (`'Q'`), always synced immediately.
-    SimpleQuery(sql_scan::ScannedSql),
+    SimpleQuery {
+        sql: wire::WireStr<'a>,
+        scanned: sql_scan::ScannedSql,
+    },
     /// Extended `Execute` (`'E'`), carrying whether the active unsynced batch holds a grant.
     ExtendedExecute {
+        portal: wire::WireStr<'a>,
+        max_rows: i32,
         batch_grant: ExtendedBatchGrant,
         meta: Option<catalog::PreparedMeta>,
     },
     /// Legacy fast-path `FunctionCall` (`'F'`), always synced immediately without closing portals.
-    FunctionCall,
+    FunctionCall { raw_payload: &'a [u8] },
 }
 
-impl InjectablePlan {
+impl InjectablePlan<'_> {
     pub(super) const fn unit_kind(&self) -> UnitKind {
         match self {
-            Self::SimpleQuery(_) | Self::FunctionCall => UnitKind::Simple,
+            Self::SimpleQuery { .. } | Self::FunctionCall { .. } => UnitKind::Simple,
             Self::ExtendedExecute { .. } => UnitKind::Extended,
         }
     }
 
     pub(super) const fn batch_grant(&self) -> ExtendedBatchGrant {
         match self {
-            Self::SimpleQuery(_) | Self::FunctionCall => ExtendedBatchGrant::NotHeld,
+            Self::SimpleQuery { .. } | Self::FunctionCall { .. } => ExtendedBatchGrant::NotHeld,
             Self::ExtendedExecute { batch_grant, .. } => *batch_grant,
         }
     }
 
     pub(super) fn sql_fingerprint(&self) -> Option<trace::SqlFingerprint> {
         match self {
-            Self::SimpleQuery(scanned) => Some(scanned.fingerprint),
+            Self::SimpleQuery { scanned, .. } => Some(scanned.fingerprint),
             Self::ExtendedExecute { meta, .. } => meta.as_ref().map(|m| m.fingerprint),
-            Self::FunctionCall => None,
+            Self::FunctionCall { .. } => None,
         }
     }
 
     pub(super) fn tx_control(&self) -> fault::TxControlSite {
         match self {
-            Self::SimpleQuery(scanned) => scanned.tx_control_site(),
+            Self::SimpleQuery { scanned, .. } => scanned.tx_control_site(),
             Self::ExtendedExecute { meta, .. } => meta
                 .as_ref()
                 .map_or(fault::TxControlSite::Regular, |m| m.tx_control),
-            Self::FunctionCall => fault::TxControlSite::Regular,
+            Self::FunctionCall { .. } => fault::TxControlSite::Regular,
         }
     }
 
@@ -81,9 +89,9 @@ impl InjectablePlan {
 ///
 /// Dropping a plan without calling its matching commit method leaves the pipeline completely
 /// untouched.
-pub(super) enum FrontendPlan {
+pub(super) enum FrontendPlan<'a> {
     /// Simple query or extended `Execute` eligible for broker scheduling and fault injection.
-    Injectable(InjectablePlan),
+    Injectable(InjectablePlan<'a>),
     /// Extended `Sync` (`'S'`) closing the current extended batch.
     ExtendedSync,
     /// Cache/control/data frame forwarded without acquiring a broker step.
@@ -205,12 +213,23 @@ pub(super) enum BackendOutcome {
     Disconnect,
 }
 
+/// Deferred dynamic binding transition observed from PostgreSQL `ParameterStatus`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PendingAppNameBinding {
+    /// No `application_name` update is waiting to be applied.
+    #[default]
+    Unchanged,
+    /// Rebind to this target once the pipeline is completely idle.
+    Rebind(broker::ConnectionBinding),
+}
+
 /// Unified sans-IO state machine for one managed proxied connection.
 pub(crate) struct ConnectionPipeline {
     session: session::Session,
     catalog: catalog::PreparedCatalog,
     isolation: isolation::TxIsolationState,
     units: VecDeque<unit::InFlightUnit>,
+    pending_binding: PendingAppNameBinding,
 }
 
 impl ConnectionPipeline {
@@ -221,7 +240,25 @@ impl ConnectionPipeline {
             catalog: catalog::PreparedCatalog::new(),
             isolation: isolation::TxIsolationState::new(),
             units: VecDeque::new(),
+            pending_binding: PendingAppNameBinding::Unchanged,
         }
+    }
+
+    /// Returns `true` when no execution unit or internal sync barrier is in flight.
+    pub(super) fn is_idle(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    /// Takes any deferred `application_name` rebind once the pipeline is completely idle.
+    ///
+    /// Returns [`PendingAppNameBinding::Unchanged`] and retains the pending update while any unit
+    /// remains in flight so rebinding cannot cross a step boundary.
+    pub(super) fn take_pending_binding_if_idle(&mut self) -> PendingAppNameBinding {
+        if !self.units.is_empty() {
+            return PendingAppNameBinding::Unchanged;
+        }
+
+        std::mem::take(&mut self.pending_binding)
     }
 
     /// Returns the protocol version negotiated for this connection.
@@ -303,10 +340,10 @@ impl ConnectionPipeline {
     /// units finish while awaiting a broker step grant.
     pub(super) fn isolation_for_plan(
         &self,
-        plan: &InjectablePlan,
+        plan: &InjectablePlan<'_>,
     ) -> Option<fault::IsolationLevel> {
         match plan {
-            InjectablePlan::SimpleQuery(scanned) => {
+            InjectablePlan::SimpleQuery { scanned, .. } => {
                 let mut preview = self.catalog.preview_pending_state(self.isolation.clone());
                 if scanned.statements.len() > 1 {
                     for stmt in &scanned.statements[..scanned.statements.len() - 1] {
@@ -315,7 +352,7 @@ impl ConnectionPipeline {
                 }
                 preview.effective()
             }
-            InjectablePlan::ExtendedExecute { .. } | InjectablePlan::FunctionCall => self
+            InjectablePlan::ExtendedExecute { .. } | InjectablePlan::FunctionCall { .. } => self
                 .catalog
                 .preview_pending_state(self.isolation.clone())
                 .effective(),
@@ -323,24 +360,26 @@ impl ConnectionPipeline {
     }
 
     /// Read-only Phase 1 frontend planner performing zero state mutation.
-    pub(super) fn plan_frontend(&self, view: &frontend::FrontendView<'_>) -> FrontendPlan {
+    pub(super) fn plan_frontend<'a>(&self, view: &frontend::FrontendView<'a>) -> FrontendPlan<'a> {
         match view {
             frontend::FrontendView::Terminate => FrontendPlan::Terminated,
             frontend::FrontendView::Query { sql } => {
                 let scanned = sql_scan::scan_sql(sql.as_str());
 
-                FrontendPlan::Injectable(InjectablePlan::SimpleQuery(scanned))
+                FrontendPlan::Injectable(InjectablePlan::SimpleQuery { sql: *sql, scanned })
             }
-            frontend::FrontendView::Execute { portal, .. } => {
+            frontend::FrontendView::Execute { portal, max_rows } => {
                 let meta = self.catalog.resolve_portal(portal.as_str());
 
                 FrontendPlan::Injectable(InjectablePlan::ExtendedExecute {
+                    portal: *portal,
+                    max_rows: *max_rows,
                     batch_grant: self.extended_batch_grant(),
                     meta,
                 })
             }
-            frontend::FrontendView::FunctionCall { .. } => {
-                FrontendPlan::Injectable(InjectablePlan::FunctionCall)
+            frontend::FrontendView::FunctionCall { raw_payload } => {
+                FrontendPlan::Injectable(InjectablePlan::FunctionCall { raw_payload })
             }
             frontend::FrontendView::Sync => FrontendPlan::ExtendedSync,
             _ => FrontendPlan::PassThrough,
@@ -400,40 +439,38 @@ impl ConnectionPipeline {
     /// Commits an injectable `Query`, `Execute`, or `FunctionCall` plan with its broker step
     /// ownership and lock-wait probe configuration.
     ///
+    /// Because `plan` carries the borrowed wire fields of its originating
+    /// [`frontend::FrontendView`], mismatched plan/view pairings are unrepresentable.
+    ///
     /// # Errors
     ///
     /// Returns [`error::ProxyError::Wire`] if the session rejects the message.
     pub(super) fn commit_injectable(
         &mut self,
-        view: &frontend::FrontendView<'_>,
-        plan: InjectablePlan,
+        plan: InjectablePlan<'_>,
         ownership: StepOwnership,
         wait_probe: WaitProbe,
     ) -> Result<FrontendCommitOutcome, error::ProxyError> {
-        debug_assert!(
-            matches!(
-                (view, &plan),
-                (
-                    frontend::FrontendView::Query { .. },
-                    InjectablePlan::SimpleQuery(_)
-                ) | (
-                    frontend::FrontendView::Execute { .. },
-                    InjectablePlan::ExtendedExecute { .. }
-                ) | (
-                    frontend::FrontendView::FunctionCall { .. },
-                    InjectablePlan::FunctionCall
-                )
-            ),
-            "InjectablePlan must match the committed FrontendView"
-        );
+        let view = match &plan {
+            InjectablePlan::SimpleQuery { sql, .. } => frontend::FrontendView::Query { sql: *sql },
+            InjectablePlan::ExtendedExecute {
+                portal, max_rows, ..
+            } => frontend::FrontendView::Execute {
+                portal: *portal,
+                max_rows: *max_rows,
+            },
+            InjectablePlan::FunctionCall { raw_payload } => {
+                frontend::FrontendView::FunctionCall { raw_payload }
+            }
+        };
 
-        let tx_status = match self.advance_frontend_session(view)? {
+        let tx_status = match self.advance_frontend_session(&view)? {
             SessionAdvance::Continue(status) => status,
             SessionAdvance::Stop(outcome) => return Ok(outcome),
         };
 
         match plan {
-            InjectablePlan::SimpleQuery(scanned) => {
+            InjectablePlan::SimpleQuery { scanned, .. } => {
                 let fp = scanned.fingerprint;
                 self.catalog.push_pending(catalog::PendingOp::SimpleQuery {
                     statements: VecDeque::from(scanned.statements),
@@ -457,7 +494,7 @@ impl ConnectionPipeline {
                     .push_pending(catalog::PendingOp::Execute { effects })?;
                 self.record_extended_execute_unit(tx_status, ownership, wait_probe, fp);
             }
-            InjectablePlan::FunctionCall => {
+            InjectablePlan::FunctionCall { .. } => {
                 self.catalog
                     .push_pending(catalog::PendingOp::FunctionCall)?;
                 let client_unit = unit::ClientUnit::new(
@@ -625,6 +662,15 @@ impl ConnectionPipeline {
     ) -> Result<BackendOutcome, error::ProxyError> {
         let pre_rfq_isolation = self.isolation.effective();
         let view = backend::BackendView::decode(frame, self.protocol_version())?;
+        if let backend::BackendView::ParameterStatus { name, value } = &view
+            && name.as_str() == "application_name"
+        {
+            let target = match ids::WorkerId::parse_application_name(value.as_str()) {
+                Some(worker) => broker::ConnectionBinding::Bound(worker),
+                None => broker::ConnectionBinding::Unbound,
+            };
+            self.pending_binding = PendingAppNameBinding::Rebind(target);
+        }
         let transition = self.session.on_backend(&view)?;
 
         let event = match transition {

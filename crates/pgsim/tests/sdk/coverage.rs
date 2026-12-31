@@ -445,7 +445,8 @@ async fn extended_query_internal_sync_and_flush_preserve_wire_coverage() {
                 move |worker| async move {
                     let conn_url = worker.connection_url(&w_url).unwrap();
                     let endpoint = pgsim::UpstreamEndpoint::parse(&conn_url).unwrap();
-                    let host_port = format!("{}:{}", endpoint.host(), endpoint.port());
+                    let host_port =
+                        format!("{}:{}", endpoint.host().unwrap(), endpoint.port().unwrap());
                     let db_name = endpoint.database().unwrap_or("postgres").to_owned();
                     let mut stream = tokio::net::TcpStream::connect(&host_port).await.unwrap();
                     let lim = limits::FrameLimits::default();

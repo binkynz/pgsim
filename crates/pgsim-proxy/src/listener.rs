@@ -90,7 +90,7 @@ impl ProxyServer {
             }
         }
 
-        let grace_period = self.config.teardown_timeout;
+        let grace_period = self.config.timings.teardown_timeout;
         let drained = timeout(grace_period, async {
             while let Some(joined) = connections.join_next().await {
                 Self::record_conn_outcome(joined, &mut fatal_error);

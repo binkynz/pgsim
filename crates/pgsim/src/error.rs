@@ -187,19 +187,42 @@ pub enum SimError {
     Io(#[from] std::io::Error),
 }
 
+/// Expected worker metadata reported when execution diverges from a forced schedule prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ScheduleDivergence {
+    /// Worker expected by the forced prefix, if any.
+    pub expected: Option<ids::WorkerId>,
+}
+
 impl SimError {
-    /// Returns `Some(expected)` when this error represents a schedule-divergence condition
+    /// Unwraps the underlying [`core_error::CoreError`] regardless of whether it originated from
+    /// `pgsim-core` directly or wrapped inside [`Self::Proxy`].
+    #[must_use]
+    pub const fn as_core_error(&self) -> Option<&core_error::CoreError> {
+        match self {
+            Self::Core(err) | Self::Proxy(pgsim_proxy::error::ProxyError::Core(err)) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(divergence)` when this error represents a schedule-divergence condition
     /// regardless of whether it originated from `ScenarioExplore`, `SimBuilder`, or
     /// `Scenario::replay`.
     #[must_use]
-    pub const fn schedule_diverged_expected(&self) -> Option<Option<ids::WorkerId>> {
+    pub const fn schedule_diverged_expected(&self) -> Option<ScheduleDivergence> {
         match self {
-            Self::ScheduleDiverged { expected }
-            | Self::Core(core_error::CoreError::ScheduleDiverged { expected })
-            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
-                core_error::CoreError::ScheduleDiverged { expected },
-            )) => Some(*expected),
-            _ => None,
+            Self::ScheduleDiverged { expected } => Some(ScheduleDivergence {
+                expected: *expected,
+            }),
+            _ => match self.as_core_error() {
+                Some(core_error::CoreError::ScheduleDiverged { expected }) => {
+                    Some(ScheduleDivergence {
+                        expected: *expected,
+                    })
+                }
+                _ => None,
+            },
         }
     }
 
@@ -208,11 +231,8 @@ impl SimError {
     /// `Scenario::replay`.
     #[must_use]
     pub const fn choice_diverged_index(&self) -> Option<choice::ChoiceIndex> {
-        match self {
-            Self::Core(core_error::CoreError::ChoiceDiverged { index })
-            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
-                core_error::CoreError::ChoiceDiverged { index },
-            )) => Some(*index),
+        match self.as_core_error() {
+            Some(core_error::CoreError::ChoiceDiverged { index }) => Some(*index),
             _ => None,
         }
     }
@@ -221,13 +241,35 @@ impl SimError {
     /// unregistered worker regardless of whether it originated from `pgsim-core` or `pgsim-proxy`.
     #[must_use]
     pub const fn unknown_worker_id(&self) -> Option<ids::WorkerId> {
-        match self {
-            Self::Core(core_error::CoreError::UnknownWorker(worker))
-            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
-                core_error::CoreError::UnknownWorker(worker),
-            )) => Some(*worker),
+        match self.as_core_error() {
+            Some(core_error::CoreError::UnknownWorker(worker)) => Some(*worker),
             _ => None,
         }
+    }
+
+    /// Returns `true` if this error represents DPOR sleep-set pruning regardless of whether it
+    /// originated from `pgsim-core` or `pgsim-proxy`.
+    #[must_use]
+    pub const fn is_sleep_set_pruned(&self) -> bool {
+        matches!(
+            self.as_core_error(),
+            Some(core_error::CoreError::SleepSetPruned)
+        )
+    }
+
+    /// Returns `true` if this error represents an expected deterministic early-stop condition
+    /// (`SleepSetPruned`, `ScheduleDiverged`, `ChoiceDiverged`, or `MaxStepsExceeded`).
+    #[must_use]
+    pub const fn is_early_stop(&self) -> bool {
+        self.is_schedule_diverged()
+            || matches!(
+                self.as_core_error(),
+                Some(
+                    core_error::CoreError::SleepSetPruned
+                        | core_error::CoreError::ChoiceDiverged { .. }
+                        | core_error::CoreError::MaxStepsExceeded { .. }
+                )
+            )
     }
 
     /// Returns `true` if this error represents a schedule-divergence condition regardless of

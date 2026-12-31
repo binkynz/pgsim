@@ -64,6 +64,36 @@ impl WorkerHandle {
         &self.application_name
     }
 
+    /// Returns a PostgreSQL statement binding the current transaction on a pooled connection to
+    /// this worker via `SET LOCAL` semantics (`set_config(..., true)`).
+    ///
+    /// Formatted exclusively from this worker's typed `WorkerId` (`pgsim:<u32>`). Issue this as
+    /// its own statement immediately after `BEGIN` in
+    /// [`proxy_config::AttributionMode::DynamicSession`] mode so PostgreSQL emits
+    /// `ParameterStatus("application_name", ...)` before application queries run and resets it
+    /// automatically on `COMMIT` or `ROLLBACK`.
+    #[must_use]
+    pub fn bind_tx_sql(&self) -> String {
+        format!(
+            "SELECT set_config('application_name', '{}', true)",
+            self.application_name
+        )
+    }
+
+    /// Returns a PostgreSQL statement binding the current session on a pooled connection to this
+    /// worker (`set_config(..., false)`).
+    ///
+    /// Formatted exclusively from this worker's typed `WorkerId` (`pgsim:<u32>`). Issue this as
+    /// its own statement in [`proxy_config::AttributionMode::DynamicSession`] mode when attribution
+    /// should persist across transactions on the same physical connection.
+    #[must_use]
+    pub fn bind_session_sql(&self) -> String {
+        format!(
+            "SELECT set_config('application_name', '{}', false)",
+            self.application_name
+        )
+    }
+
     /// Returns the local listen address of the active simulation proxy.
     #[must_use]
     pub const fn proxy_addr(&self) -> SocketAddr {

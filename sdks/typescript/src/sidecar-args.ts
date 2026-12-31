@@ -2,13 +2,14 @@ import { ParseError } from "./errors.ts";
 import { isNonNegativeSafeInteger, isPositiveSafeInteger, isU32Integer } from "./json.ts";
 import {
   MAX_WORKER_ID,
+  parseAttributionMode,
   parseExtraArgs,
   parseFaultPolicy,
   parseFaultSpec,
   parseNonEmptyPath,
   parseReplayDivergence,
 } from "./types.ts";
-import type { FaultPolicy, ReplayDivergence } from "./types.ts";
+import type { AttributionMode, FaultPolicy, ReplayDivergence } from "./types.ts";
 import {
   formatListenAddress,
   formatPostgresEndpoint,
@@ -17,7 +18,7 @@ import {
 } from "./url.ts";
 import type { ListenAddress, PostgresEndpoint } from "./url.ts";
 
-export type { FaultPolicy, ReplayDivergence } from "./types.ts";
+export type { AttributionMode, FaultPolicy, ReplayDivergence } from "./types.ts";
 
 export type SidecarMode =
   | {
@@ -30,6 +31,7 @@ export type SidecarMode =
       readonly yieldBudget?: number;
       readonly faults?: readonly string[];
       readonly faultPolicy?: FaultPolicy;
+      readonly attribution?: AttributionMode;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly traceOut?: string;
@@ -42,6 +44,7 @@ export type SidecarMode =
       readonly listen?: ListenAddress | string;
       readonly rpcListen?: ListenAddress | string;
       readonly faultPolicy?: FaultPolicy;
+      readonly attribution?: AttributionMode;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly divergence?: ReplayDivergence;
@@ -58,6 +61,7 @@ export interface ProxySidecarOptions {
   readonly yieldBudget?: number;
   readonly faults?: readonly string[];
   readonly faultPolicy?: FaultPolicy;
+  readonly attribution?: AttributionMode;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -72,6 +76,7 @@ export interface ReplaySidecarOptions {
   readonly listen?: ListenAddress | string;
   readonly rpcListen?: ListenAddress | string;
   readonly faultPolicy?: FaultPolicy;
+  readonly attribution?: AttributionMode;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly divergence?: ReplayDivergence;
@@ -88,6 +93,7 @@ function parseCommonFields(mode: SidecarMode): {
   readonly listen: string;
   readonly rpcListen: string;
   readonly faultPolicy?: FaultPolicy;
+  readonly attribution?: AttributionMode;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -104,6 +110,8 @@ function parseCommonFields(mode: SidecarMode): {
       : DEFAULT_LISTEN_ADDR;
   const faultPolicy =
     mode.faultPolicy !== undefined ? parseFaultPolicy(mode.faultPolicy) : undefined;
+  const attribution =
+    mode.attribution !== undefined ? parseAttributionMode(mode.attribution) : undefined;
 
   if (mode.setupSql !== undefined && typeof mode.setupSql !== "string") {
     throw new ParseError("setupSql must be a string", "setupSql");
@@ -123,6 +131,7 @@ function parseCommonFields(mode: SidecarMode): {
     listen,
     rpcListen,
     ...(faultPolicy !== undefined ? { faultPolicy } : {}),
+    ...(attribution !== undefined ? { attribution } : {}),
     ...(mode.setupSql !== undefined ? { setupSql: mode.setupSql } : {}),
     ...(mode.resetSql !== undefined ? { resetSql: mode.resetSql } : {}),
     ...(mode.traceOut !== undefined ? { traceOut: mode.traceOut } : {}),
@@ -205,6 +214,9 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
 
   if (common.faultPolicy !== undefined) {
     args.push("--fault-policy", common.faultPolicy);
+  }
+  if (common.attribution !== undefined) {
+    args.push("--attribution", common.attribution);
   }
   if (common.setupSql !== undefined) {
     args.push("--setup-sql", common.setupSql);

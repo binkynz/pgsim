@@ -48,6 +48,16 @@ func (w *Worker) ID() WorkerID { return w.id }
 // ApplicationName returns the canonical PostgreSQL application_name for this worker.
 func (w *Worker) ApplicationName() string { return w.id.ApplicationName() }
 
+// BindTxSQL returns SQL that binds the current transaction to this worker for dynamic_session attribution.
+func (w *Worker) BindTxSQL() string {
+	return fmt.Sprintf("SELECT set_config('application_name', '%s', true)", w.ApplicationName())
+}
+
+// BindSessionSQL returns SQL that binds the current session to this worker for dynamic_session attribution.
+func (w *Worker) BindSessionSQL() string {
+	return fmt.Sprintf("SELECT set_config('application_name', '%s', false)", w.ApplicationName())
+}
+
 // Proxy returns the configured proxy HostPort, or the zero value if unset.
 func (w *Worker) Proxy() HostPort { return w.proxy }
 

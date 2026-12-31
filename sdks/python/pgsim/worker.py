@@ -100,6 +100,14 @@ class _BaseWorker:
         """Canonical PostgreSQL ``application_name`` for this worker."""
         return self._id.application_name
 
+    def bind_tx_sql(self) -> str:
+        """Return transaction-local SQL binding ``application_name`` to this worker."""
+        return f"SELECT set_config('application_name', '{self.application_name}', true)"
+
+    def bind_session_sql(self) -> str:
+        """Return session-scoped SQL binding ``application_name`` to this worker."""
+        return f"SELECT set_config('application_name', '{self.application_name}', false)"
+
     @property
     def url(self) -> str:
         """Pre-rewritten proxy connection URL targeting this worker's ``application_name``."""

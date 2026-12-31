@@ -117,6 +117,35 @@ pub enum FuzzOutcome {
     },
 }
 
+impl diagnostics::HasFailureArtifacts for FuzzOutcome {
+    fn failure_artifacts(&self) -> Option<diagnostics::FailureArtifactsRef<'_>> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound {
+                outcome,
+                reason,
+                shrunk,
+                trace_path,
+                ..
+            } => Some(diagnostics::FailureArtifactsRef {
+                outcome,
+                reason,
+                shrunk: shrunk.as_deref(),
+                trace_path: trace_path.as_deref(),
+            }),
+        }
+    }
+
+    fn failure_artifacts_mut(&mut self) -> Option<diagnostics::FailureArtifactsMut<'_>> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound {
+                shrunk, trace_path, ..
+            } => Some(diagnostics::FailureArtifactsMut { shrunk, trace_path }),
+        }
+    }
+}
+
 impl FuzzOutcome {
     /// Returns `true` when all executed fuzz iterations satisfied the invariant.
     #[must_use]
@@ -133,44 +162,26 @@ impl FuzzOutcome {
     /// Returns the invariant violation message when fuzzing failed.
     #[must_use]
     pub fn failure_reason(&self) -> Option<&str> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::FailureFound { reason, .. } => Some(reason.as_str()),
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.reason)
     }
 
     /// Returns the auto-shrink outcome when shrinking ran after a failure.
     #[must_use]
     pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::FailureFound { shrunk, .. } => shrunk.as_deref(),
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.shrunk)
     }
 
     /// Returns the saved failing trace path, if `save_trace()` persisted one.
     #[must_use]
     pub fn trace_path(&self) -> Option<&Path> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::FailureFound { trace_path, .. } => trace_path.as_deref(),
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).and_then(|a| a.trace_path)
     }
 
     /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
     /// trace, or the initial failing trace otherwise.
     #[must_use]
     pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        match self {
-            Self::AllPassed { .. } => None,
-            Self::FailureFound {
-                outcome, shrunk, ..
-            } => shrunk
-                .as_deref()
-                .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
-                .and_then(shrink::ShrinkOutcome::trace)
-                .or_else(|| Some(outcome.trace())),
-        }
+        diagnostics::HasFailureArtifacts::failure_artifacts(self).map(|a| a.failing_trace())
     }
 
     /// Asserts that every executed fuzz iteration passed the invariant.
@@ -184,47 +195,24 @@ impl FuzzOutcome {
         let Self::FailureFound {
             run_index,
             input,
-            reason,
             coverage_features,
-            shrunk,
-            trace_path,
             ..
         } = self
         else {
             return String::new();
         };
-
-        let has_shrunk_trace = shrunk
-            .as_deref()
-            .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
-            .and_then(shrink::ShrinkOutcome::trace)
-            .is_some();
-        let faults_text = diagnostics::format_display_list(&input.faults);
-        let context_lines = if has_shrunk_trace {
-            [
-                format!(
-                    "run_index={run_index} | initial_seed={} | coverage_features={coverage_features}",
-                    input.seed
-                ),
-                format!("initial_faults={faults_text}"),
-            ]
-        } else {
-            [
-                format!(
-                    "run_index={run_index} | seed={} | coverage_features={coverage_features}",
-                    input.seed
-                ),
-                format!("faults={faults_text}"),
-            ]
+        let Some(artifacts) = diagnostics::HasFailureArtifacts::failure_artifacts(self) else {
+            return String::new();
         };
 
         diagnostics::format_failure_report(&diagnostics::FailureReport {
             heading: "fuzz run failed",
-            reason,
-            context_lines: &context_lines,
-            shrunk: shrunk.as_deref(),
-            trace_path: trace_path.as_deref(),
-            failing_trace: self.failing_trace(),
+            artifacts,
+            seed_override: Some(input.seed),
+            primary_prefix: Some(format!("run_index={run_index}")),
+            primary_suffix: Some(format!("coverage_features={coverage_features}")),
+            secondary_field: Some(("faults", diagnostics::format_display_list(&input.faults))),
+            primary_initial_field: None,
         })
     }
 
@@ -243,12 +231,8 @@ impl FuzzOutcome {
         shrunk_outcome: Option<shrink::ShrinkOutcome>,
         saved_trace_path: Option<PathBuf>,
     ) {
-        if let Self::FailureFound {
-            shrunk, trace_path, ..
-        } = self
-        {
-            *shrunk = shrunk_outcome.map(Box::new);
-            *trace_path = saved_trace_path;
+        if let Some(slot) = diagnostics::HasFailureArtifacts::failure_artifacts_mut(self) {
+            slot.attach(shrunk_outcome, saved_trace_path);
         }
     }
 }

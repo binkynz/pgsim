@@ -564,17 +564,49 @@ where
     Inv: Fn(CheckContext) -> InvFut + Send + Sync,
     InvFut: Future<Output = CheckResult> + Send,
 {
-    if worker_errors == WorkerErrors::Fail
-        && let Some((worker, err)) = outcome.failed_workers().next()
-    {
-        return Ok(sweep::InvariantStatus::Violated(format!(
-            "{worker} failed: {err}"
-        )));
+    if let Some(status) = check_worker_errors(&outcome, worker_errors) {
+        return Ok(status);
     }
 
     invariant(CheckContext::new(outcome, upstream))
         .await
         .into_invariant()
+}
+
+/// Invokes `invariant` directly after worker-error checking has already succeeded.
+///
+/// # Errors
+///
+/// Propagates any [`error::SimError`] wrapped in [`CheckError::Sim`].
+pub(crate) async fn invoke_check<Inv, InvFut>(
+    outcome: sim::SimOutcome,
+    upstream: proxy_config::UpstreamEndpoint,
+    invariant: &Inv,
+) -> Result<sweep::InvariantStatus, error::SimError>
+where
+    Inv: Fn(CheckContext) -> InvFut + Send + Sync,
+    InvFut: Future<Output = CheckResult> + Send,
+{
+    invariant(CheckContext::new(outcome, upstream))
+        .await
+        .into_invariant()
+}
+
+/// Short-circuits with [`sweep::InvariantStatus::Violated`] when `worker_errors` is
+/// [`WorkerErrors::Fail`] and at least one worker failed.
+pub(crate) fn check_worker_errors(
+    outcome: &sim::SimOutcome,
+    worker_errors: WorkerErrors,
+) -> Option<sweep::InvariantStatus> {
+    if worker_errors == WorkerErrors::Fail
+        && let Some((worker, err)) = outcome.failed_workers().next()
+    {
+        return Some(sweep::InvariantStatus::Violated(format!(
+            "{worker} failed: {err}"
+        )));
+    }
+
+    None
 }
 
 #[cfg(test)]

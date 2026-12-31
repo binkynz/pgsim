@@ -234,7 +234,7 @@ impl<'a> ScenarioReplaySuite<'a> {
         )
         .await
         {
-            Err(err) => Ok(Some(classify_sim_error(&err))),
+            Err(err) => Ok(Some(suite::classify_sim_error(&err))),
             Ok(outcome) => invariant.evaluate(outcome).await,
         }
     }
@@ -246,55 +246,6 @@ impl<'a> IntoFuture for ScenarioReplaySuite<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.execute_with(NoInvariant))
-    }
-}
-
-/// Maps a per-trace [`error::SimError`] into a structured [`suite::TraceFailureKind`].
-fn classify_sim_error(err: &error::SimError) -> suite::TraceFailureKind {
-    if let Some(expected) = err.schedule_diverged_expected() {
-        return suite::TraceFailureKind::ScheduleDiverged { expected };
-    }
-
-    if let Some(index) = err.choice_diverged_index() {
-        return suite::TraceFailureKind::ChoiceDiverged { index };
-    }
-
-    if let Some(worker) = err.unknown_worker_id() {
-        return suite::TraceFailureKind::UnknownWorker { worker };
-    }
-
-    match err {
-        error::SimError::WorkerFailed { worker, message } => {
-            suite::TraceFailureKind::WorkerFailed {
-                worker: *worker,
-                message: message.clone(),
-            }
-        }
-        error::SimError::WorkerPanicked { worker, detail } => {
-            suite::TraceFailureKind::WorkerPanicked {
-                worker: *worker,
-                detail: detail.clone(),
-            }
-        }
-        other => suite::TraceFailureKind::Runtime {
-            kind: runtime_failure_kind(other),
-            message: other.to_string(),
-        },
-    }
-}
-
-const fn runtime_failure_kind(err: &error::SimError) -> suite::RuntimeFailureKind {
-    match err {
-        error::SimError::Proxy(_) => suite::RuntimeFailureKind::Proxy,
-        error::SimError::Core(_) => suite::RuntimeFailureKind::Core,
-        #[cfg(feature = "tokio-postgres")]
-        error::SimError::Postgres(_) => suite::RuntimeFailureKind::Postgres,
-        error::SimError::Io(_) => suite::RuntimeFailureKind::Io,
-        error::SimError::Check(_) => suite::RuntimeFailureKind::Check,
-        error::SimError::NoWorkersRegistered => suite::RuntimeFailureKind::NoWorkersRegistered,
-        error::SimError::DuplicateWorker(_) => suite::RuntimeFailureKind::DuplicateWorker,
-        error::SimError::TraceLoadFailed(_) => suite::RuntimeFailureKind::TraceLoad,
-        _ => suite::RuntimeFailureKind::Other,
     }
 }
 
@@ -318,6 +269,8 @@ mod tests {
             .worker_at(1u32, |_| async { Ok(()) })
             .unwrap()
     }
+
+    use suite::classify_sim_error;
 
     #[test]
     fn classify_sim_error_preserves_divergence_worker_and_runtime_kinds() {
@@ -390,6 +343,27 @@ mod tests {
                 kind: suite::RuntimeFailureKind::NoWorkersRegistered,
                 message,
             } if message.contains("no workers")
+        ));
+
+        let empty_suite = error::SimError::EmptyTraceSuite;
+        assert!(matches!(
+            classify_sim_error(&empty_suite),
+            suite::TraceFailureKind::Runtime {
+                kind: suite::RuntimeFailureKind::EmptyTraceSuite,
+                ..
+            }
+        ));
+
+        let invalid_entry = error::SimError::InvalidTraceSuiteEntry {
+            field: "name",
+            reason: "must not be empty",
+        };
+        assert!(matches!(
+            classify_sim_error(&invalid_entry),
+            suite::TraceFailureKind::Runtime {
+                kind: suite::RuntimeFailureKind::InvalidTraceSuiteEntry,
+                ..
+            }
         ));
     }
 

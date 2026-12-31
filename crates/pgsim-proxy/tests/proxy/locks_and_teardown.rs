@@ -31,7 +31,7 @@ async fn observes_lock_wait_and_releases_on_disconnect_teardown() {
         let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let upstream = config::UpstreamEndpoint::parse(db.database_url()).unwrap();
         let mut cfg = config::ProxyConfig::new(listen, upstream);
-        cfg.wait_observation_delay = Duration::from_millis(5);
+        cfg.timings.wait_observation_delay = Duration::from_millis(5);
         let options = runtime::RuntimeOptions::new(ids::Seed(99), policy::ExplorationMode::Pct);
         let coord =
             coordinator::Coordinator::with_observer(round_robin::RoundRobin::new(), observer::Noop);

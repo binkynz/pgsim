@@ -21,6 +21,8 @@ from ._protocol import (
 from .binary import resolve_binary
 from .errors import SidecarError, SidecarProtocolError
 from .types import (
+    AttributionMode,
+    AttributionModeInput,
     FaultKind,
     FaultPolicy,
     FaultPolicyInput,
@@ -103,6 +105,14 @@ def _parse_optional_fault_policy(fault_policy: FaultPolicyInput | None) -> str |
     if fault_policy is None:
         return None
     return FaultPolicy.coerce(fault_policy).value
+
+
+def _parse_optional_attribution(
+    attribution: AttributionModeInput | None,
+) -> str | None:
+    if attribution is None:
+        return None
+    return AttributionMode.coerce(attribution).value
 
 
 def _validate_trace_path(trace_path: str | os.PathLike[str], *, name: str = "trace_path") -> str:

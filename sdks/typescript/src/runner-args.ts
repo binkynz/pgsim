@@ -11,6 +11,7 @@ import type {
 } from "./runner-types.ts";
 import {
   MAX_WORKER_ID,
+  parseAttributionMode,
   parseExploreDivergence,
   parseExtraArgs,
   parseFaultKind,
@@ -50,6 +51,9 @@ function parseBaseOptions(options: BaseRunnerOptions): string | undefined {
   if (options.resetSql !== undefined && typeof options.resetSql !== "string") {
     throw new ParseError("resetSql must be a string", "resetSql");
   }
+  if (options.attribution !== undefined) {
+    parseAttributionMode(options.attribution);
+  }
   if (options.extraArgs !== undefined) {
     parseExtraArgs(options.extraArgs, "extraArgs");
   }
@@ -83,6 +87,9 @@ function appendBaseArgs(
   }
   if (options.resetSql !== undefined) {
     args.push("--reset-sql", options.resetSql);
+  }
+  if (options.attribution !== undefined) {
+    args.push("--attribution", options.attribution);
   }
 }
 

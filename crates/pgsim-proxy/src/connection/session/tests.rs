@@ -42,7 +42,7 @@ async fn error_response_write_failure_releases_worker_only_after_teardown() {
         &config,
         broker_handle.clone(),
         handshake::AuthenticatedConnection {
-            worker: w1,
+            binding: handshake::AuthenticatedBinding::Bound(w1),
             sockets: connection::ProxySockets {
                 client: FramedHalves {
                     reader: client_reader,
@@ -197,7 +197,7 @@ async fn async_notification_is_forwarded_while_waiting_in_request_step() {
         &config,
         broker_handle.clone(),
         handshake::AuthenticatedConnection {
-            worker: w1,
+            binding: handshake::AuthenticatedBinding::Bound(w1),
             sockets: connection::ProxySockets {
                 client: FramedHalves {
                     reader: client_reader,
@@ -291,7 +291,7 @@ async fn untracked_backend_pid_none_releases_active_unit_on_exit() {
         &config,
         broker_handle.clone(),
         handshake::AuthenticatedConnection {
-            worker: w1,
+            binding: handshake::AuthenticatedBinding::Bound(w1),
             sockets: connection::ProxySockets {
                 client: FramedHalves {
                     reader: client_reader,
@@ -373,7 +373,7 @@ async fn extended_fault_drain_exits_immediately_on_shutdown() {
         &config,
         broker_handle.clone(),
         handshake::AuthenticatedConnection {
-            worker: w1,
+            binding: handshake::AuthenticatedBinding::Bound(w1),
             sockets: connection::ProxySockets {
                 client: FramedHalves {
                     reader: client_reader,

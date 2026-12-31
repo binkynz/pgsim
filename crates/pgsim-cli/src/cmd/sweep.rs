@@ -79,7 +79,8 @@ impl SweepCmd {
             site = site.include_tx_control();
         }
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
-            .with_reset_sql(parsed.reset_sql);
+            .with_reset_sql(parsed.reset_sql)
+            .with_attribution(parsed.attribution);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

@@ -1,10 +1,10 @@
 //! Single-fault sweep configuration and builder for [`super::Scenario`].
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf};
 
 use pgsim_core::{fault, ids, policy::pct};
 
-use crate::{check, error, sim, sweep};
+use crate::{check, error, sweep};
 
 /// Reusable configuration for [`super::Scenario::sweep_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,14 +176,9 @@ impl<'a> ScenarioSweep<'a> {
     {
         self.scenario.run_setup_sql_once().await?;
 
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self.run.worker_errors;
-        let invariant = Arc::new(invariant);
-        let eval_fallible = move |outcome: sim::SimOutcome| {
-            let upstream = upstream.clone();
-            let invariant = Arc::clone(&invariant);
-            async move { check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await }
-        };
+        let evaluator = self
+            .scenario
+            .check_evaluator(self.run.worker_errors, invariant);
 
         let pct_options = self.config.pct.unwrap_or(self.scenario.pct);
         let fault_policy = self.config.fault_policy;
@@ -203,7 +198,7 @@ impl<'a> ScenarioSweep<'a> {
 
                     async move { builder.run().await }
                 },
-                |outcome| eval_fallible(outcome.clone()),
+                |outcome| evaluator.eval_ref(outcome),
             )
             .await?;
 
@@ -218,7 +213,7 @@ impl<'a> ScenarioSweep<'a> {
             shrink_ctx,
             &self.run,
             sweep_outcome.failing_trace(),
-            &eval_fallible,
+            &evaluator,
         )
         .await?;
 

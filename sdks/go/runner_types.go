@@ -458,6 +458,7 @@ type ExploreOptions struct {
 	MaxDporRuns    int
 	MaxSteps       int
 	Divergence     ExploreDivergence
+	Attribution    AttributionMode
 	AutoShrink     bool
 	Dir            string
 	Env            []string
@@ -502,6 +503,7 @@ type SweepOptions struct {
 	YieldBudget      int
 	FaultKinds       []FaultKind
 	FaultPolicy      FaultPolicy
+	Attribution      AttributionMode
 	MaxFaults        *int
 	Workers          []WorkerID
 	SiteKinds        []SiteKind
@@ -552,6 +554,7 @@ type FuzzOptions struct {
 	MaxFaults      *int
 	FaultKinds     []FaultKind
 	FaultPolicy    FaultPolicy
+	Attribution    AttributionMode
 	MaxPreemptions *uint32
 	YieldBudget    int
 	AutoShrink     bool
@@ -597,6 +600,7 @@ type ShrinkOptions struct {
 	TraceOut    string
 	YieldBudget int
 	FaultPolicy FaultPolicy
+	Attribution AttributionMode
 	Dir         string
 	Env         []string
 	ExtraArgs   []string
@@ -634,6 +638,7 @@ type ReplayOptions struct {
 	TraceOut    string
 	Divergence  DivergenceMode
 	FaultPolicy FaultPolicy
+	Attribution AttributionMode
 	Dir         string
 	Env         []string
 	ExtraArgs   []string
@@ -708,6 +713,7 @@ type VerifyOptions struct {
 	ResetSQL    string
 	FaultPolicy FaultPolicy
 	Divergence  DivergenceMode
+	Attribution AttributionMode
 	FailFast    bool
 	Dir         string
 	Env         []string

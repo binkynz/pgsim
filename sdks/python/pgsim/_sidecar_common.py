@@ -31,6 +31,8 @@ from .binary import resolve_binary
 from .errors import SidecarError, SidecarProtocolError, SidecarStartupError
 from .rpc import AsyncControlRpcClient, ControlRpcClient
 from .types import (
+    AttributionMode,
+    AttributionModeInput,
     DivergenceMode,
     DivergenceModeInput,
     FaultPolicy,
@@ -134,6 +136,7 @@ class SidecarConfig:
     listen: ListenAddress = _DEFAULT_LISTEN
     rpc_listen: ListenAddress = _DEFAULT_LISTEN
     fault_policy: FaultPolicy | None = None
+    attribution: AttributionMode | None = None
     setup_sql: str | None = None
     reset_sql: str | None = None
     trace_out: str | None = None
@@ -154,6 +157,10 @@ class SidecarConfig:
         object.__setattr__(self, "rpc_listen", ListenAddress.coerce(self.rpc_listen))
         if self.fault_policy is not None:
             object.__setattr__(self, "fault_policy", FaultPolicy.coerce(self.fault_policy))
+        if self.attribution is not None:
+            object.__setattr__(
+                self, "attribution", AttributionMode.coerce(self.attribution)
+            )
         if self.trace_out is not None and (
             not isinstance(self.trace_out, str) or not self.trace_out.strip()
         ):
@@ -180,6 +187,7 @@ class SidecarConfig:
         yield_budget: int | None = None,
         faults: Sequence[str] = (),
         fault_policy: FaultPolicyInput | None = None,
+        attribution: AttributionModeInput | None = None,
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
@@ -232,6 +240,9 @@ class SidecarConfig:
             listen=ListenAddress.coerce(listen),
             rpc_listen=ListenAddress.coerce(rpc_listen),
             fault_policy=FaultPolicy.coerce(fault_policy) if fault_policy is not None else None,
+            attribution=(
+                AttributionMode.coerce(attribution) if attribution is not None else None
+            ),
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
@@ -288,6 +299,8 @@ class SidecarConfig:
 
         if self.fault_policy is not None:
             cmd.extend(["--fault-policy", self.fault_policy.value])
+        if self.attribution is not None:
+            cmd.extend(["--attribution", self.attribution.value])
         if self.setup_sql is not None:
             cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:

@@ -7,7 +7,66 @@ use pgsim_core::{ids, policy::dpor::dependence};
 use pgwire_core::cancel;
 use tokio::sync::oneshot;
 
-use crate::error;
+use crate::{config, error};
+
+/// Ownership binding of a proxied connection to a logical simulation worker.
+///
+/// Unbound idle pool connections cannot hold step tokens, open-transaction lock footprints, or
+/// appear in wait-for lock graphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionBinding {
+    /// Attached without an active logical worker (idle pooled connection in `DynamicSession`).
+    Unbound,
+    /// Bound to a registered logical simulation worker.
+    Bound(ids::WorkerId),
+}
+
+impl ConnectionBinding {
+    /// Returns the bound [`ids::WorkerId`], or `None` when [`Self::Unbound`].
+    pub(crate) const fn worker(self) -> Option<ids::WorkerId> {
+        match self {
+            Self::Unbound => None,
+            Self::Bound(worker) => Some(worker),
+        }
+    }
+}
+
+/// Result of attempting to rebind a live connection to a new [`ConnectionBinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RebindOutcome {
+    /// The connection already had the requested binding.
+    Unchanged,
+    /// The connection moved from `from` to `to`.
+    Rebound {
+        from: ConnectionBinding,
+        to: ConnectionBinding,
+    },
+}
+
+/// Result of detaching a connection slot without backend termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachOutcome {
+    /// Connection was absent or already detached.
+    Missing,
+    /// Detached an unbound connection without touching any worker slot.
+    Unbound,
+    /// Detached a connection bound to `worker`.
+    Bound {
+        worker: ids::WorkerId,
+        was_active: bool,
+        has_remaining: bool,
+    },
+}
+
+/// Disconnect lifecycle policy assigned to a worker slot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerLifecycle {
+    /// Explicit or dynamic worker whose `Done` transition is caller-managed.
+    #[default]
+    Managed,
+    /// Auto-assigned worker following `policy` when its last live connection closes.
+    AutoAssigned(config::DisconnectPolicy),
+}
 
 /// Waiter channel resolving when the broker grants a connection its next DB step turn.
 pub(super) type StepGrantReply = oneshot::Sender<Result<(), error::ProxyError>>;
@@ -183,6 +242,19 @@ impl ConnState {
         }
     }
 
+    const fn has_tx_locks(&self) -> bool {
+        match self {
+            Self::Live { tx_locks, .. } => tx_locks.is_some(),
+            Self::Terminating => false,
+        }
+    }
+
+    fn clear_tx_locks(&mut self) {
+        if let Self::Live { tx_locks, .. } = self {
+            *tx_locks = None;
+        }
+    }
+
     fn clear_active(&mut self) -> Option<ids::StepIndex> {
         match self {
             Self::Live { turn, .. } => turn.clear_active(),
@@ -193,8 +265,14 @@ impl ConnState {
 
 /// Live state owned by one attached PostgreSQL connection.
 struct ConnectionSlot {
-    worker: ids::WorkerId,
+    binding: ConnectionBinding,
     state: ConnState,
+}
+
+impl ConnectionSlot {
+    const fn bound_worker(&self) -> Option<ids::WorkerId> {
+        self.binding.worker()
+    }
 }
 
 /// Scheduling intent for a worker, making `DonePending && ExplicitlyParked` unrepresentable.
@@ -214,13 +292,15 @@ enum DrainStatus {
     InFlight,
 }
 
-/// Per-worker index of live connections, FIFO step waiters, scheduling intent, and drain status.
+/// Per-worker index of live connections, FIFO step waiters, scheduling intent, lifecycle, and
+/// drain status.
 #[derive(Default)]
 struct WorkerSlot {
     connections: BTreeSet<ids::ConnectionId>,
     waiter_queue: VecDeque<(ids::ConnectionId, StepGrantReply)>,
     intent: WorkerIntent,
     drain: DrainStatus,
+    lifecycle: WorkerLifecycle,
 }
 
 /// Owns all live `(WorkerId, ConnectionId)` slots and enforces consistent PID/waiter indices.
@@ -247,24 +327,54 @@ impl ConnectionRegistry {
         self.workers.entry(worker).or_default();
     }
 
-    pub(super) fn attach(
+    pub(super) fn has_worker(&self, worker: ids::WorkerId) -> bool {
+        self.workers.contains_key(&worker)
+    }
+
+    pub(super) fn set_worker_lifecycle(
         &mut self,
         worker: ids::WorkerId,
-        pid: Option<cancel::BackendPid>,
-    ) -> ids::ConnectionId {
+        lifecycle: WorkerLifecycle,
+    ) {
+        self.workers.entry(worker).or_default().lifecycle = lifecycle;
+    }
+
+    pub(super) fn is_auto_mark_done(&self, worker: ids::WorkerId) -> bool {
+        self.workers.get(&worker).is_some_and(|slot| {
+            matches!(
+                slot.lifecycle,
+                WorkerLifecycle::AutoAssigned(config::DisconnectPolicy::MarkDone)
+            )
+        })
+    }
+
+    fn alloc_conn_id(&mut self) -> ids::ConnectionId {
         let conn_id = ids::ConnectionId::new(self.next_conn_id);
         self.next_conn_id = self.next_conn_id.saturating_add(1);
+        conn_id
+    }
 
+    fn index_pid(&mut self, conn_id: ids::ConnectionId, pid: Option<cancel::BackendPid>) {
         if let Some(backend_pid) = pid
             && let Some(prev_conn) = self.pid_index.insert(backend_pid, conn_id)
+            && prev_conn != conn_id
             && let Some(prev_slot) = self.conns.get_mut(&prev_conn)
             && let ConnState::Live { pid: prev_pid, .. } = &mut prev_slot.state
         {
             *prev_pid = None;
         }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        worker: ids::WorkerId,
+        pid: Option<cancel::BackendPid>,
+    ) -> ids::ConnectionId {
+        let conn_id = self.alloc_conn_id();
+        self.index_pid(conn_id, pid);
 
         let slot = ConnectionSlot {
-            worker,
+            binding: ConnectionBinding::Bound(worker),
             state: ConnState::live(pid),
         };
 
@@ -276,6 +386,94 @@ impl ConnectionRegistry {
             .insert(conn_id);
 
         conn_id
+    }
+
+    pub(super) fn attach_unbound(&mut self, pid: Option<cancel::BackendPid>) -> ids::ConnectionId {
+        let conn_id = self.alloc_conn_id();
+        self.index_pid(conn_id, pid);
+
+        let slot = ConnectionSlot {
+            binding: ConnectionBinding::Unbound,
+            state: ConnState::live(pid),
+        };
+
+        self.conns.insert(conn_id, slot);
+
+        conn_id
+    }
+
+    /// Checks whether `conn` is live and idle (eligible for safe rebinding) without mutating
+    /// registry state.
+    pub(super) fn check_rebindable(
+        &self,
+        conn: ids::ConnectionId,
+    ) -> Result<(), error::ProxyError> {
+        let Some(slot) = self.conns.get(&conn) else {
+            return Err(error::ProxyError::SessionClosed {
+                detail: "cannot rebind detached connection",
+            });
+        };
+
+        if !slot.state.is_live() {
+            return Err(error::ProxyError::SessionClosed {
+                detail: "cannot rebind terminating connection",
+            });
+        }
+
+        if slot.state.holds_step() {
+            return Err(error::ProxyError::RebindWhileActive { conn });
+        }
+
+        Ok(())
+    }
+
+    /// Rebinds a live idle connection to `target`, clearing any open-transaction lock footprint
+    /// and updating worker indices without disturbing `pid_index`.
+    ///
+    /// Rejects detached/terminating connections and connections currently holding a step token.
+    pub(super) fn rebind(
+        &mut self,
+        conn: ids::ConnectionId,
+        target: ConnectionBinding,
+    ) -> Result<RebindOutcome, error::ProxyError> {
+        self.check_rebindable(conn)?;
+        let prev = self
+            .conns
+            .get(&conn)
+            .map_or(ConnectionBinding::Unbound, |slot| slot.binding);
+
+        if prev == target {
+            return Ok(RebindOutcome::Unchanged);
+        }
+
+        if let ConnectionBinding::Bound(old_worker) = prev {
+            if let Some(w_slot) = self.workers.get_mut(&old_worker) {
+                w_slot.connections.remove(&conn);
+            }
+            self.fail_queued_waiters_for_conn(old_worker, conn, || {
+                error::ProxyError::SessionClosed {
+                    detail: "connection rebound before step grant",
+                }
+            });
+        }
+
+        if let Some(slot) = self.conns.get_mut(&conn) {
+            slot.binding = target;
+            slot.state.clear_tx_locks();
+        }
+
+        if let ConnectionBinding::Bound(new_worker) = target {
+            self.workers
+                .entry(new_worker)
+                .or_default()
+                .connections
+                .insert(conn);
+        }
+
+        Ok(RebindOutcome::Rebound {
+            from: prev,
+            to: target,
+        })
     }
 
     pub(super) fn registered_workers(&self) -> Vec<ids::WorkerId> {
@@ -328,7 +526,7 @@ impl ConnectionRegistry {
     pub(super) fn worker_for_pid(&self, pid: cancel::BackendPid) -> Option<ids::WorkerId> {
         let conn = self.pid_index.get(&pid)?;
 
-        self.conns.get(conn).map(|slot| slot.worker)
+        self.conns.get(conn)?.bound_worker()
     }
 
     pub(super) fn has_connections(&self, worker: ids::WorkerId) -> bool {
@@ -394,7 +592,7 @@ impl ConnectionRegistry {
     ) -> bool {
         self.conns
             .get(&conn)
-            .is_some_and(|c| c.worker == worker && c.state.is_capturing_step(step))
+            .is_some_and(|c| c.bound_worker() == Some(worker) && c.state.is_capturing_step(step))
     }
 
     pub(super) fn dispatch_step(&self, conn: ids::ConnectionId) -> Option<ids::StepIndex> {
@@ -411,7 +609,7 @@ impl ConnectionRegistry {
     ) -> bool {
         self.conns
             .get(&conn)
-            .is_some_and(|c| c.worker == worker && c.state.live_pid() == Some(pid))
+            .is_some_and(|c| c.bound_worker() == Some(worker) && c.state.live_pid() == Some(pid))
     }
 
     /// Returns `true` when an in-flight `BlockingPidsPolled` event still matches the connection's
@@ -424,7 +622,7 @@ impl ConnectionRegistry {
         dispatch_step: ids::StepIndex,
     ) -> bool {
         self.conns.get(&conn).is_some_and(|c| {
-            c.worker == worker
+            c.bound_worker() == Some(worker)
                 && c.state.live_pid() == Some(pid)
                 && c.state.dispatch_step() == Some(dispatch_step)
         })
@@ -521,7 +719,7 @@ impl ConnectionRegistry {
                 return Err(reply);
             };
 
-            if slot.worker != worker {
+            if slot.bound_worker() != Some(worker) {
                 return Err(reply);
             }
 
@@ -529,13 +727,7 @@ impl ConnectionRegistry {
         };
 
         if let Some(backend_pid) = needs_pid_update {
-            if let Some(prev_conn) = self.pid_index.insert(backend_pid, conn)
-                && prev_conn != conn
-                && let Some(prev_slot) = self.conns.get_mut(&prev_conn)
-                && let ConnState::Live { pid: prev_pid, .. } = &mut prev_slot.state
-            {
-                *prev_pid = None;
-            }
+            self.index_pid(conn, Some(backend_pid));
             if let Some(slot) = self.conns.get_mut(&conn)
                 && let ConnState::Live { pid: slot_pid, .. } = &mut slot.state
             {
@@ -705,29 +897,28 @@ impl ConnectionRegistry {
         conn: ids::ConnectionId,
         worker: ids::WorkerId,
     ) -> bool {
-        let _ = self.remove_slot(conn, worker);
+        let _ = self.remove_slot(conn);
 
         !self.has_connections(worker)
     }
 
-    /// Detaches a connection without backend termination, returning `(was_active, has_remaining)`.
-    pub(super) fn detach(
-        &mut self,
-        conn: ids::ConnectionId,
-        worker: ids::WorkerId,
-    ) -> (bool, bool) {
-        let Some(removed) = self.remove_slot(conn, worker) else {
-            return (false, self.has_connections(worker));
+    /// Detaches a connection without backend termination, handling both bound and unbound slots.
+    pub(super) fn detach(&mut self, conn: ids::ConnectionId) -> DetachOutcome {
+        let Some(removed) = self.remove_slot(conn) else {
+            return DetachOutcome::Missing;
         };
 
-        (removed.state.holds_step(), self.has_connections(worker))
+        match removed.binding {
+            ConnectionBinding::Unbound => DetachOutcome::Unbound,
+            ConnectionBinding::Bound(worker) => DetachOutcome::Bound {
+                worker,
+                was_active: removed.state.holds_step(),
+                has_remaining: self.has_connections(worker),
+            },
+        }
     }
 
-    fn remove_slot(
-        &mut self,
-        conn: ids::ConnectionId,
-        worker: ids::WorkerId,
-    ) -> Option<ConnectionSlot> {
+    fn remove_slot(&mut self, conn: ids::ConnectionId) -> Option<ConnectionSlot> {
         let removed = self.conns.remove(&conn)?;
 
         match &removed.state {
@@ -743,7 +934,9 @@ impl ConnectionRegistry {
             }
         }
 
-        if let Some(w_slot) = self.workers.get_mut(&worker) {
+        if let ConnectionBinding::Bound(worker) = removed.binding
+            && let Some(w_slot) = self.workers.get_mut(&worker)
+        {
             w_slot.connections.remove(&conn);
             w_slot.waiter_queue.retain(|(c, _)| *c != conn);
         }
@@ -838,15 +1031,31 @@ impl ConnectionRegistry {
     #[cfg(any(debug_assertions, test))]
     pub(super) fn assert_invariants(&self) {
         for (&conn, slot) in &self.conns {
-            let Some(worker_slot) = self.workers.get(&slot.worker) else {
-                debug_assert!(false, "every connection's worker must exist in workers map");
-                continue;
-            };
-            debug_assert!(
-                worker_slot.connections.contains(&conn),
-                "connection {conn} missing from worker {} set",
-                slot.worker
-            );
+            match slot.binding {
+                ConnectionBinding::Unbound => {
+                    debug_assert!(
+                        !slot.state.holds_step(),
+                        "unbound connection {conn} must never hold a step token"
+                    );
+                    debug_assert!(
+                        !slot.state.has_tx_locks(),
+                        "unbound connection {conn} must never hold tx_locks"
+                    );
+                }
+                ConnectionBinding::Bound(worker) => {
+                    let Some(worker_slot) = self.workers.get(&worker) else {
+                        debug_assert!(
+                            false,
+                            "every bound connection's worker must exist in workers map"
+                        );
+                        continue;
+                    };
+                    debug_assert!(
+                        worker_slot.connections.contains(&conn),
+                        "connection {conn} missing from worker {worker} set"
+                    );
+                }
+            }
 
             if let Some(pid) = slot.state.live_pid() {
                 debug_assert_eq!(
@@ -880,7 +1089,7 @@ impl ConnectionRegistry {
                     debug_assert!(false, "worker connection set must reference existing slot");
                     continue;
                 };
-                debug_assert_eq!(slot.worker, worker);
+                debug_assert_eq!(slot.binding, ConnectionBinding::Bound(worker));
             }
 
             let mut seen_queued = BTreeSet::new();
@@ -893,7 +1102,7 @@ impl ConnectionRegistry {
                     debug_assert!(false, "waiter queue must reference existing slot");
                     continue;
                 };
-                debug_assert_eq!(slot.worker, worker);
+                debug_assert_eq!(slot.binding, ConnectionBinding::Bound(worker));
                 debug_assert!(
                     slot.state.is_live(),
                     "queued connection {conn} must be in Live state"

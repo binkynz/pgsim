@@ -10,6 +10,7 @@ pub use pgsim_core::{
     policy::{coverage::FuzzFaults, pct::PctOptions},
     trace::Trace,
 };
+pub use pgsim_proxy::config::{AttributionMode, AutoAssignConfig, DisconnectPolicy, ProxyTimings};
 
 pub use crate::{
     check::{CheckContext, CheckError, CheckResult, WorkerErrors},

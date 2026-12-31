@@ -36,6 +36,8 @@ pub(crate) struct RuntimeStartSpec {
     pub(crate) reset_sql: Option<String>,
     /// Lock observation mode controlling whether `pg_locks` relation locks are queried.
     pub(crate) lock_observation: proxy_config::LockObservationMode,
+    /// Connection-to-worker attribution mode.
+    pub(crate) attribution: proxy_config::AttributionMode,
 }
 
 /// Starts a [`runtime::ProxyRuntime`] with Control RPC enabled and verifies its RPC bind address.
@@ -51,6 +53,7 @@ where
 {
     let mut proxy_cfg = proxy_config::ProxyConfig::new(spec.listen, spec.upstream.clone());
     proxy_cfg.lock_observation = spec.lock_observation;
+    proxy_cfg.attribution = spec.attribution;
 
     let mut options =
         runtime::RuntimeOptions::new(spec.seed, spec.mode).with_rpc_listen(spec.rpc_listen);

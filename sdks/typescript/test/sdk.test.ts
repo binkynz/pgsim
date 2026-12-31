@@ -16,6 +16,7 @@ import {
   Worker,
   explore,
   fuzz,
+  parseAttributionMode,
   replay,
   resolveBinary,
   shrink,
@@ -23,6 +24,7 @@ import {
   verify,
 } from "../src/index.ts";
 import type {
+  AttributionMode,
   ExploreOutcome,
   FuzzOutcome,
   NonEmptyCommand,
@@ -75,6 +77,7 @@ import {
   formatPostgresEndpoint,
   isWorkerActive,
   parseActiveWorkers,
+  parseAttributionMode as parseAttributionModeProtocol,
   parseCheckpointLabel,
   parseChoiceDomain,
   parseExploreDivergence,
@@ -108,7 +111,10 @@ import type {
   ScheduledFault,
   TriggeredFault,
 } from "../src/index.ts";
-import type { RpcRequest } from "../src/protocol-exports.ts";
+import type {
+  AttributionMode as ProtocolAttributionMode,
+  RpcRequest,
+} from "../src/protocol-exports.ts";
 
 const VECTORS_DIR = path.resolve(import.meta.dirname, "..", "..", "..", "spec", "vectors");
 
@@ -827,6 +833,23 @@ test("Worker validates eagerly and infers literal tuple types on anyChoice", asy
       const worker = new Worker(5, rpc, { proxyEndpoint: { host: "127.0.0.1", port: 6432 } });
       assert.equal(worker.id, 5);
       assert.equal(worker.applicationName, "pgsim:5");
+      assert.equal(
+        worker.bindTxSql(),
+        "SELECT set_config('application_name', 'pgsim:5', true)",
+      );
+      assert.equal(
+        worker.bindSessionSql(),
+        "SELECT set_config('application_name', 'pgsim:5', false)",
+      );
+      const workerZero = new Worker(0, rpc);
+      assert.equal(
+        workerZero.bindTxSql(),
+        "SELECT set_config('application_name', 'pgsim:0', true)",
+      );
+      assert.equal(
+        workerZero.bindSessionSql(),
+        "SELECT set_config('application_name', 'pgsim:0', false)",
+      );
       assert.throws(() => worker.url, ParseError);
       assert.equal(
         worker.connectionUrl("postgres://postgres@127.0.0.1:5432/app?sslmode=disable"),
@@ -3909,5 +3932,142 @@ process.exitCode = 1;`,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseAttributionMode, sidecar/runner --attribution emission, and protocol re-exports", () => {
+  assert.equal(parseAttributionMode, parseAttributionModeProtocol);
+
+  const modes: readonly AttributionMode[] = ["explicit", "dynamic_session", "auto_assign"];
+  for (const mode of modes) {
+    const parsed: ProtocolAttributionMode = parseAttributionMode(mode);
+    assert.equal(parsed, mode);
+  }
+
+  for (const bad of [
+    "",
+    "Explicit",
+    "dynamic-session",
+    "auto-assign",
+    "auto",
+    " explicit",
+    "explicit ",
+    123,
+    null,
+    undefined,
+    true,
+  ]) {
+    assert.throws(
+      () => parseAttributionMode(bad),
+      (err: unknown) => err instanceof ParseError && err.field === "attribution",
+      `expected ParseError for ${String(bad)}`,
+    );
+  }
+  assert.throws(
+    () => parseAttributionMode("bad", "customAttribution"),
+    (err: unknown) => err instanceof ParseError && err.field === "customAttribution",
+  );
+
+  const upstreamStr = "postgres://postgres@127.0.0.1:5432/db";
+  const upstreamEp = parsePostgresEndpoint(upstreamStr);
+
+  // Sidecar args: omitted by default, emitted when provided, rejected when invalid.
+  assert(!buildSidecarArgs({ kind: "proxy", upstream: upstreamEp }).includes("--attribution"));
+  assert(
+    !buildSidecarArgs({ kind: "replay", tracePath: "t.trace", upstream: upstreamEp }).includes(
+      "--attribution",
+    ),
+  );
+
+  for (const mode of modes) {
+    const proxyArgs = buildSidecarArgs({ kind: "proxy", upstream: upstreamEp, attribution: mode });
+    const proxyIdx = proxyArgs.indexOf("--attribution");
+    assert(proxyIdx >= 0);
+    assert.equal(proxyArgs[proxyIdx + 1], mode);
+
+    const replaySidecarArgs = buildSidecarArgs({
+      kind: "replay",
+      tracePath: "t.trace",
+      upstream: upstreamEp,
+      attribution: mode,
+    });
+    const replayIdx = replaySidecarArgs.indexOf("--attribution");
+    assert(replayIdx >= 0);
+    assert.equal(replaySidecarArgs[replayIdx + 1], mode);
+  }
+
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "proxy",
+        upstream: upstreamEp,
+        attribution: "bogus" as AttributionMode,
+      }),
+    (err: unknown) => err instanceof ParseError && err.field === "attribution",
+  );
+  assert.throws(
+    () =>
+      buildSidecarArgs({
+        kind: "replay",
+        tracePath: "t.trace",
+        upstream: upstreamEp,
+        attribution: "bogus" as AttributionMode,
+      }),
+    (err: unknown) => err instanceof ParseError && err.field === "attribution",
+  );
+
+  // Runner args: all 6 runners omit by default, emit when provided, reject invalid.
+  const runnerBuilders: readonly {
+    readonly name: string;
+    readonly build: (attribution?: AttributionMode) => readonly string[];
+  }[] = [
+    {
+      name: "explore",
+      build: (attribution) =>
+        buildExploreArgs(["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+    {
+      name: "sweep",
+      build: (attribution) =>
+        buildSweepArgs(["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+    {
+      name: "fuzz",
+      build: (attribution) =>
+        buildFuzzArgs(["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+    {
+      name: "shrink",
+      build: (attribution) =>
+        buildShrinkArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+    {
+      name: "replay",
+      build: (attribution) =>
+        buildReplayArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+    {
+      name: "verify",
+      build: (attribution) =>
+        buildVerifyArgs("./traces", ["node", "app.js"], { upstream: upstreamStr, attribution }),
+    },
+  ];
+
+  for (const runner of runnerBuilders) {
+    const defaultArgs = runner.build(undefined);
+    assert(!defaultArgs.includes("--attribution"), `${runner.name} should omit --attribution`);
+
+    for (const mode of modes) {
+      const args = runner.build(mode);
+      const idx = args.indexOf("--attribution");
+      assert(idx >= 0, `${runner.name} should emit --attribution for ${mode}`);
+      assert.equal(args[idx + 1], mode, `${runner.name} flag value mismatch`);
+    }
+
+    assert.throws(
+      () => runner.build("invalid_mode" as AttributionMode),
+      (err: unknown) => err instanceof ParseError && err.field === "attribution",
+      `${runner.name} should reject invalid attribution`,
+    );
   }
 });
