@@ -1,26 +1,10 @@
-//! Trace file reading and atomic `.trace` v1 JSON writing helpers.
+//! Trace file reading and atomic `.trace` v1 JSON writing helpers delegating to `pgsim::trace_io`.
 
-use std::{
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, io, path::Path};
 
-use pgsim::core::trace;
+use pgsim::{core::trace, trace_io as sim_trace_io};
 
 use crate::error;
-
-/// Maximum retries when picking a sibling temporary file name after `AlreadyExists` collisions.
-const MAX_TEMP_ATTEMPTS: usize = 64;
-
-/// Upper bound on the stem copied into temporary trace filenames so `.{stem}.{pid}.{seq}.tmp`
-/// stays well below `NAME_MAX` (255 bytes).
-const MAX_TEMP_STEM_BYTES: usize = 128;
-
-/// Monotonic suffix ensuring sibling temporary trace files do not collide within a process.
-static TRACE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Reads a UTF-8 file to a string, attaching the failing path on I/O error.
 pub(crate) fn read(path: &Path) -> Result<String, error::CliError> {
@@ -30,45 +14,16 @@ pub(crate) fn read(path: &Path) -> Result<String, error::CliError> {
     })
 }
 
-/// Serializes `recorded` and writes it atomically via sibling temp file, `sync_all`, rename,
-/// and best-effort parent directory sync.
+/// Serializes `recorded` and writes it atomically via [`sim_trace_io::save_trace_with_path`],
+/// preserving path context on I/O errors.
 pub(crate) fn write_atomic(path: &Path, recorded: &trace::Trace) -> Result<(), error::CliError> {
-    let json = recorded.to_json()?;
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("trace");
-    let stem = truncate_utf8(file_name, MAX_TEMP_STEM_BYTES);
-
-    let (tmp_path, mut file) = open_unique_temp(parent, stem)?;
-
-    if let Err(source) = write_and_sync(&mut file, json.as_bytes()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error::CliError::FileIo {
-            path: tmp_path,
-            source,
-        });
-    }
-
-    drop(file);
-
-    if let Err(source) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error::CliError::FileIo {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-
-    Ok(())
+    sim_trace_io::save_trace_with_path(path, recorded).map_err(|err| match err {
+        sim_trace_io::TraceSaveError::Core(core_err) => error::CliError::Core(core_err),
+        sim_trace_io::TraceSaveError::FileIo { path, source } => {
+            error::CliError::FileIo { path, source }
+        }
+        other => error::CliError::Io(io::Error::other(other)),
+    })
 }
 
 /// Persists `recorded` to `path` if provided and returns the formatted destination path.
@@ -83,63 +38,6 @@ pub(crate) fn write_optional_atomic(
     write_atomic(path, recorded)?;
 
     Ok(Some(path.display().to_string()))
-}
-
-fn open_unique_temp(parent: &Path, stem: &str) -> Result<(PathBuf, fs::File), error::CliError> {
-    let pid = process::id();
-    let mut last_err = None;
-
-    for _ in 0..MAX_TEMP_ATTEMPTS {
-        let seq = TRACE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
-
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                last_err = Some((tmp_path, err));
-            }
-            Err(source) => {
-                return Err(error::CliError::FileIo {
-                    path: tmp_path,
-                    source,
-                });
-            }
-        }
-    }
-
-    let (path, source) = last_err.unwrap_or_else(|| {
-        (
-            parent.to_path_buf(),
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "exhausted temporary trace file names",
-            ),
-        )
-    });
-
-    Err(error::CliError::FileIo { path, source })
-}
-
-fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-
-    &input[..end]
 }
 
 #[cfg(test)]
@@ -160,28 +58,20 @@ mod tests {
     }
 
     #[test]
-    fn write_atomic_retries_past_stale_temp_file_and_handles_long_name() {
-        let dir = std::env::temp_dir().join(format!(
-            "pgsim_trace_io_test_{}_{}",
-            process::id(),
-            TRACE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+    fn write_atomic_round_trips_and_attributes_io_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("pgsim_cli_trace_io_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let long_name = format!("{}.trace", "a".repeat(240));
-        let dest = dir.join(long_name);
-        let stem = truncate_utf8(
-            dest.file_name().unwrap().to_str().unwrap(),
-            MAX_TEMP_STEM_BYTES,
-        );
-        let seq = TRACE_TEMP_SEQ.load(Ordering::Relaxed);
-        let stale = dir.join(format!(".{stem}.{}.{seq}.tmp", process::id()));
-        fs::write(&stale, "stale").unwrap();
-
+        let dest = dir.join("sample.trace");
         write_atomic(&dest, &sample_trace()).unwrap();
-        let read_back = read(&dest).unwrap();
-        let parsed = trace::Trace::from_json(&read_back).unwrap();
+        let parsed = trace::Trace::from_json(&read(&dest).unwrap()).unwrap();
         assert_eq!(parsed.seed(), ids::Seed(1));
+
+        let missing_dest = dir.join("missing").join("sample.trace");
+        let err = write_atomic(&missing_dest, &sample_trace()).unwrap_err();
+        assert!(matches!(err, error::CliError::FileIo { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

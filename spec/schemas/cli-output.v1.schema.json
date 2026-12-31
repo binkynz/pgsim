@@ -5,74 +5,602 @@
   "anyOf": [
     {
       "description": "`pgsim doctor` healthy envelope.",
-      "$ref": "#/$defs/DoctorHealthyEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "doctor"
+        },
+        "data": {
+          "$ref": "#/$defs/DoctorOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "healthy"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim doctor` unhealthy envelope.",
-      "$ref": "#/$defs/DoctorUnhealthyEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "doctor"
+        },
+        "data": {
+          "$ref": "#/$defs/DoctorOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "unhealthy"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim inspect` envelope (`data` is `.trace` v1 directly).",
-      "$ref": "#/$defs/InspectEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "inspect"
+        },
+        "data": {
+          "$ref": "#/$defs/Trace"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "ok"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim diff` identical envelope.",
-      "$ref": "#/$defs/DiffIdenticalEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "diff"
+        },
+        "data": {
+          "$ref": "#/$defs/DiffOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "identical"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim diff` different envelope.",
-      "$ref": "#/$defs/DiffDifferentEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "diff"
+        },
+        "data": {
+          "$ref": "#/$defs/DiffOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "different"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "One-shot `pgsim replay -- <cmd>` passed envelope.",
-      "$ref": "#/$defs/ReplayPassedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "replay"
+        },
+        "data": {
+          "$ref": "#/$defs/ReplayPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "One-shot `pgsim replay -- <cmd>` failed envelope.",
-      "$ref": "#/$defs/ReplayFailedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "replay"
+        },
+        "data": {
+          "$ref": "#/$defs/ReplayFailedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    {
+      "description": "`pgsim verify` passed envelope.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "verify"
+        },
+        "data": {
+          "$ref": "#/$defs/VerifyDataJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    {
+      "description": "`pgsim verify` failed envelope.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "verify"
+        },
+        "data": {
+          "$ref": "#/$defs/VerifyDataJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim sweep` all-passed envelope.",
-      "$ref": "#/$defs/SweepAllPassedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim sweep` baseline-failed envelope.",
-      "$ref": "#/$defs/SweepBaselineFailedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepBaselineFailedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "baseline_failed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim sweep` failure-found envelope.",
-      "$ref": "#/$defs/SweepFailureFoundEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim shrink` reproduced envelope.",
-      "$ref": "#/$defs/ShrinkReproducedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "shrink"
+        },
+        "data": {
+          "$ref": "#/$defs/ShrinkReproducedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "reproduced"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim shrink` not-reproduced envelope.",
-      "$ref": "#/$defs/ShrinkNotReproducedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "shrink"
+        },
+        "data": {
+          "$ref": "#/$defs/ShrinkNotReproducedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "not_reproduced"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim explore` all-passed envelope.",
-      "$ref": "#/$defs/ExploreAllPassedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "explore"
+        },
+        "data": {
+          "$ref": "#/$defs/ExploreAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim explore` failure-found envelope.",
-      "$ref": "#/$defs/ExploreFailureFoundEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "explore"
+        },
+        "data": {
+          "$ref": "#/$defs/ExploreFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim fuzz` all-passed envelope.",
-      "$ref": "#/$defs/FuzzAllPassedEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "fuzz"
+        },
+        "data": {
+          "$ref": "#/$defs/FuzzAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
       "description": "`pgsim fuzz` failure-found envelope.",
-      "$ref": "#/$defs/FuzzFailureFoundEnvelopeSchema"
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "fuzz"
+        },
+        "data": {
+          "$ref": "#/$defs/FuzzFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
     },
     {
-      "description": "Non-streaming fatal error envelope.",
       "$ref": "#/$defs/ErrorEnvelopeJson"
     },
     {
-      "description": "Streaming NDJSON event emitted by `pgsim proxy` or sidecar `pgsim replay`.",
       "$ref": "#/$defs/ServerEventEnvelopeJson"
     }
   ],
@@ -309,70 +837,6 @@
         }
       ]
     },
-    "DiffDifferentEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "diff"
-        },
-        "data": {
-          "$ref": "#/$defs/DiffOutputJson"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "different"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
-    "DiffIdenticalEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "diff"
-        },
-        "data": {
-          "$ref": "#/$defs/DiffOutputJson"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "identical"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
     "DiffOutputJson": {
       "description": "Nested `\"data\"` payload for `pgsim diff`.",
       "type": "object",
@@ -473,38 +937,6 @@
         "detail"
       ]
     },
-    "DoctorHealthyEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "doctor"
-        },
-        "data": {
-          "$ref": "#/$defs/DoctorOutputJson"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "healthy"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
     "DoctorOutputJson": {
       "description": "Nested `\"data\"` payload for `pgsim doctor`.\n\nThe outer envelope `\"outcome\"` (`\"healthy\"` or `\"unhealthy\"`) is the single source of truth.",
       "type": "object",
@@ -549,38 +981,6 @@
           "type": "string",
           "const": "unknown"
         }
-      ]
-    },
-    "DoctorUnhealthyEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "doctor"
-        },
-        "data": {
-          "$ref": "#/$defs/DoctorOutputJson"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "unhealthy"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
       ]
     },
     "ErrorDetailJson": {
@@ -800,13 +1200,13 @@
           }
         },
         "coverage_features": {
-          "description": "Number of distinct coverage features collected (0 on `all_passed`).",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected (empty on `all_passed`).",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
@@ -819,7 +1219,7 @@
           "minimum": 0
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed (0 on `all_passed`).",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -847,38 +1247,6 @@
         "coverage_features"
       ]
     },
-    "ExploreAllPassedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "explore"
-        },
-        "data": {
-          "$ref": "#/$defs/ExploreAllPassedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "all_passed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
     "ExploreFailureFoundData": {
       "description": "Nested `\"data\"` payload for `pgsim explore` when outcome is `\"failure_found\"`.",
       "type": "object",
@@ -891,13 +1259,13 @@
           }
         },
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during the failing execution.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during the failing execution.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
@@ -926,11 +1294,18 @@
           ]
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during the failing execution.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -963,7 +1338,7 @@
           ]
         },
         "trace_out": {
-          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         }
       },
@@ -980,38 +1355,6 @@
         "observed_site_count",
         "deadlocks",
         "coverage_features"
-      ]
-    },
-    "ExploreFailureFoundEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "explore"
-        },
-        "data": {
-          "$ref": "#/$defs/ExploreFailureFoundData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "failure_found"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
       ]
     },
     "FaultKind": {
@@ -1109,7 +1452,7 @@
       "type": "object",
       "properties": {
         "choices": {
-          "description": "Choice decisions recorded (empty on `all_passed`).",
+          "description": "Deterministic `any()` choice decisions recorded during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChoiceDecision"
@@ -1122,27 +1465,27 @@
           "minimum": 0
         },
         "coverage_features": {
-          "description": "Total distinct coverage features discovered across all runs.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected (empty on `all_passed`).",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
           }
         },
         "faults_fired": {
-          "description": "Scheduled faults that fired (empty on `all_passed`).",
+          "description": "Scheduled faults that fired during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ScheduledFault"
           }
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed (0 on `all_passed`).",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -1164,43 +1507,11 @@
         "runs_executed",
         "runs_attempted",
         "corpus_size",
-        "coverage_features",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
+        "coverage_features",
+        "faults_fired",
         "choices"
-      ]
-    },
-    "FuzzAllPassedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "fuzz"
-        },
-        "data": {
-          "$ref": "#/$defs/FuzzAllPassedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "all_passed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
       ]
     },
     "FuzzFailureFoundData": {
@@ -1208,27 +1519,27 @@
       "type": "object",
       "properties": {
         "choices": {
-          "description": "Choice decisions recorded during the failing execution.",
+          "description": "Deterministic `any()` choice decisions recorded during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChoiceDecision"
           }
         },
         "coverage_features": {
-          "description": "Total distinct coverage features discovered across all runs.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during the failing execution.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
           }
         },
         "faults_fired": {
-          "description": "Scheduled faults that fired during the failing execution.",
+          "description": "Scheduled faults that fired during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ScheduledFault"
@@ -1261,11 +1572,18 @@
           "$ref": "#/$defs/EvolutionInput"
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during the failing execution.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -1304,7 +1622,7 @@
           ]
         },
         "trace_out": {
-          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         }
       },
@@ -1316,78 +1634,14 @@
       "required": [
         "runs_executed",
         "runs_attempted",
-        "coverage_features",
         "run_index",
         "reason",
         "input",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
+        "coverage_features",
+        "faults_fired",
         "choices"
-      ]
-    },
-    "FuzzFailureFoundEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "fuzz"
-        },
-        "data": {
-          "$ref": "#/$defs/FuzzFailureFoundData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "failure_found"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
-    "InspectEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "inspect"
-        },
-        "data": {
-          "$ref": "#/$defs/Trace"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "ok"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
       ]
     },
     "IsolationLevel": {
@@ -1467,27 +1721,27 @@
       "type": "object",
       "properties": {
         "choices": {
-          "description": "Deterministic `any()` choice decisions recorded during replay.",
+          "description": "Deterministic `any()` choice decisions recorded during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChoiceDecision"
           }
         },
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during replay.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during replay.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
           }
         },
         "faults_fired": {
-          "description": "Scheduled faults that fired during replay.",
+          "description": "Scheduled faults that fired during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ScheduledFault"
@@ -1516,11 +1770,18 @@
           ]
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during replay.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -1530,7 +1791,7 @@
           "type": "string"
         },
         "trace_out": {
-          "description": "Optional path to the persisted failing `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         }
       },
@@ -1542,42 +1803,10 @@
       "required": [
         "reason",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
-        "choices",
-        "coverage_features"
-      ]
-    },
-    "ReplayFailedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "replay"
-        },
-        "data": {
-          "$ref": "#/$defs/ReplayFailedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "failed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
+        "coverage_features",
+        "faults_fired",
+        "choices"
       ]
     },
     "ReplayPassedData": {
@@ -1585,34 +1814,34 @@
       "type": "object",
       "properties": {
         "choices": {
-          "description": "Deterministic `any()` choice decisions recorded during replay.",
+          "description": "Deterministic `any()` choice decisions recorded during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChoiceDecision"
           }
         },
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during replay.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during replay.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
           }
         },
         "faults_fired": {
-          "description": "Scheduled faults that fired during replay.",
+          "description": "Scheduled faults that fired during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ScheduledFault"
           }
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during replay.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -1620,42 +1849,10 @@
       },
       "required": [
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
-        "choices",
-        "coverage_features"
-      ]
-    },
-    "ReplayPassedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "replay"
-        },
-        "data": {
-          "$ref": "#/$defs/ReplayPassedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "passed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
+        "coverage_features",
+        "faults_fired",
+        "choices"
       ]
     },
     "RowCountBucket": {
@@ -1862,38 +2059,6 @@
         "evaluations"
       ]
     },
-    "ShrinkNotReproducedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "shrink"
-        },
-        "data": {
-          "$ref": "#/$defs/ShrinkNotReproducedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "not_reproduced"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
-      ]
-    },
     "ShrinkReproducedData": {
       "description": "Nested `\"data\"` payload for `pgsim shrink` when outcome is `\"reproduced\"`.",
       "type": "object",
@@ -1931,8 +2096,15 @@
           "minimum": 0
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "preemptions": {
           "description": "Preemption points retained in the minimal reproducing scenario.",
@@ -1942,7 +2114,7 @@
           }
         },
         "trace_out": {
-          "description": "Optional path to the persisted minimal `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         },
         "workers": {
@@ -1966,38 +2138,6 @@
         "faults",
         "preemptions",
         "choices"
-      ]
-    },
-    "ShrinkReproducedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "shrink"
-        },
-        "data": {
-          "$ref": "#/$defs/ShrinkReproducedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "reproduced"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
       ]
     },
     "ShrunkSummaryJson": {
@@ -2199,13 +2339,13 @@
       "type": "object",
       "properties": {
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during the baseline run.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during the baseline run.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
@@ -2225,7 +2365,7 @@
           "minimum": 0
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during the baseline run.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -2234,41 +2374,9 @@
       "required": [
         "faults_tested",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
-        "coverage_features"
-      ]
-    },
-    "SweepAllPassedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "sweep"
-        },
-        "data": {
-          "$ref": "#/$defs/SweepAllPassedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "all_passed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
+        "coverage_features",
+        "faults_fired"
       ]
     },
     "SweepBaselineFailedData": {
@@ -2276,13 +2384,13 @@
       "type": "object",
       "properties": {
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during the baseline run.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during the baseline run.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
@@ -2324,11 +2432,18 @@
           ]
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during the baseline run.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -2349,7 +2464,7 @@
           ]
         },
         "trace_out": {
-          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         }
       },
@@ -2362,41 +2477,9 @@
         "faults_tested",
         "reason",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
-        "coverage_features"
-      ]
-    },
-    "SweepBaselineFailedEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "sweep"
-        },
-        "data": {
-          "$ref": "#/$defs/SweepBaselineFailedData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "baseline_failed"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
+        "coverage_features",
+        "faults_fired"
       ]
     },
     "SweepFailureFoundData": {
@@ -2404,13 +2487,13 @@
       "type": "object",
       "properties": {
         "coverage_features": {
-          "description": "Number of distinct coverage features collected during the failing run.",
+          "description": "Number of distinct coverage features collected during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
         },
         "deadlocks": {
-          "description": "Wait-for deadlock cycles detected during the failing run.",
+          "description": "Wait-for deadlock cycles detected during execution.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WaitCycle"
@@ -2456,11 +2539,18 @@
           ]
         },
         "next_commands": {
-          "description": "Optional suggested follow-up commands for `trace_out`.",
-          "$ref": "#/$defs/NextCommandsJson"
+          "description": "Suggested follow-up commands for the saved trace.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observed_site_count": {
-          "description": "Count of candidate fault sites observed during the failing run.",
+          "description": "Count of candidate fault sites observed during execution.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
@@ -2481,7 +2571,7 @@
           ]
         },
         "trace_out": {
-          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "description": "Path where the failing or minimal `.trace` v1 file was written.",
           "type": "string"
         },
         "triggered_fault": {
@@ -2506,41 +2596,9 @@
         "reason",
         "fault",
         "observed_site_count",
-        "faults_fired",
         "deadlocks",
-        "coverage_features"
-      ]
-    },
-    "SweepFailureFoundEnvelopeSchema": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "const": "sweep"
-        },
-        "data": {
-          "$ref": "#/$defs/SweepFailureFoundData"
-        },
-        "duration_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string",
-          "const": "failure_found"
-        },
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "command",
-        "outcome",
-        "duration_ms",
-        "data"
+        "coverage_features",
+        "faults_fired"
       ]
     },
     "Trace": {
@@ -2945,6 +3003,197 @@
           "type": "string",
           "const": "tx_control"
         }
+      ]
+    },
+    "VerifyDataJson": {
+      "description": "Nested `\"data\"` payload for `pgsim verify`.",
+      "type": "object",
+      "properties": {
+        "failed_count": {
+          "description": "Number of traces with status `failed`, `diverged`, or `error`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "passed_count": {
+          "description": "Number of traces with status `passed`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "results": {
+          "description": "Ordered per-trace replay results.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VerifyTraceResultJson"
+          }
+        },
+        "traces_replayed": {
+          "description": "Total number of traces replayed (before completion or `--fail-fast` stop).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "traces_replayed",
+        "passed_count",
+        "failed_count",
+        "results"
+      ]
+    },
+    "VerifyTraceResultJson": {
+      "description": "Per-trace replay summary inside [`VerifyDataJson`].",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Deterministic `any()` choice decisions recorded during execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "duration_ms": {
+          "description": "Elapsed wall-clock duration in milliseconds for this trace.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Trace filename (sorted suite key).",
+          "type": "string"
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "path": {
+          "description": "Filesystem path of the replayed `.trace` v1 file.",
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "description": "Trace replayed and harness exited cleanly.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "passed"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "Trace replayed and harness exited non-zero (invariant failure).",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "description": "Invariant failure message.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        },
+        {
+          "description": "Execution diverged from the recorded trace under strict divergence policy.",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "description": "Divergence diagnostic message.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "diverged"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        },
+        {
+          "description": "An infrastructure or runtime error prevented trace replay from completing.",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "description": "Runtime or infrastructure error message.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        }
+      ],
+      "required": [
+        "name",
+        "path",
+        "duration_ms",
+        "observed_site_count",
+        "deadlocks",
+        "coverage_features",
+        "faults_fired",
+        "choices"
       ]
     },
     "WaitCycle": {

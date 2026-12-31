@@ -105,8 +105,8 @@ async fn sweep_detects_ambiguous_commit_writes_trace_and_outputs_json() {
         assert_eq!(env.data.fault.kind, fault::FaultKind::AmbiguousCommit);
         assert!(env.data.triggered_fault.is_some());
         assert!(env.data.faults_tested >= 1);
-        assert!(env.data.trace_out.is_some());
-        assert!(env.data.next_commands.is_some());
+        let saved = env.data.saved_trace.as_ref().unwrap();
+        assert!(saved.next_commands.is_some());
         assert!(env.data.harness.harness_stderr_tail.is_some());
         assert_eq!(env.data.harness.harness_exit_code, Some(1));
         assert!(env.data.shrunk.is_none());
@@ -157,7 +157,7 @@ async fn sweep_all_passed_exits_zero_and_strips_stale_pgsim_workers() {
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "all_passed");
         assert_eq!(env.data.faults_tested, 0);
-        assert_eq!(env.data.observed_site_count, 0);
+        assert_eq!(env.data.metrics.observed_site_count, 0);
     })
     .await
     .unwrap();
@@ -257,8 +257,8 @@ async fn shrink_minimizes_multi_worker_multi_fault_trace_json() {
         assert_eq!(env.data.faults[0].site_index, ids::SiteIndex(3));
         assert_eq!(env.data.faults[0].kind, fault::FaultKind::AmbiguousCommit);
         assert!(env.data.preemptions.is_empty());
-        assert!(env.data.trace_out.is_some());
-        assert!(env.data.next_commands.is_some());
+        let saved = env.data.saved_trace.as_ref().unwrap();
+        assert!(saved.next_commands.is_some());
 
         let raw_min = fs::read_to_string(out_file.path()).unwrap();
         let min_trace = trace::Trace::from_json(&raw_min).unwrap();

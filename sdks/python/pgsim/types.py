@@ -245,6 +245,7 @@ __all__ = [
     "SamplingStrategyInput",
     "SiteKind",
     "SqlFingerprint",
+    "VerifyTraceStatus",
     "WorkerId",
 ]
 
@@ -627,6 +628,15 @@ class IsolationLevel(_ParsedStrEnum):
     READ_COMMITTED = "read_committed"
     REPEATABLE_READ = "repeatable_read"
     SERIALIZABLE = "serializable"
+
+
+class VerifyTraceStatus(_ParsedStrEnum):
+    """Per-trace outcome status emitted by ``pgsim verify``."""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    DIVERGED = "diverged"
+    ERROR = "error"
 
 
 FaultPolicyInput: TypeAlias = FaultPolicy | Literal["strict", "permissive"]

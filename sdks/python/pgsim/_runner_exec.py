@@ -160,11 +160,13 @@ def _parse_fingerprints(fingerprints: Sequence[SqlFingerprint | str]) -> list[st
 def _start_cli_command(
     subcommand: str,
     *,
-    upstream: PostgresEndpoint | str,
+    upstream: PostgresEndpoint | str | None,
     binary: str | None,
 ) -> list[str]:
-    upstream_url = PostgresEndpoint.coerce(upstream).to_url()
-    return [resolve_binary(binary), subcommand, "--upstream", upstream_url]
+    cmd = [resolve_binary(binary), subcommand]
+    if upstream is not None:
+        cmd.extend(["--upstream", PostgresEndpoint.coerce(upstream).to_url()])
+    return cmd
 
 
 def _validate_optional_sql(name: str, value: str | None) -> str | None:

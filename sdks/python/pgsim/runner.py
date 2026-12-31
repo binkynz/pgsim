@@ -1,4 +1,4 @@
-"""Zero-dependency typed runners for ``pgsim explore``, ``sweep``, ``fuzz``, and ``shrink``."""
+"""Zero-dependency typed runners for ``pgsim explore``, ``sweep``, ``fuzz``, ``shrink``, ``replay``, and ``verify``."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from ._runner_decode import (
     _parse_scheduled_fault,
     _parse_scheduled_faults,
     _parse_triggered_fault,
+    _parse_verify_result,
     _parse_workers,
     _require_int,
     _require_str,
@@ -53,6 +54,9 @@ from ._runner_types import (
     ShrunkSummary,
     SweepResult,
     TriggeredFault,
+    VerifyEntryResult,
+    VerifyResult,
+    VerifyTraceStatus,
     _VALID_EXPLORE_OUTCOMES,
     _VALID_FUZZ_OUTCOMES,
     _VALID_REPLAY_OUTCOMES,
@@ -90,11 +94,15 @@ __all__ = [
     "ShrunkSummary",
     "SweepResult",
     "TriggeredFault",
+    "VerifyEntryResult",
+    "VerifyResult",
+    "VerifyTraceStatus",
     "explore",
     "fuzz",
     "replay",
     "shrink",
     "sweep",
+    "verify",
 ]
 
 
@@ -761,3 +769,66 @@ def replay(
         stderr=stderr_text,
         raw=payload,
     )
+
+
+def verify(
+    trace_dir: str | os.PathLike[str],
+    command: NonEmptyCommand | Sequence[str],
+    *,
+    upstream: PostgresEndpoint | str | None = None,
+    setup_sql: str | None = None,
+    reset_sql: str | None = None,
+    fault_policy: FaultPolicyInput | None = None,
+    divergence: DivergenceModeInput | None = None,
+    fail_fast: bool = False,
+    binary: str | None = None,
+    env: Mapping[str, str] | None = None,
+    extra_args: Sequence[str] = (),
+    cwd: str | os.PathLike[str] | None = None,
+    timeout: float = 120.0,
+) -> VerifyResult:
+    """Run ``pgsim verify <trace_dir> -- <cmd>`` and return a typed :class:`VerifyResult`.
+
+    Caller-provided ``env`` entries are overlaid onto ``os.environ``. When ``upstream`` is
+    omitted, ``pgsim`` falls back to ``DATABASE_URL`` from the child environment.
+
+    Exit code handling matches the ``pgsim verify`` CLI contract:
+
+    - exit ``0`` with ``outcome == "passed"`` returns :class:`VerifyResult` with ``ok=True``.
+    - exit ``1`` with ``outcome == "failed"`` (invariant failures only) returns
+      :class:`VerifyResult` with ``ok=False``.
+    - exit ``3`` with ``outcome == "failed"`` and at least one ``diverged`` or ``error`` entry
+      returns :class:`VerifyResult` with ``ok=False`` and ``returncode=3``.
+    - exit ``2`` (invalid usage, missing/empty/malformed trace directory) and exit ``3`` with
+      an ``outcome == "error"`` envelope raise :class:`SidecarError`.
+    - any contradictory or unexpected exit code raises :class:`SidecarProtocolError`
+      (or :class:`ProtocolMismatchError` on schema version mismatch).
+    """
+    validated_dir = _validate_trace_path(trace_dir, name="trace_dir")
+    harness_cmd = NonEmptyCommand.coerce(command)
+    validated_extra = _validate_extra_args(extra_args)
+    _validate_timeout_arg(timeout)
+    _validate_bool_flag("fail_fast", fail_fast)
+    parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
+    parsed_divergence = (
+        DivergenceMode.coerce(divergence).value if divergence is not None else None
+    )
+
+    cmd = _start_cli_command("verify", upstream=upstream, binary=binary)
+    if parsed_fault_policy is not None:
+        cmd.extend(["--fault-policy", parsed_fault_policy])
+    if parsed_divergence is not None:
+        cmd.extend(["--divergence", parsed_divergence])
+    if fail_fast:
+        cmd.append("--fail-fast")
+    _append_common_tail(
+        cmd,
+        setup_sql=setup_sql,
+        reset_sql=reset_sql,
+        trace_out=None,
+        extra_args=validated_extra,
+    )
+    cmd.extend([_positional_trace_path_arg(validated_dir), "--", *harness_cmd])
+
+    returncode, payload, stderr_text = _run_cli_json(cmd, env=env, cwd=cwd, timeout=timeout)
+    return _parse_verify_result(payload, returncode=returncode, stderr=stderr_text)

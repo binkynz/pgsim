@@ -246,3 +246,65 @@ fn inspect_rejects_non_contiguous_choice_indices_with_exit_two() {
         assert_eq!(env.error.code, "choice_diverged");
     }
 }
+
+#[test]
+fn inspect_markdown_renders_summary_and_rejects_conflicts_and_bad_json() {
+    let w1 = ids::WorkerId(1);
+    let recorded = trace::Trace::new(
+        ids::Seed(23),
+        policy::ExplorationMode::BoundedExhaustive,
+        vec![w1],
+        vec![],
+        vec![trace::TraceEvent::Step {
+            step: ids::StepIndex(0),
+            worker: w1,
+            meta: None,
+        }],
+    )
+    .unwrap();
+
+    let file =
+        pgsim_testdb::TempTraceFile::write("cli_inspect_markdown", &recorded.to_json().unwrap())
+            .unwrap();
+    let title = file.path().file_name().and_then(|n| n.to_str());
+    let out = Command::new(env!("CARGO_BIN_EXE_pgsim"))
+        .args(["inspect", "--markdown", file.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert_eq!(stdout, recorded.render_markdown_summary(title));
+    assert!(stdout.contains("| seed | `23` |"));
+    assert!(stdout.contains("| mode | `bounded_exhaustive` |"));
+    assert!(stdout.contains("```text\n"));
+
+    let conflict = Command::new(env!("CARGO_BIN_EXE_pgsim"))
+        .args([
+            "inspect",
+            "--timeline",
+            "--markdown",
+            file.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let bad_json =
+        pgsim_testdb::TempTraceFile::write("cli_inspect_markdown_bad", "{invalid").unwrap();
+    let out_bad = Command::new(env!("CARGO_BIN_EXE_pgsim"))
+        .args(["inspect", "--markdown", bad_json.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(2));
+    let bad_env: output::ErrorEnvelopeJson = serde_json::from_slice(&out_bad.stdout).unwrap();
+    assert_eq!(bad_env.schema_version, output::CLI_SCHEMA_VERSION);
+    assert_eq!(bad_env.command, "inspect");
+    assert_eq!(bad_env.outcome, "error");
+    assert_eq!(bad_env.error.code, "invalid_trace");
+}

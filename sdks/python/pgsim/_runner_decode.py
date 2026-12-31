@@ -15,9 +15,15 @@ from ._runner_types import (
     ScheduledFault,
     ShrunkSummary,
     TriggeredFault,
+    VerifyEntryResult,
+    VerifyResult,
     _CANONICAL_UINT_KEY_RE,
+    _MAX_I32,
     _MAX_U32,
+    _MIN_I32,
     _VALID_SHRINK_OUTCOMES,
+    _VALID_VERIFY_OUTCOMES,
+    _validate_verify_invariants,
 )
 from .errors import ProtocolMismatchError, SidecarError, SidecarProtocolError
 from .types import (
@@ -26,6 +32,7 @@ from .types import (
     MAX_WORKER_ID,
     SiteKind,
     SqlFingerprint,
+    VerifyTraceStatus,
 )
 
 _SCHEDULED_FAULT_KEYS: Final[frozenset[str]] = frozenset({"worker", "site_index", "kind"})
@@ -60,6 +67,23 @@ _EVOLUTION_INPUT_KEYS: Final[frozenset[str]] = frozenset(
         "faults",
         "choice_prefix",
         "preemption_overrides",
+    }
+)
+_VERIFY_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "name",
+        "path",
+        "status",
+        "duration_ms",
+        "reason",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "choices",
+        "coverage_features",
+        "harness_stdout_tail",
+        "harness_stderr_tail",
+        "harness_exit_code",
     }
 )
 
@@ -118,6 +142,7 @@ def _optional_int_field(
     *,
     stderr: str,
     minimum: int | None = None,
+    maximum: int | None = None,
 ) -> int | None:
     if field not in mapping:
         return None
@@ -132,6 +157,11 @@ def _optional_int_field(
             f"{context}: field {field!r} must be >= {minimum}, got {value}",
             stderr=stderr,
         )
+    if maximum is not None and value > maximum:
+        raise SidecarProtocolError(
+            f"{context}: field {field!r} must be <= {maximum}, got {value}",
+            stderr=stderr,
+        )
     return value
 
 
@@ -142,12 +172,17 @@ def _require_str(
     *,
     stderr: str,
     non_empty: bool = False,
+    non_blank: bool = False,
 ) -> str:
     value = mapping.get(field)
-    if not isinstance(value, str) or (non_empty and not value):
+    if (
+        not isinstance(value, str)
+        or (non_empty and not value)
+        or (non_blank and not value.strip())
+    ):
+        qualifier = "non-blank " if non_blank else ("non-empty " if non_empty else "")
         raise SidecarProtocolError(
-            f"{context}: expected {'non-empty ' if non_empty else ''}string for {field!r}, "
-            f"got {value!r}",
+            f"{context}: expected {qualifier}string for {field!r}, got {value!r}",
             stderr=stderr,
         )
     return value
@@ -611,7 +646,14 @@ def _parse_harness_diagnostics(
     return (
         _optional_str_field(payload, "harness_stdout_tail", context, stderr=stderr),
         _optional_str_field(payload, "harness_stderr_tail", context, stderr=stderr),
-        _optional_int_field(payload, "harness_exit_code", context, stderr=stderr),
+        _optional_int_field(
+            payload,
+            "harness_exit_code",
+            context,
+            stderr=stderr,
+            minimum=_MIN_I32,
+            maximum=_MAX_I32,
+        ),
     )
 
 
@@ -625,4 +667,124 @@ def _parse_optional_next_commands(
         return None
     return _parse_next_commands(
         payload["next_commands"], f"{context}.next_commands", stderr=stderr
+    )
+
+
+_HARNESS_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
+    "harness_stdout_tail",
+    "harness_stderr_tail",
+    "harness_exit_code",
+)
+
+
+def _parse_verify_entry(raw: object, context: str, *, stderr: str) -> VerifyEntryResult:
+    if not isinstance(raw, Mapping):
+        raise SidecarProtocolError(
+            f"{context}: expected object, got {type(raw).__name__}",
+            stderr=stderr,
+        )
+    _assert_no_unknown_keys(raw, _VERIFY_ENTRY_KEYS, context, stderr=stderr)
+    status: VerifyTraceStatus = _require_parsed(
+        raw, "status", VerifyTraceStatus.parse, context, stderr=stderr
+    )
+    if status == VerifyTraceStatus.PASSED:
+        for forbidden_key in ("reason", *_HARNESS_DIAGNOSTIC_KEYS):
+            if forbidden_key in raw:
+                raise SidecarProtocolError(
+                    f"{context}: unexpected {forbidden_key!r} field when status is 'passed'",
+                    stderr=stderr,
+                )
+        reason: str | None = None
+        stdout_tail: str | None = None
+        harness_stderr_tail: str | None = None
+        exit_code: int | None = None
+    else:
+        reason = _require_str(raw, "reason", context, stderr=stderr, non_empty=True)
+        stdout_tail, harness_stderr_tail, exit_code = _parse_harness_diagnostics(
+            raw, context, stderr=stderr
+        )
+    return VerifyEntryResult(
+        name=_require_str(raw, "name", context, stderr=stderr, non_empty=True, non_blank=True),
+        path=_require_str(raw, "path", context, stderr=stderr, non_empty=True, non_blank=True),
+        status=status,
+        duration_ms=_require_int(raw, "duration_ms", context, stderr=stderr, minimum=0),
+        reason=reason,
+        observed_site_count=_require_int(
+            raw, "observed_site_count", context, stderr=stderr, minimum=0
+        ),
+        faults_fired=_parse_scheduled_faults(raw, "faults_fired", context, stderr=stderr),
+        deadlocks=_parse_deadlocks(raw, context, stderr=stderr),
+        choices=_parse_choice_decisions(raw, "choices", context, stderr=stderr),
+        coverage_features=_require_int(
+            raw, "coverage_features", context, stderr=stderr, minimum=0
+        ),
+        harness_stdout_tail=stdout_tail,
+        harness_stderr_tail=harness_stderr_tail,
+        harness_exit_code=exit_code,
+    )
+
+
+def _parse_verify_results(
+    mapping: Mapping[str, Any],
+    context: str,
+    *,
+    stderr: str,
+) -> tuple[VerifyEntryResult, ...]:
+    raw = mapping.get("results")
+    if not isinstance(raw, list):
+        raise SidecarProtocolError(
+            f"{context}: expected array for 'results', got {type(raw).__name__}",
+            stderr=stderr,
+        )
+    return tuple(
+        _parse_verify_entry(item, f"{context}.results[{idx}]", stderr=stderr)
+        for idx, item in enumerate(raw)
+    )
+
+
+def _parse_verify_result(
+    payload: Mapping[str, Any],
+    *,
+    returncode: int,
+    stderr: str,
+) -> VerifyResult:
+    context = "pgsim verify"
+    outcome, duration_ms, data = _extract_envelope_data(
+        payload,
+        expected_command="verify",
+        valid_outcomes=_VALID_VERIFY_OUTCOMES,
+        returncode=returncode,
+        stderr=stderr,
+    )
+    traces_replayed = _require_int(
+        data, "traces_replayed", context, stderr=stderr, minimum=0
+    )
+    passed_count = _require_int(data, "passed_count", context, stderr=stderr, minimum=0)
+    failed_count = _require_int(data, "failed_count", context, stderr=stderr, minimum=0)
+    results = _parse_verify_results(data, context, stderr=stderr)
+
+    try:
+        _validate_verify_invariants(
+            outcome=outcome,
+            traces_replayed=traces_replayed,
+            passed_count=passed_count,
+            failed_count=failed_count,
+            results=results,
+            returncode=returncode,
+            context=context,
+        )
+    except ValueError as exc:
+        raise SidecarProtocolError(str(exc), stderr=stderr) from exc
+
+    return VerifyResult(
+        ok=(returncode == 0 and outcome == "passed"),
+        outcome=outcome,
+        duration_ms=duration_ms,
+        traces_replayed=traces_replayed,
+        passed_count=passed_count,
+        failed_count=failed_count,
+        results=results,
+        returncode=returncode,
+        stderr=stderr,
+        raw=payload,
     )

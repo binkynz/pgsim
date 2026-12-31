@@ -16,6 +16,16 @@ const ESTIMATED_EVENT_BYTES: usize = 64;
 /// Hint appended to truncated timeline previews directing users to the full CLI timeline.
 const TRUNCATED_HINT: &str = "run `pgsim inspect --timeline <trace>` for full output";
 
+/// Default maximum number of events shown in [`trace::Trace::render_markdown_summary`] timeline
+/// previews.
+pub const DEFAULT_MARKDOWN_PREVIEW_EVENTS: usize = 20;
+
+/// Default heading emitted by [`trace::Trace::render_markdown_summary`] when no title is given.
+const DEFAULT_MARKDOWN_TITLE: &str = "Trace Summary";
+
+/// Minimum number of backticks used for Markdown fenced timeline blocks.
+const MIN_MARKDOWN_FENCE_LEN: usize = 3;
+
 /// Deterministic summary statistics derived from a recorded [`trace::Trace`].
 ///
 /// `preemption_count` counts worker switches between consecutive [`trace::TraceEvent::Step`]
@@ -159,29 +169,173 @@ impl trace::Trace {
             return out;
         }
 
-        let step_width = compute_step_width(&events[..shown]);
-        let worker_width = compute_worker_width(self.workers(), &events[..shown]);
-
-        for event in &events[..shown] {
-            write_event(&mut out, event, step_width, worker_width);
-        }
-
-        if events.len() > max_events {
-            let omitted = events.len() - max_events;
-            let noun = if omitted == 1 { "event" } else { "events" };
-
-            match truncated_hint {
-                Some(hint) => {
-                    let _ = writeln!(out, "... ({omitted} more {noun}; {hint})");
-                }
-                None => {
-                    let _ = writeln!(out, "... ({omitted} more {noun})");
-                }
-            }
-        }
+        write_events_preview(&mut out, self.workers(), events, max_events, truncated_hint);
 
         out
     }
+
+    /// Renders a deterministic, redacted Markdown summary table and fenced events preview for
+    /// this trace, ending with a trailing newline.
+    ///
+    /// Reuses [`Self::summary`] and the events-only timeline preview bounded by
+    /// [`DEFAULT_MARKDOWN_PREVIEW_EVENTS`], with no CLI-specific truncation hint.
+    #[must_use]
+    pub fn render_markdown_summary(&self, title: Option<&str>) -> String {
+        self.render_markdown_summary_with_options(title, DEFAULT_MARKDOWN_PREVIEW_EVENTS, None)
+    }
+
+    /// Renders a deterministic, redacted Markdown summary table and fenced events preview for
+    /// this trace, ending with a trailing newline.
+    ///
+    /// Unsafe terminal characters and HTML/Markdown metacharacters in `title` are escaped; blank
+    /// or whitespace-only titles fall back to [`DEFAULT_MARKDOWN_TITLE`]. The fenced block length
+    /// expands when needed so trace contents cannot close the code fence prematurely.
+    #[must_use]
+    pub fn render_markdown_summary_with_options(
+        &self,
+        title: Option<&str>,
+        max_events: usize,
+        truncated_hint: Option<&str>,
+    ) -> String {
+        let summary = self.summary();
+        let events = self.events();
+        let shown = events.len().min(max_events);
+        let mut preview = String::with_capacity(shown.saturating_mul(ESTIMATED_EVENT_BYTES));
+
+        if events.is_empty() {
+            let _ = writeln!(preview, "(no events)");
+        } else {
+            write_events_preview(
+                &mut preview,
+                self.workers(),
+                events,
+                max_events,
+                truncated_hint,
+            );
+        }
+
+        let fence_len = markdown_fence_len(&preview);
+        let mut out = String::with_capacity(ESTIMATED_HEADER_BYTES.saturating_add(preview.len()));
+
+        let _ = write!(out, "### ");
+        match title.filter(|raw| !raw.trim().is_empty()) {
+            Some(custom) => write_escaped_markdown_heading(&mut out, custom),
+            None => out.push_str(DEFAULT_MARKDOWN_TITLE),
+        }
+        let _ = writeln!(out, "\n");
+
+        let _ = writeln!(out, "| Field | Value |");
+        let _ = writeln!(out, "| --- | --- |");
+        let _ = writeln!(out, "| seed | `{}` |", summary.seed);
+        let _ = writeln!(out, "| mode | `{}` |", summary.mode);
+        let _ = write!(out, "| workers | `");
+        write_list(&mut out, &summary.workers);
+        let _ = writeln!(out, "` |");
+        let _ = writeln!(out, "| steps | `{}` |", summary.step_count);
+        let _ = writeln!(out, "| preemptions | `{}` |", summary.preemption_count);
+        let _ = writeln!(out, "| faults | `{}` |", summary.fault_count);
+        let _ = writeln!(out, "| checkpoints | `{}` |", summary.checkpoint_count);
+        let _ = writeln!(out, "| wakeups | `{}` |", summary.wakeup_count);
+        let _ = writeln!(out, "| deadlocks | `{}` |", summary.deadlock_count);
+        let _ = writeln!(out, "| choices | `{}` |", summary.choice_count);
+        let _ = writeln!(out, "| teardowns | `{}` |\n", summary.teardown_count);
+
+        for _ in 0..fence_len {
+            out.push('`');
+        }
+        let _ = writeln!(out, "text");
+        out.push_str(&preview);
+        for _ in 0..fence_len {
+            out.push('`');
+        }
+        out.push('\n');
+
+        out
+    }
+}
+
+/// Writes up to `max_events` formatted timeline event lines (without header/summary lines),
+/// appending a truncation marker when events are omitted.
+fn write_events_preview(
+    out: &mut String,
+    workers: &[ids::WorkerId],
+    events: &[trace::TraceEvent],
+    max_events: usize,
+    truncated_hint: Option<&str>,
+) {
+    let shown = events.len().min(max_events);
+    let step_width = compute_step_width(&events[..shown]);
+    let worker_width = compute_worker_width(workers, &events[..shown]);
+
+    for event in &events[..shown] {
+        write_event(out, event, step_width, worker_width);
+    }
+
+    if events.len() > max_events {
+        let omitted = events.len() - max_events;
+        let noun = if omitted == 1 { "event" } else { "events" };
+
+        match truncated_hint {
+            Some(hint) => {
+                let _ = writeln!(out, "... ({omitted} more {noun}; {hint})");
+            }
+            None => {
+                let _ = writeln!(out, "... ({omitted} more {noun})");
+            }
+        }
+    }
+}
+
+/// Escapes unsafe terminal characters using `escape_default()` and delegates printable character
+/// escapes to `map_char`.
+fn write_escaped_with(
+    out: &mut String,
+    text: &str,
+    mut map_char: impl FnMut(char) -> Option<&'static str>,
+) {
+    for ch in text.chars() {
+        if is_unsafe_terminal_char(ch) {
+            let _ = write!(out, "{}", ch.escape_default());
+        } else if let Some(escaped) = map_char(ch) {
+            out.push_str(escaped);
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+/// Escapes unsafe terminal control characters and HTML/Markdown metacharacters in a Markdown
+/// heading string.
+fn write_escaped_markdown_heading(out: &mut String, heading: &str) {
+    write_escaped_with(out, heading, |ch| match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '`' => Some("\\`"),
+        '\\' => Some("\\\\"),
+        '[' => Some("\\["),
+        ']' => Some("\\]"),
+        _ => None,
+    });
+}
+
+/// Returns the minimum backtick fence length that cannot be closed by any run inside `content`.
+fn markdown_fence_len(content: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+
+    for ch in content.chars() {
+        if ch == '`' {
+            current = current.saturating_add(1);
+            if current > max_run {
+                max_run = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+
+    MIN_MARKDOWN_FENCE_LEN.max(max_run.saturating_add(1))
 }
 
 /// Writes the two-line timeline header summarizing metadata, faults, and counts.
@@ -343,13 +497,11 @@ fn write_list<T: fmt::Display>(out: &mut String, items: &[T]) {
 /// directional marks/overrides/isolates, zero-width characters, and BOM for terminal-safe
 /// checkpoint rendering.
 fn write_escaped_label(out: &mut String, label: &str) {
-    for ch in label.chars() {
-        if ch == '"' || ch == '\\' || is_unsafe_terminal_char(ch) {
-            let _ = write!(out, "{}", ch.escape_default());
-        } else {
-            out.push(ch);
-        }
-    }
+    write_escaped_with(out, label, |ch| match ch {
+        '"' => Some("\\\""),
+        '\\' => Some("\\\\"),
+        _ => None,
+    });
 }
 
 /// Returns `true` for control (ASCII C0/DEL and Unicode C1), line/paragraph separator
@@ -694,5 +846,125 @@ mod tests {
 
         let p99 = recorded.render_timeline_preview(99);
         assert_eq!(p99, recorded.render_timeline());
+    }
+
+    #[test]
+    fn markdown_summary_is_deterministic_redacted_and_fence_safe() {
+        let w1 = ids::WorkerId(1);
+        let w2 = ids::WorkerId(2);
+        let raw_sql = "SELECT * FROM users WHERE password = 'supersecretvalue'";
+        let fp = trace::SqlFingerprint::from_sql(raw_sql);
+        let mut meta = trace::StepMetadata::new();
+        meta.commands = vec![observer::CommandBucket::Select(
+            observer::RowCountBucket::One,
+        )];
+        meta.sql_fingerprint = Some(fp);
+
+        let label = trace::CheckpointLabel::new("fence ``` breakout").unwrap();
+        let recorded = trace::Trace::new(
+            ids::Seed(42),
+            policy::ExplorationMode::BoundedExhaustive,
+            vec![w1, w2],
+            vec![fault::ScheduledFault {
+                worker: w2,
+                site_index: ids::SiteIndex(0),
+                kind: fault::FaultKind::AmbiguousCommit,
+            }],
+            vec![
+                trace::TraceEvent::Step {
+                    step: ids::StepIndex(0),
+                    worker: w1,
+                    meta: Some(meta),
+                },
+                trace::TraceEvent::Step {
+                    step: ids::StepIndex(1),
+                    worker: w2,
+                    meta: None,
+                },
+                trace::TraceEvent::Checkpoint {
+                    step: ids::StepIndex(2),
+                    worker: w2,
+                    label,
+                },
+                trace::TraceEvent::FaultInjected {
+                    step: ids::StepIndex(3),
+                    worker: w2,
+                    site_index: ids::SiteIndex(0),
+                    kind: fault::FaultKind::AmbiguousCommit,
+                },
+            ],
+        )
+        .unwrap();
+
+        let md_a = recorded.render_markdown_summary(Some("deadlock.trace\ninjected"));
+        let md_b = recorded.render_markdown_summary(Some("deadlock.trace\ninjected"));
+        assert_eq!(md_a, md_b);
+        assert!(md_a.starts_with("### deadlock.trace\\ninjected\n\n"));
+        assert!(md_a.contains("| seed | `42` |"));
+        assert!(md_a.contains("| mode | `bounded_exhaustive` |"));
+        assert!(md_a.contains("| workers | `[w1,w2]` |"));
+        assert!(md_a.contains("| steps | `2` |"));
+        assert!(md_a.contains("| preemptions | `1` |"));
+        assert!(md_a.contains("| faults | `1` |"));
+        assert!(md_a.contains("| checkpoints | `1` |"));
+        assert!(md_a.contains("| wakeups | `0` |"));
+        assert!(md_a.contains("| deadlocks | `0` |"));
+        assert!(md_a.contains("| choices | `0` |"));
+        assert!(md_a.contains("| teardowns | `0` |"));
+        assert!(md_a.contains(&format!("fp={fp}")));
+        assert!(!md_a.contains("supersecretvalue"));
+        assert!(!md_a.contains("SELECT * FROM users"));
+        assert!(md_a.contains("````text\n"));
+        assert!(md_a.ends_with("\n````\n"));
+
+        let default_md = recorded.render_markdown_summary(None);
+        assert!(default_md.starts_with("### Trace Summary\n\n"));
+        assert!(!default_md.contains("summary: steps="));
+
+        let blank_md = recorded.render_markdown_summary(Some("   \t\n "));
+        assert!(blank_md.starts_with("### Trace Summary\n\n"));
+
+        let html_md =
+            recorded.render_markdown_summary(Some("<script>alert(1)</script>&`[link](x)`\\end"));
+        assert!(html_md.starts_with(
+            "### &lt;script&gt;alert(1)&lt;/script&gt;&amp;\\`\\[link\\](x)\\`\\\\end\n\n"
+        ));
+    }
+
+    #[test]
+    fn markdown_summary_truncates_at_default_preview_limit() {
+        let w1 = ids::WorkerId(1);
+        let total = DEFAULT_MARKDOWN_PREVIEW_EVENTS + 3;
+        let events: Vec<trace::TraceEvent> = (0..total)
+            .map(|idx| trace::TraceEvent::WakeupObserved {
+                step: ids::StepIndex(idx as u64),
+                worker: w1,
+            })
+            .collect();
+        let recorded = trace::Trace::new(
+            ids::Seed(3),
+            policy::ExplorationMode::Pct,
+            vec![w1],
+            Vec::new(),
+            events,
+        )
+        .unwrap();
+
+        let md = recorded.render_markdown_summary(None);
+        assert!(md.contains("```text\n"));
+        assert!(md.contains(&format!("| wakeups | `{total}` |")));
+        assert!(md.contains("... (3 more events)\n"));
+        assert!(!md.contains("<trace>"));
+        assert!(!md.contains("summary: steps="));
+        assert!(md.ends_with("\n```\n"));
+
+        let md_hint = recorded.render_markdown_summary_with_options(
+            Some("custom.trace"),
+            2,
+            Some("run `pgsim inspect --timeline custom.trace`"),
+        );
+        assert!(
+            md_hint.contains("... (21 more events; run `pgsim inspect --timeline custom.trace`)")
+        );
     }
 }

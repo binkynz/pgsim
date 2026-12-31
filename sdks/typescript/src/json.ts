@@ -5,6 +5,8 @@
 export const CANONICAL_DECIMAL_KEY = /^(0|[1-9][0-9]*)$/;
 
 const MAX_U32 = 0xffff_ffff;
+const MIN_I32 = -0x8000_0000;
+const MAX_I32 = 0x7fff_ffff;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonArray;
@@ -29,6 +31,18 @@ export function isU32Integer(value: unknown): value is number {
     Number.isSafeInteger(value) &&
     value >= 0 &&
     value <= MAX_U32
+  );
+}
+
+/**
+ * Return whether `value` is a signed 32-bit safe integer (`-2147483648..=2147483647`).
+ */
+export function isI32Integer(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_I32 &&
+    value <= MAX_I32
   );
 }
 

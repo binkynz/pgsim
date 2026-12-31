@@ -236,6 +236,16 @@ impl Trace {
             .collect()
     }
 
+    /// Returns `true` when replaying this trace requires relation-level lock observation
+    /// (`BoundedExhaustive` and `Scripted` modes) to preserve deterministic interleavings.
+    #[must_use]
+    pub const fn requires_relation_lock_observation(&self) -> bool {
+        matches!(
+            self.mode,
+            policy::ExplorationMode::BoundedExhaustive | policy::ExplorationMode::Scripted
+        )
+    }
+
     /// Materializes the trace's scheduled faults as a replayable [`fault::FaultPlan`].
     #[must_use]
     pub fn to_fault_plan(&self, policy: fault::FaultPolicy) -> fault::FaultPlan {

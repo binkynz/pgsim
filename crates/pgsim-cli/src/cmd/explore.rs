@@ -1,6 +1,6 @@
 //! `pgsim explore` subcommand combining bounded `any()` choice trees with lock-driven DPOR.
 
-use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
+use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
 
 use clap::{Args, ValueEnum};
 use pgsim::{
@@ -8,7 +8,7 @@ use pgsim::{
     explore,
 };
 
-use crate::{args, error, harness, output, trace_io};
+use crate::{args, error, harness, output};
 
 /// CLI flag selecting how `pgsim explore` handles `ScheduleDiverged` during DPOR exploration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -103,48 +103,42 @@ impl ExploreCmd {
 
         let explore_outcome = session.finish(result)?;
         let failure_diag = session.take_failure_diagnostics();
-        let shrunk = if self.auto_shrink {
-            match &explore_outcome {
-                explore::ExploreOutcome::FailureFound { outcome, .. } => {
-                    let recorded = &outcome.broker.trace;
-                    let _initial_path =
-                        trace_io::write_optional_atomic(trace_out.as_deref(), recorded)?;
-                    let summary = super::shrink::run_auto_shrink(
-                        &session,
-                        recorded,
-                        ids::YieldBudget::DEFAULT,
-                        fault::FaultPolicy::strict(),
-                        trace_out.as_deref(),
-                    )
-                    .await?;
-                    Some(summary)
-                }
-                _ => None,
+        let (shrunk, saved_trace) = match &explore_outcome {
+            explore::ExploreOutcome::FailureFound { outcome, .. } => {
+                let auto_shrink = self.auto_shrink.then_some(super::shrink::AutoShrinkConfig {
+                    yield_budget: ids::YieldBudget::DEFAULT,
+                    fault_policy: fault::FaultPolicy::strict(),
+                });
+                super::shrink::finalize_failing_run(
+                    &session,
+                    &outcome.broker.trace,
+                    auto_shrink,
+                    trace_out.as_deref(),
+                    &upstream,
+                )
+                .await?
             }
-        } else {
-            None
+            _ => (None, None),
         };
 
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            (trace_out.as_deref(), &upstream),
             &explore_outcome,
             failure_diag,
             shrunk,
+            saved_trace,
         )
     }
 
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        (trace_out, upstream): (Option<&Path>, &pgsim_proxy::config::UpstreamEndpoint),
         explore_outcome: &explore::ExploreOutcome,
         harness: output::HarnessDiagnosticsJson,
         shrunk: Option<output::ShrunkSummaryJson>,
+        saved_trace: Option<output::SavedTraceJson>,
     ) -> Result<ExitCode, error::CliError> {
-        let write_initial = shrunk.is_none();
-
         match explore_outcome {
             explore::ExploreOutcome::AllPassed {
                 runs_executed,
@@ -156,9 +150,7 @@ impl ExploreCmd {
                     pruned_branches: *pruned_branches,
                     diverged_branches: *diverged_branches,
                     choices: Vec::new(),
-                    observed_site_count: 0,
-                    deadlocks: Vec::new(),
-                    coverage_features: 0,
+                    metrics: output::RunMetricsJson::default(),
                 };
                 let envelope = output::CommandEnvelope::new("explore", "all_passed", elapsed, data);
 
@@ -173,24 +165,14 @@ impl ExploreCmd {
                 reason,
                 ..
             } => {
-                let written = if write_initial {
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
-                } else {
-                    trace_out.map(|p| p.display().to_string())
-                };
-                let saved = output::SavedTraceJson::from_optional(written, upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
                 let data = output::ExploreFailureFoundData {
                     runs_executed: run_index.saturating_add(1),
                     run_index: *run_index,
                     reason: reason.clone(),
                     choices: choices.clone(),
-                    observed_site_count: outcome.broker.observed_sites.len(),
-                    deadlocks: outcome.broker.deadlocks.clone(),
-                    coverage_features: outcome.broker.coverage.len(),
+                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
                     harness,
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                     shrunk,
                 };
                 let envelope =

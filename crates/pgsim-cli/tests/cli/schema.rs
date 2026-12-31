@@ -136,6 +136,9 @@ fn cli_envelope_vectors_round_trip_through_rust_types() {
                     name, payload,
                 );
             }
+            ("verify", "passed" | "failed") => {
+                assert_round_trip::<output::CommandEnvelope<output::VerifyDataJson>>(name, payload);
+            }
             ("sweep", "all_passed") => {
                 assert_round_trip::<output::CommandEnvelope<output::SweepAllPassedData>>(
                     name, payload,
@@ -282,15 +285,13 @@ fn wire_json_uses_consistent_tags_and_normalized_field_names() {
     assert_eq!(diff["status"], "different");
     assert_eq!(diff["first_event_divergence"]["kind"], "left_extra");
 
+    let mut summary = output::RunSummaryJson::default();
+    summary.metrics.coverage_features = 11;
     let fuzz_data = output::FuzzAllPassedData {
         runs_executed: 5,
         runs_attempted: 6,
         corpus_size: 2,
-        coverage_features: 11,
-        observed_site_count: 0,
-        faults_fired: Vec::new(),
-        deadlocks: Vec::new(),
-        choices: Vec::new(),
+        summary,
     };
     let fuzz_val = serde_json::to_value(&fuzz_data).unwrap();
     assert_eq!(fuzz_val["coverage_features"], 11);

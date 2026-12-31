@@ -26,11 +26,15 @@ from .runner import (
     ShrunkSummary,
     SweepResult,
     TriggeredFault,
+    VerifyEntryResult,
+    VerifyResult,
+    VerifyTraceStatus,
     explore,
     fuzz,
     replay,
     shrink,
     sweep,
+    verify,
 )
 from .sidecar import AsyncProxySidecar, ProxySidecar
 from .worker import AsyncWorker, Worker
@@ -63,6 +67,9 @@ __all__ = [
     "SidecarStateError",
     "SweepResult",
     "TriggeredFault",
+    "VerifyEntryResult",
+    "VerifyResult",
+    "VerifyTraceStatus",
     "Worker",
     "explore",
     "fuzz",
@@ -70,4 +77,5 @@ __all__ = [
     "resolve_binary",
     "shrink",
     "sweep",
+    "verify",
 ]

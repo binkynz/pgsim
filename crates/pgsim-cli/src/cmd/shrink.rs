@@ -82,10 +82,54 @@ struct ShrinkEvalCtx<'a> {
     schedule_mode: shrink::ShrinkScheduleMode,
 }
 
+/// Configuration for optional `--auto-shrink` minimization after a failing run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoShrinkConfig {
+    /// Consecutive-step yield budget used while evaluating shrink candidates.
+    pub(crate) yield_budget: ids::YieldBudget,
+    /// Fault-gating policy used while evaluating shrink candidates.
+    pub(crate) fault_policy: fault::FaultPolicy,
+}
+
+/// Persists `recorded` to `trace_out` (when set), optionally runs delta-debugging auto-shrink
+/// (overwriting `trace_out` only when a strictly smaller reproducing trace is captured), and
+/// returns `(shrunk_summary, saved_trace)` for the command's JSON envelope.
+pub(crate) async fn finalize_failing_run(
+    session: &harness::HarnessSession,
+    recorded: &trace::Trace,
+    auto_shrink: Option<AutoShrinkConfig>,
+    trace_out: Option<&Path>,
+    upstream: &proxy_config::UpstreamEndpoint,
+) -> Result<
+    (
+        Option<output::ShrunkSummaryJson>,
+        Option<output::SavedTraceJson>,
+    ),
+    error::CliError,
+> {
+    let written = trace_io::write_optional_atomic(trace_out, recorded)?;
+    let shrunk = match auto_shrink {
+        Some(cfg) => Some(
+            run_auto_shrink(
+                session,
+                recorded,
+                cfg.yield_budget,
+                cfg.fault_policy,
+                trace_out,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let saved_trace = output::SavedTraceJson::from_optional(written, upstream);
+
+    Ok((shrunk, saved_trace))
+}
+
 /// Minimizes `recorded` against an existing `session` for `--auto-shrink` in `explore`, `sweep`,
 /// and `fuzz`, overwriting `trace_out_path` only when a strictly smaller reproducing trace is
 /// captured.
-pub(crate) async fn run_auto_shrink(
+async fn run_auto_shrink(
     session: &harness::HarnessSession,
     recorded: &trace::Trace,
     yield_budget: ids::YieldBudget,
@@ -334,8 +378,7 @@ impl ShrinkCmd {
                 minimal,
                 trace_out,
             } => {
-                let saved = output::SavedTraceJson::from_optional(trace_out, upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let saved_trace = output::SavedTraceJson::from_optional(trace_out, upstream);
                 let data = output::ShrinkReproducedData {
                     initial_size,
                     final_size,
@@ -344,8 +387,7 @@ impl ShrinkCmd {
                     faults: minimal.faults().to_vec(),
                     preemptions: minimal.preemptions().to_vec(),
                     choices: minimal.choices().to_vec(),
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                 };
                 let envelope = output::CommandEnvelope::new("shrink", "reproduced", elapsed, data);
 

@@ -325,7 +325,7 @@ mod tests {
 
         let mut cmd = crate::Cli::command();
         for sub in [
-            "doctor", "proxy", "replay", "sweep", "shrink", "explore", "fuzz",
+            "doctor", "proxy", "replay", "verify", "sweep", "shrink", "explore", "fuzz",
         ] {
             let subcmd = cmd.find_subcommand_mut(sub).unwrap();
             let arg = subcmd

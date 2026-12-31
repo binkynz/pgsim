@@ -7,6 +7,7 @@ import type {
   ReplayOptions,
   ShrinkOptions,
   SweepOptions,
+  VerifyOptions,
 } from "./runner-types.ts";
 import {
   MAX_WORKER_ID,
@@ -23,8 +24,12 @@ import {
   parseWorkerIdCli,
   validatePositiveTimeout,
 } from "./types.ts";
-import type { FaultKind, NonEmptyCommand, SiteKind, WorkerId } from "./types.ts";
+import type { FaultKind, NonEmptyCommand, PostgresEndpoint, SiteKind, WorkerId } from "./types.ts";
 import { formatPostgresEndpoint, resolveUpstreamEndpoint } from "./url.ts";
+
+type BaseRunnerOptions = Omit<CommonRunnerOptions, "upstream" | "traceOut"> & {
+  readonly upstream?: PostgresEndpoint | string;
+};
 
 function parseFaultKindsOption(faultKinds: readonly FaultKind[]): readonly FaultKind[] {
   return faultKinds.map((kind) => parseFaultKind(kind, "faultKinds"));
@@ -34,16 +39,16 @@ function parseSiteKindsOption(siteKinds: readonly SiteKind[]): readonly SiteKind
   return siteKinds.map((kind) => parseSiteKind(kind, "siteKinds"));
 }
 
-function parseCommonOptions(options: CommonRunnerOptions): string {
-  const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
+function parseBaseOptions(options: BaseRunnerOptions): string | undefined {
+  const upstreamUrl =
+    options.upstream !== undefined
+      ? formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream))
+      : undefined;
   if (options.setupSql !== undefined && typeof options.setupSql !== "string") {
     throw new ParseError("setupSql must be a string", "setupSql");
   }
   if (options.resetSql !== undefined && typeof options.resetSql !== "string") {
     throw new ParseError("resetSql must be a string", "resetSql");
-  }
-  if (options.traceOut !== undefined) {
-    parseNonEmptyPath(options.traceOut, "traceOut");
   }
   if (options.extraArgs !== undefined) {
     parseExtraArgs(options.extraArgs, "extraArgs");
@@ -55,20 +60,44 @@ function parseCommonOptions(options: CommonRunnerOptions): string {
   return upstreamUrl;
 }
 
-function appendCommonArgs(args: string[], upstreamUrl: string, options: CommonRunnerOptions): void {
-  args.push("--upstream", upstreamUrl);
+function parseCommonOptions(options: CommonRunnerOptions): string {
+  const upstreamUrl = formatPostgresEndpoint(resolveUpstreamEndpoint(options.upstream));
+  parseBaseOptions({ ...options, upstream: undefined });
+  if (options.traceOut !== undefined) {
+    parseNonEmptyPath(options.traceOut, "traceOut");
+  }
+
+  return upstreamUrl;
+}
+
+function appendBaseArgs(
+  args: string[],
+  upstreamUrl: string | undefined,
+  options: BaseRunnerOptions,
+): void {
+  if (upstreamUrl !== undefined) {
+    args.push("--upstream", upstreamUrl);
+  }
   if (options.setupSql !== undefined) {
     args.push("--setup-sql", options.setupSql);
   }
   if (options.resetSql !== undefined) {
     args.push("--reset-sql", options.resetSql);
   }
-  if (options.traceOut !== undefined) {
-    args.push("--trace-out", options.traceOut);
-  }
+}
+
+function appendExtraArgs(args: string[], options: BaseRunnerOptions): void {
   for (const extra of options.extraArgs ?? []) {
     args.push(extra);
   }
+}
+
+function appendCommonArgs(args: string[], upstreamUrl: string, options: CommonRunnerOptions): void {
+  appendBaseArgs(args, upstreamUrl, options);
+  if (options.traceOut !== undefined) {
+    args.push("--trace-out", options.traceOut);
+  }
+  appendExtraArgs(args, options);
 }
 
 function pushNonNegativeInt(args: string[], flag: string, value: number, field: string): void {
@@ -299,6 +328,38 @@ export function buildReplayArgs(
   }
 
   appendCommonArgs(args, upstreamUrl, options);
+  args.push("--", ...parsedCommand);
+
+  return args;
+}
+
+export function buildVerifyArgs(
+  traceDir: string,
+  command: NonEmptyCommand | readonly string[],
+  options: VerifyOptions = {},
+): string[] {
+  const validatedTraceDir = parseNonEmptyPath(traceDir, "traceDir");
+  const parsedCommand = parseNonEmptyCommand(command);
+  const upstreamUrl = parseBaseOptions(options);
+  const args: string[] = ["verify", positionalTracePathArg(validatedTraceDir)];
+
+  if (options.divergence !== undefined) {
+    args.push("--divergence", parseReplayDivergence(options.divergence));
+  }
+  if (options.faultPolicy !== undefined) {
+    args.push("--fault-policy", parseFaultPolicy(options.faultPolicy));
+  }
+  if (options.failFast !== undefined) {
+    if (typeof options.failFast !== "boolean") {
+      throw new ParseError("failFast must be a boolean", "failFast");
+    }
+    if (options.failFast) {
+      args.push("--fail-fast");
+    }
+  }
+
+  appendBaseArgs(args, upstreamUrl, options);
+  appendExtraArgs(args, options);
   args.push("--", ...parsedCommand);
 
   return args;

@@ -9,3 +9,4 @@ pub(crate) mod proxy;
 pub(crate) mod replay;
 pub(crate) mod shrink;
 pub(crate) mod sweep;
+pub(crate) mod verify;

@@ -120,6 +120,12 @@ impl CliError {
             | Self::InvalidWorkerId { .. }
             | Self::EmptyCommand
             | Self::InvalidTraceInput(_) => EXIT_USAGE_OR_INPUT,
+            Self::Sim(pgsim::error::SimError::TraceLoadFailed(load_err))
+                if is_input_trace_load_error(load_err) =>
+            {
+                EXIT_USAGE_OR_INPUT
+            }
+            Self::Sim(err) if err.unknown_worker_id().is_some() => EXIT_USAGE_OR_INPUT,
             Self::Core(err) if is_input_core_error(err) => EXIT_USAGE_OR_INPUT,
             Self::Proxy(_)
             | Self::Sim(_)
@@ -136,16 +142,18 @@ impl CliError {
 
     /// Returns `true` when this error represents a choice or schedule replay divergence.
     pub(crate) const fn is_divergence(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Sim(err) => err.is_schedule_diverged() || err.is_choice_diverged(),
             Self::Proxy(pgsim_proxy::error::ProxyError::Core(
                 core_error::CoreError::ChoiceDiverged { .. }
-                    | core_error::CoreError::ScheduleDiverged { .. }
-            )) | Self::Core(
+                | core_error::CoreError::ScheduleDiverged { .. },
+            ))
+            | Self::Core(
                 core_error::CoreError::ChoiceDiverged { .. }
-                    | core_error::CoreError::ScheduleDiverged { .. }
-            )
-        )
+                | core_error::CoreError::ScheduleDiverged { .. },
+            ) => true,
+            _ => false,
+        }
     }
 
     /// Returns a stable `snake_case` error code string for JSON error envelopes.
@@ -169,10 +177,49 @@ impl CliError {
                 }) => "choice_diverged",
                 _ => "proxy_error",
             },
-            Self::Sim(_) => "sim_error",
+            Self::Sim(err) => sim_error_code(err),
             Self::Core(err) | Self::InvalidTraceInput(err) => core_error_code(err),
         }
     }
+}
+
+const fn sim_error_code(err: &pgsim::error::SimError) -> &'static str {
+    if err.schedule_diverged_expected().is_some() {
+        return "schedule_diverged";
+    }
+    if err.choice_diverged_index().is_some() {
+        return "choice_diverged";
+    }
+    if err.unknown_worker_id().is_some() {
+        return "core_error";
+    }
+
+    match err {
+        pgsim::error::SimError::TraceLoadFailed(load_err) => trace_load_error_code(load_err),
+        _ => "sim_error",
+    }
+}
+
+const fn trace_load_error_code(err: &pgsim::error::TraceSuiteLoadError) -> &'static str {
+    match err {
+        pgsim::error::TraceSuiteLoadError::EmptyDir { .. } => "empty_trace_suite",
+        pgsim::error::TraceSuiteLoadError::DirIo { .. } => "invalid_trace_dir",
+        pgsim::error::TraceSuiteLoadError::NonUtf8FileName { .. } => "non_utf8_trace_filename",
+        pgsim::error::TraceSuiteLoadError::FileIo { .. } => "unreadable_trace_file",
+        pgsim::error::TraceSuiteLoadError::InvalidTrace { source, .. } => core_error_code(source),
+        _ => "sim_error",
+    }
+}
+
+const fn is_input_trace_load_error(err: &pgsim::error::TraceSuiteLoadError) -> bool {
+    matches!(
+        err,
+        pgsim::error::TraceSuiteLoadError::EmptyDir { .. }
+            | pgsim::error::TraceSuiteLoadError::DirIo { .. }
+            | pgsim::error::TraceSuiteLoadError::NonUtf8FileName { .. }
+            | pgsim::error::TraceSuiteLoadError::FileIo { .. }
+            | pgsim::error::TraceSuiteLoadError::InvalidTrace { .. }
+    )
 }
 
 const fn core_error_code(err: &core_error::CoreError) -> &'static str {

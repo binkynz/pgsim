@@ -22,68 +22,23 @@ fn schema_version_const(_generator: &mut schemars::SchemaGenerator) -> schemars:
 }
 
 #[cfg(feature = "schema")]
-fn const_str_schema(value: &str) -> schemars::Schema {
+fn require_trace_out_for_next_commands(schema: &mut schemars::Schema) {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "dependentRequired".to_owned(),
+            serde_json::json!({
+                "next_commands": ["trace_out"]
+            }),
+        );
+    }
+}
+
+#[cfg(feature = "schema")]
+fn error_outcome_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "const": value
+        "const": "error"
     })
-}
-
-#[cfg(feature = "schema")]
-fn strip_null_type(prop_schema: &mut serde_json::Value) {
-    let Some(obj) = prop_schema.as_object_mut() else {
-        return;
-    };
-
-    if let Some(types) = obj
-        .get_mut("type")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        types.retain(|t| t.as_str() != Some("null"));
-        if types.len() == 1
-            && let Some(single) = types.pop()
-        {
-            obj.insert("type".to_owned(), single);
-        }
-        return;
-    }
-
-    if let Some(any_of) = obj
-        .get_mut("anyOf")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        any_of
-            .retain(|entry| entry.get("type").and_then(serde_json::Value::as_str) != Some("null"));
-        if any_of.len() == 1
-            && let Some(serde_json::Value::Object(single)) = any_of.pop()
-        {
-            obj.remove("anyOf");
-            for (k, v) in single {
-                obj.entry(k).or_insert(v);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "schema")]
-fn require_trace_out_for_next_commands(schema: &mut schemars::Schema) {
-    let dependent = serde_json::json!({
-        "next_commands": ["trace_out"]
-    });
-
-    if let Some(obj) = schema.as_object_mut() {
-        obj.insert("dependentRequired".to_owned(), dependent);
-        if let Some(props) = obj
-            .get_mut("properties")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for field in ["trace_out", "next_commands"] {
-                if let Some(prop_schema) = props.get_mut(field) {
-                    strip_null_type(prop_schema);
-                }
-            }
-        }
-    }
 }
 
 /// Quotes a shell token with POSIX single quotes when it is empty or contains whitespace or
@@ -169,8 +124,8 @@ pub(crate) fn duration_ms(elapsed: Duration) -> u64 {
 pub(crate) struct CommandEnvelope<T> {
     /// Envelope schema version (always [`CLI_SCHEMA_VERSION`]).
     pub(crate) schema_version: u32,
-    /// Subcommand name (`doctor`, `inspect`, `diff`, `replay`, `sweep`, `shrink`, `explore`,
-    /// `fuzz`).
+    /// Subcommand name (`doctor`, `inspect`, `diff`, `replay`, `verify`, `sweep`, `shrink`,
+    /// `explore`, `fuzz`).
     pub(crate) command: String,
     /// Canonical outcome label for this subcommand.
     pub(crate) outcome: String,
@@ -222,11 +177,6 @@ pub(crate) struct ErrorEnvelopeJson {
     pub(crate) outcome: String,
     /// Structured error details.
     pub(crate) error: ErrorDetailJson,
-}
-
-#[cfg(feature = "schema")]
-fn error_outcome_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    const_str_schema("error")
 }
 
 impl ErrorEnvelopeJson {
@@ -282,6 +232,11 @@ impl NextCommandsJson {
 /// Coupled path and follow-up commands emitted only when a failing or minimal `.trace` v1 file
 /// was persisted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(transform = require_trace_out_for_next_commands)
+)]
 pub(crate) struct SavedTraceJson {
     /// Path where the failing or minimal `.trace` v1 file was written.
     pub(crate) trace_out: String,
@@ -304,14 +259,65 @@ impl SavedTraceJson {
             }
         })
     }
+}
 
-    /// Splits an optional [`SavedTraceJson`] into `(trace_out, next_commands)` payload fields.
-    pub(crate) fn into_parts(
-        saved_trace: Option<Self>,
-    ) -> (Option<String>, Option<NextCommandsJson>) {
-        match saved_trace {
-            Some(saved) => (Some(saved.trace_out), saved.next_commands),
-            None => (None, None),
+/// Broker summary metrics shared by every simulation command DTO.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct RunMetricsJson {
+    /// Count of candidate fault sites observed during execution.
+    pub(crate) observed_site_count: usize,
+    /// Wait-for deadlock cycles detected during execution.
+    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
+    /// Number of distinct coverage features collected during execution.
+    pub(crate) coverage_features: usize,
+}
+
+impl RunMetricsJson {
+    /// Projects broker site, deadlock, and coverage metrics without cloning fault/choice vectors.
+    pub(crate) fn from_broker(broker: &pgsim::BrokerOutcome) -> Self {
+        Self {
+            observed_site_count: broker.observed_sites.len(),
+            deadlocks: broker.deadlocks.clone(),
+            coverage_features: broker.coverage.len(),
+        }
+    }
+}
+
+/// Full broker summary counters and recorded outcomes flattened into `replay`, `verify`, and
+/// `fuzz` DTOs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct RunSummaryJson {
+    /// Shared site, deadlock, and coverage metrics.
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
+    /// Scheduled faults that fired during execution.
+    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
+    /// Deterministic `any()` choice decisions recorded during execution.
+    pub(crate) choices: Vec<choice::ChoiceDecision>,
+}
+
+impl RunSummaryJson {
+    /// Projects a [`pgsim::BrokerOutcome`] into its summary DTO.
+    pub(crate) fn from_broker(broker: &pgsim::BrokerOutcome) -> Self {
+        Self {
+            metrics: RunMetricsJson::from_broker(broker),
+            faults_fired: broker.faults_fired.clone(),
+            choices: broker.choices.clone(),
+        }
+    }
+
+    /// Consumes a [`pgsim::BrokerOutcome`] into its summary DTO without cloning vectors.
+    pub(crate) fn into_from_broker(broker: pgsim::BrokerOutcome) -> Self {
+        Self {
+            metrics: RunMetricsJson {
+                observed_site_count: broker.observed_sites.len(),
+                deadlocks: broker.deadlocks,
+                coverage_features: broker.coverage.len(),
+            },
+            faults_fired: broker.faults_fired,
+            choices: broker.choices,
         }
     }
 }
@@ -549,47 +555,144 @@ pub(crate) enum ServerEventJson {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ReplayPassedData {
-    /// Count of candidate fault sites observed during replay.
-    pub(crate) observed_site_count: usize,
-    /// Scheduled faults that fired during replay.
-    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during replay.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Deterministic `any()` choice decisions recorded during replay.
-    pub(crate) choices: Vec<choice::ChoiceDecision>,
-    /// Number of distinct coverage features collected during replay.
-    pub(crate) coverage_features: usize,
+    /// Broker run summary for the replayed execution.
+    #[serde(flatten)]
+    pub(crate) summary: RunSummaryJson,
 }
 
 /// Nested `"data"` payload for one-shot `pgsim replay -- <cmd>` when outcome is `"failed"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ReplayFailedData {
     /// Invariant failure message reported for the replayed run.
     pub(crate) reason: String,
-    /// Count of candidate fault sites observed during replay.
-    pub(crate) observed_site_count: usize,
-    /// Scheduled faults that fired during replay.
-    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during replay.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Deterministic `any()` choice decisions recorded during replay.
-    pub(crate) choices: Vec<choice::ChoiceDecision>,
-    /// Number of distinct coverage features collected during replay.
-    pub(crate) coverage_features: usize,
+    /// Broker run summary for the replayed execution.
+    #[serde(flatten)]
+    pub(crate) summary: RunSummaryJson,
     /// Child harness stdout/stderr tails and exit code on failure.
     #[serde(flatten)]
     pub(crate) harness: HarnessDiagnosticsJson,
-    /// Optional path to the persisted failing `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted failing `.trace` v1 file.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
+}
+
+/// Tagged per-trace status and reason pairing inside [`VerifyTraceResultJson`], preventing
+/// `Passed` with a reason or `Failed`/`Diverged`/`Error` without one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum VerifyTraceOutcomeJson {
+    /// Trace replayed and harness exited cleanly.
+    Passed,
+    /// Trace replayed and harness exited non-zero (invariant failure).
+    Failed {
+        /// Invariant failure message.
+        reason: String,
+    },
+    /// Execution diverged from the recorded trace under strict divergence policy.
+    Diverged {
+        /// Divergence diagnostic message.
+        reason: String,
+    },
+    /// An infrastructure or runtime error prevented trace replay from completing.
+    Error {
+        /// Runtime or infrastructure error message.
+        reason: String,
+    },
+}
+
+/// Per-trace replay summary inside [`VerifyDataJson`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct VerifyTraceResultJson {
+    /// Trace filename (sorted suite key).
+    pub(crate) name: String,
+    /// Filesystem path of the replayed `.trace` v1 file.
+    pub(crate) path: String,
+    /// Coupled outcome status and diagnostic reason for this trace.
+    #[serde(flatten)]
+    pub(crate) outcome: VerifyTraceOutcomeJson,
+    /// Elapsed wall-clock duration in milliseconds for this trace.
+    pub(crate) duration_ms: u64,
+    /// Broker run summary recorded during replay.
+    #[serde(flatten)]
+    pub(crate) summary: RunSummaryJson,
+    /// Child harness stdout/stderr tails and exit code on failure.
+    #[serde(flatten)]
+    pub(crate) harness: HarnessDiagnosticsJson,
+}
+
+impl VerifyTraceResultJson {
+    /// Builds a per-trace result for a replay divergence where no broker outcome was produced.
+    pub(crate) fn diverged(
+        entry: &pgsim::suite::TraceSuiteEntry,
+        duration_ms: u64,
+        reason: String,
+    ) -> Self {
+        Self::without_broker(
+            entry,
+            duration_ms,
+            VerifyTraceOutcomeJson::Diverged { reason },
+        )
+    }
+
+    /// Builds a per-trace result for a runtime error where no broker outcome was produced.
+    pub(crate) fn error(
+        entry: &pgsim::suite::TraceSuiteEntry,
+        duration_ms: u64,
+        reason: String,
+    ) -> Self {
+        Self::without_broker(entry, duration_ms, VerifyTraceOutcomeJson::Error { reason })
+    }
+
+    fn without_broker(
+        entry: &pgsim::suite::TraceSuiteEntry,
+        duration_ms: u64,
+        outcome: VerifyTraceOutcomeJson,
+    ) -> Self {
+        Self {
+            name: entry.name().to_owned(),
+            path: entry.path().display().to_string(),
+            outcome,
+            duration_ms,
+            summary: RunSummaryJson::default(),
+            harness: HarnessDiagnosticsJson::default(),
+        }
+    }
+
+    /// Builds a per-trace result from a completed simulation outcome and optional harness
+    /// diagnostics.
+    pub(crate) fn from_run(
+        entry: &pgsim::suite::TraceSuiteEntry,
+        duration_ms: u64,
+        outcome: VerifyTraceOutcomeJson,
+        broker: pgsim::BrokerOutcome,
+        harness: HarnessDiagnosticsJson,
+    ) -> Self {
+        Self {
+            name: entry.name().to_owned(),
+            path: entry.path().display().to_string(),
+            outcome,
+            duration_ms,
+            summary: RunSummaryJson::into_from_broker(broker),
+            harness,
+        }
+    }
+}
+
+/// Nested `"data"` payload for `pgsim verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(crate) struct VerifyDataJson {
+    /// Total number of traces replayed (before completion or `--fail-fast` stop).
+    pub(crate) traces_replayed: usize,
+    /// Number of traces with status `passed`.
+    pub(crate) passed_count: usize,
+    /// Number of traces with status `failed`, `diverged`, or `error`.
+    pub(crate) failed_count: usize,
+    /// Ordered per-trace replay results.
+    pub(crate) results: Vec<VerifyTraceResultJson>,
 }
 
 /// Nested `"data"` payload for `pgsim sweep` when outcome is `"all_passed"`.
@@ -598,45 +701,32 @@ pub(crate) struct ReplayFailedData {
 pub(crate) struct SweepAllPassedData {
     /// Number of single-fault runs executed after the baseline.
     pub(crate) faults_tested: usize,
-    /// Count of candidate fault sites observed during the baseline run.
-    pub(crate) observed_site_count: usize,
+    /// Shared site, deadlock, and coverage metrics for the baseline run.
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
     /// Scheduled faults that fired during the baseline run.
     pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during the baseline run.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Number of distinct coverage features collected during the baseline run.
-    pub(crate) coverage_features: usize,
 }
 
 /// Nested `"data"` payload for `pgsim sweep` when outcome is `"baseline_failed"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct SweepBaselineFailedData {
     /// Number of single-fault runs executed after the baseline (always `0`).
     pub(crate) faults_tested: usize,
     /// Invariant failure message reported for the baseline run.
     pub(crate) reason: String,
-    /// Count of candidate fault sites observed during the baseline run.
-    pub(crate) observed_site_count: usize,
+    /// Shared site, deadlock, and coverage metrics for the baseline run.
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
     /// Scheduled faults that fired during the baseline run.
     pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during the baseline run.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Number of distinct coverage features collected during the baseline run.
-    pub(crate) coverage_features: usize,
     /// Child harness stdout/stderr tails and exit code on failure.
     #[serde(flatten)]
     pub(crate) harness: HarnessDiagnosticsJson,
-    /// Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -644,11 +734,7 @@ pub(crate) struct SweepBaselineFailedData {
 
 /// Nested `"data"` payload for `pgsim sweep` when outcome is `"failure_found"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct SweepFailureFoundData {
     /// Number of single-fault runs executed up to and including this failure.
     pub(crate) faults_tested: usize,
@@ -659,23 +745,17 @@ pub(crate) struct SweepFailureFoundData {
     /// Enriched details for the triggered fault site, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) triggered_fault: Option<TriggeredFaultJson>,
-    /// Count of candidate fault sites observed during the failing run.
-    pub(crate) observed_site_count: usize,
+    /// Shared site, deadlock, and coverage metrics for the failing run.
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
     /// Scheduled faults that fired during the failing run.
     pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during the failing run.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Number of distinct coverage features collected during the failing run.
-    pub(crate) coverage_features: usize,
     /// Child harness stdout/stderr tails and exit code on failure.
     #[serde(flatten)]
     pub(crate) harness: HarnessDiagnosticsJson,
-    /// Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -683,11 +763,7 @@ pub(crate) struct SweepFailureFoundData {
 
 /// Nested `"data"` payload for `pgsim shrink` when outcome is `"reproduced"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ShrinkReproducedData {
     /// Size of the initial candidate before shrinking.
     pub(crate) initial_size: usize,
@@ -703,12 +779,9 @@ pub(crate) struct ShrinkReproducedData {
     pub(crate) preemptions: Vec<shrink::PreemptionPoint>,
     /// Choice decisions retained in the minimal reproducing scenario.
     pub(crate) choices: Vec<choice::ChoiceDecision>,
-    /// Optional path to the persisted minimal `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted minimal `.trace` v1 file.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
 }
 
 /// Nested `"data"` payload for `pgsim shrink` when outcome is `"not_reproduced"`.
@@ -733,21 +806,14 @@ pub(crate) struct ExploreAllPassedData {
     pub(crate) diverged_branches: usize,
     /// Choice decisions recorded (empty on `all_passed`).
     pub(crate) choices: Vec<choice::ChoiceDecision>,
-    /// Count of candidate fault sites observed (0 on `all_passed`).
-    pub(crate) observed_site_count: usize,
-    /// Wait-for deadlock cycles detected (empty on `all_passed`).
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Number of distinct coverage features collected (0 on `all_passed`).
-    pub(crate) coverage_features: usize,
+    /// Shared site, deadlock, and coverage metrics (zeroed on `all_passed`).
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
 }
 
 /// Nested `"data"` payload for `pgsim explore` when outcome is `"failure_found"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct ExploreFailureFoundData {
     /// Number of executions attempted up to and including this failure.
     pub(crate) runs_executed: usize,
@@ -757,21 +823,15 @@ pub(crate) struct ExploreFailureFoundData {
     pub(crate) reason: String,
     /// Choice decisions recorded during the failing execution.
     pub(crate) choices: Vec<choice::ChoiceDecision>,
-    /// Count of candidate fault sites observed during the failing execution.
-    pub(crate) observed_site_count: usize,
-    /// Wait-for deadlock cycles detected during the failing execution.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Number of distinct coverage features collected during the failing execution.
-    pub(crate) coverage_features: usize,
+    /// Shared site, deadlock, and coverage metrics for the failing execution.
+    #[serde(flatten)]
+    pub(crate) metrics: RunMetricsJson,
     /// Child harness stdout/stderr tails and exit code on failure.
     #[serde(flatten)]
     pub(crate) harness: HarnessDiagnosticsJson,
-    /// Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
@@ -787,307 +847,206 @@ pub(crate) struct FuzzAllPassedData {
     pub(crate) runs_attempted: usize,
     /// Number of interesting inputs retained in the corpus.
     pub(crate) corpus_size: usize,
-    /// Total distinct coverage features discovered across all runs.
-    pub(crate) coverage_features: usize,
-    /// Count of candidate fault sites observed (0 on `all_passed`).
-    pub(crate) observed_site_count: usize,
-    /// Scheduled faults that fired (empty on `all_passed`).
-    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected (empty on `all_passed`).
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Choice decisions recorded (empty on `all_passed`).
-    pub(crate) choices: Vec<choice::ChoiceDecision>,
+    /// Broker run summary (only `coverage_features` is populated on `all_passed`).
+    #[serde(flatten)]
+    pub(crate) summary: RunSummaryJson,
 }
 
 /// Nested `"data"` payload for `pgsim fuzz` when outcome is `"failure_found"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(transform = require_trace_out_for_next_commands)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct FuzzFailureFoundData {
     /// Number of completed (non-diverged) iterations up to and including this failure.
     pub(crate) runs_executed: usize,
     /// Total harness executions started, including skipped `ChoiceDiverged` mutants.
     pub(crate) runs_attempted: usize,
-    /// Total distinct coverage features discovered across all runs.
-    pub(crate) coverage_features: usize,
     /// Zero-based index of the failing iteration.
     pub(crate) run_index: usize,
     /// Invariant failure message reported for the failing iteration.
     pub(crate) reason: String,
     /// Genome that triggered the failure.
     pub(crate) input: Box<policy::coverage::EvolutionInput>,
-    /// Count of candidate fault sites observed during the failing execution.
-    pub(crate) observed_site_count: usize,
-    /// Scheduled faults that fired during the failing execution.
-    pub(crate) faults_fired: Vec<fault::ScheduledFault>,
-    /// Wait-for deadlock cycles detected during the failing execution.
-    pub(crate) deadlocks: Vec<lock_graph::WaitCycle>,
-    /// Choice decisions recorded during the failing execution.
-    pub(crate) choices: Vec<choice::ChoiceDecision>,
+    /// Broker run summary for the failing execution (with total coverage across runs).
+    #[serde(flatten)]
+    pub(crate) summary: RunSummaryJson,
     /// Child harness stdout/stderr tails and exit code on failure.
     #[serde(flatten)]
     pub(crate) harness: HarnessDiagnosticsJson,
-    /// Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) trace_out: Option<String>,
-    /// Optional suggested follow-up commands for `trace_out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_commands: Option<NextCommandsJson>,
+    /// Coupled path and follow-up commands for the persisted failing (or auto-shrunk) trace.
+    #[serde(flatten)]
+    pub(crate) saved_trace: Option<SavedTraceJson>,
     /// Optional auto-shrink summary attached when `--auto-shrink` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shrunk: Option<ShrunkSummaryJson>,
 }
 
 #[cfg(feature = "schema")]
-macro_rules! cli_envelope_schema_type {
-    ($name:ident, $cmd:literal, $cmd_fn:ident, $cmd_fn_str:literal, $outcome:literal, $outcome_fn:ident, $outcome_fn_str:literal, $data:ty) => {
-        #[allow(dead_code)]
-        fn $cmd_fn(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-            const_str_schema($cmd)
-        }
+#[allow(dead_code)]
+fn command_envelope_schema<T: schemars::JsonSchema>(
+    generator: &mut schemars::SchemaGenerator,
+    command: &str,
+    outcome: &str,
+    description: &str,
+) -> schemars::Schema {
+    let data_schema = generator.subschema_for::<T>();
 
-        #[allow(dead_code)]
-        fn $outcome_fn(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-            const_str_schema($outcome)
-        }
-
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-        #[allow(dead_code)]
-        pub(crate) struct $name {
-            #[schemars(schema_with = "schema_version_const")]
-            pub(crate) schema_version: u32,
-            #[schemars(schema_with = $cmd_fn_str)]
-            pub(crate) command: String,
-            #[schemars(schema_with = $outcome_fn_str)]
-            pub(crate) outcome: String,
-            pub(crate) duration_ms: u64,
-            pub(crate) data: $data,
-        }
-    };
+    schemars::json_schema!({
+        "description": description,
+        "type": "object",
+        "properties": {
+            "schema_version": {
+                "type": "integer",
+                "const": CLI_SCHEMA_VERSION
+            },
+            "command": {
+                "type": "string",
+                "const": command
+            },
+            "outcome": {
+                "type": "string",
+                "const": outcome
+            },
+            "duration_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+            },
+            "data": data_schema
+        },
+        "required": ["schema_version", "command", "outcome", "duration_ms", "data"]
+    })
 }
-
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    DoctorHealthyEnvelopeSchema,
-    "doctor",
-    doctor_cmd_schema_a,
-    "doctor_cmd_schema_a",
-    "healthy",
-    doctor_healthy_outcome_schema,
-    "doctor_healthy_outcome_schema",
-    DoctorOutputJson
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    DoctorUnhealthyEnvelopeSchema,
-    "doctor",
-    doctor_cmd_schema_b,
-    "doctor_cmd_schema_b",
-    "unhealthy",
-    doctor_unhealthy_outcome_schema,
-    "doctor_unhealthy_outcome_schema",
-    DoctorOutputJson
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    InspectEnvelopeSchema,
-    "inspect",
-    inspect_cmd_schema,
-    "inspect_cmd_schema",
-    "ok",
-    inspect_ok_outcome_schema,
-    "inspect_ok_outcome_schema",
-    trace::Trace
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    DiffIdenticalEnvelopeSchema,
-    "diff",
-    diff_cmd_schema_a,
-    "diff_cmd_schema_a",
-    "identical",
-    diff_identical_outcome_schema,
-    "diff_identical_outcome_schema",
-    DiffOutputJson
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    DiffDifferentEnvelopeSchema,
-    "diff",
-    diff_cmd_schema_b,
-    "diff_cmd_schema_b",
-    "different",
-    diff_different_outcome_schema,
-    "diff_different_outcome_schema",
-    DiffOutputJson
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ReplayPassedEnvelopeSchema,
-    "replay",
-    replay_cmd_schema_a,
-    "replay_cmd_schema_a",
-    "passed",
-    replay_passed_outcome_schema,
-    "replay_passed_outcome_schema",
-    ReplayPassedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ReplayFailedEnvelopeSchema,
-    "replay",
-    replay_cmd_schema_b,
-    "replay_cmd_schema_b",
-    "failed",
-    replay_failed_outcome_schema,
-    "replay_failed_outcome_schema",
-    ReplayFailedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    SweepAllPassedEnvelopeSchema,
-    "sweep",
-    sweep_cmd_schema_a,
-    "sweep_cmd_schema_a",
-    "all_passed",
-    sweep_all_passed_outcome_schema,
-    "sweep_all_passed_outcome_schema",
-    SweepAllPassedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    SweepBaselineFailedEnvelopeSchema,
-    "sweep",
-    sweep_cmd_schema_b,
-    "sweep_cmd_schema_b",
-    "baseline_failed",
-    sweep_baseline_failed_outcome_schema,
-    "sweep_baseline_failed_outcome_schema",
-    SweepBaselineFailedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    SweepFailureFoundEnvelopeSchema,
-    "sweep",
-    sweep_cmd_schema_c,
-    "sweep_cmd_schema_c",
-    "failure_found",
-    sweep_failure_found_outcome_schema,
-    "sweep_failure_found_outcome_schema",
-    SweepFailureFoundData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ShrinkReproducedEnvelopeSchema,
-    "shrink",
-    shrink_cmd_schema_a,
-    "shrink_cmd_schema_a",
-    "reproduced",
-    shrink_reproduced_outcome_schema,
-    "shrink_reproduced_outcome_schema",
-    ShrinkReproducedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ShrinkNotReproducedEnvelopeSchema,
-    "shrink",
-    shrink_cmd_schema_b,
-    "shrink_cmd_schema_b",
-    "not_reproduced",
-    shrink_not_reproduced_outcome_schema,
-    "shrink_not_reproduced_outcome_schema",
-    ShrinkNotReproducedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ExploreAllPassedEnvelopeSchema,
-    "explore",
-    explore_cmd_schema_a,
-    "explore_cmd_schema_a",
-    "all_passed",
-    explore_all_passed_outcome_schema,
-    "explore_all_passed_outcome_schema",
-    ExploreAllPassedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    ExploreFailureFoundEnvelopeSchema,
-    "explore",
-    explore_cmd_schema_b,
-    "explore_cmd_schema_b",
-    "failure_found",
-    explore_failure_found_outcome_schema,
-    "explore_failure_found_outcome_schema",
-    ExploreFailureFoundData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    FuzzAllPassedEnvelopeSchema,
-    "fuzz",
-    fuzz_cmd_schema_a,
-    "fuzz_cmd_schema_a",
-    "all_passed",
-    fuzz_all_passed_outcome_schema,
-    "fuzz_all_passed_outcome_schema",
-    FuzzAllPassedData
-);
-#[cfg(feature = "schema")]
-cli_envelope_schema_type!(
-    FuzzFailureFoundEnvelopeSchema,
-    "fuzz",
-    fuzz_cmd_schema_b,
-    "fuzz_cmd_schema_b",
-    "failure_found",
-    fuzz_failure_found_outcome_schema,
-    "fuzz_failure_found_outcome_schema",
-    FuzzFailureFoundData
-);
 
 /// Root schema union covering every CLI JSON envelope and streaming NDJSON event.
 #[cfg(feature = "schema")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
 #[allow(dead_code)]
-pub(crate) enum CliOutputSchema {
-    /// `pgsim doctor` healthy envelope.
-    DoctorHealthy(DoctorHealthyEnvelopeSchema),
-    /// `pgsim doctor` unhealthy envelope.
-    DoctorUnhealthy(DoctorUnhealthyEnvelopeSchema),
-    /// `pgsim inspect` envelope (`data` is `.trace` v1 directly).
-    Inspect(InspectEnvelopeSchema),
-    /// `pgsim diff` identical envelope.
-    DiffIdentical(DiffIdenticalEnvelopeSchema),
-    /// `pgsim diff` different envelope.
-    DiffDifferent(DiffDifferentEnvelopeSchema),
-    /// One-shot `pgsim replay -- <cmd>` passed envelope.
-    ReplayPassed(ReplayPassedEnvelopeSchema),
-    /// One-shot `pgsim replay -- <cmd>` failed envelope.
-    ReplayFailed(ReplayFailedEnvelopeSchema),
-    /// `pgsim sweep` all-passed envelope.
-    SweepAllPassed(SweepAllPassedEnvelopeSchema),
-    /// `pgsim sweep` baseline-failed envelope.
-    SweepBaselineFailed(SweepBaselineFailedEnvelopeSchema),
-    /// `pgsim sweep` failure-found envelope.
-    SweepFailureFound(SweepFailureFoundEnvelopeSchema),
-    /// `pgsim shrink` reproduced envelope.
-    ShrinkReproduced(ShrinkReproducedEnvelopeSchema),
-    /// `pgsim shrink` not-reproduced envelope.
-    ShrinkNotReproduced(ShrinkNotReproducedEnvelopeSchema),
-    /// `pgsim explore` all-passed envelope.
-    ExploreAllPassed(ExploreAllPassedEnvelopeSchema),
-    /// `pgsim explore` failure-found envelope.
-    ExploreFailureFound(ExploreFailureFoundEnvelopeSchema),
-    /// `pgsim fuzz` all-passed envelope.
-    FuzzAllPassed(FuzzAllPassedEnvelopeSchema),
-    /// `pgsim fuzz` failure-found envelope.
-    FuzzFailureFound(FuzzFailureFoundEnvelopeSchema),
-    /// Non-streaming fatal error envelope.
-    Error(ErrorEnvelopeJson),
-    /// Streaming NDJSON event emitted by `pgsim proxy` or sidecar `pgsim replay`.
-    ServerEvent(ServerEventEnvelopeJson),
+pub(crate) enum CliOutputSchema {}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for CliOutputSchema {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CliOutputSchema".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let any_of = vec![
+            command_envelope_schema::<DoctorOutputJson>(
+                generator,
+                "doctor",
+                "healthy",
+                "`pgsim doctor` healthy envelope.",
+            ),
+            command_envelope_schema::<DoctorOutputJson>(
+                generator,
+                "doctor",
+                "unhealthy",
+                "`pgsim doctor` unhealthy envelope.",
+            ),
+            command_envelope_schema::<trace::Trace>(
+                generator,
+                "inspect",
+                "ok",
+                "`pgsim inspect` envelope (`data` is `.trace` v1 directly).",
+            ),
+            command_envelope_schema::<DiffOutputJson>(
+                generator,
+                "diff",
+                "identical",
+                "`pgsim diff` identical envelope.",
+            ),
+            command_envelope_schema::<DiffOutputJson>(
+                generator,
+                "diff",
+                "different",
+                "`pgsim diff` different envelope.",
+            ),
+            command_envelope_schema::<ReplayPassedData>(
+                generator,
+                "replay",
+                "passed",
+                "One-shot `pgsim replay -- <cmd>` passed envelope.",
+            ),
+            command_envelope_schema::<ReplayFailedData>(
+                generator,
+                "replay",
+                "failed",
+                "One-shot `pgsim replay -- <cmd>` failed envelope.",
+            ),
+            command_envelope_schema::<VerifyDataJson>(
+                generator,
+                "verify",
+                "passed",
+                "`pgsim verify` passed envelope.",
+            ),
+            command_envelope_schema::<VerifyDataJson>(
+                generator,
+                "verify",
+                "failed",
+                "`pgsim verify` failed envelope.",
+            ),
+            command_envelope_schema::<SweepAllPassedData>(
+                generator,
+                "sweep",
+                "all_passed",
+                "`pgsim sweep` all-passed envelope.",
+            ),
+            command_envelope_schema::<SweepBaselineFailedData>(
+                generator,
+                "sweep",
+                "baseline_failed",
+                "`pgsim sweep` baseline-failed envelope.",
+            ),
+            command_envelope_schema::<SweepFailureFoundData>(
+                generator,
+                "sweep",
+                "failure_found",
+                "`pgsim sweep` failure-found envelope.",
+            ),
+            command_envelope_schema::<ShrinkReproducedData>(
+                generator,
+                "shrink",
+                "reproduced",
+                "`pgsim shrink` reproduced envelope.",
+            ),
+            command_envelope_schema::<ShrinkNotReproducedData>(
+                generator,
+                "shrink",
+                "not_reproduced",
+                "`pgsim shrink` not-reproduced envelope.",
+            ),
+            command_envelope_schema::<ExploreAllPassedData>(
+                generator,
+                "explore",
+                "all_passed",
+                "`pgsim explore` all-passed envelope.",
+            ),
+            command_envelope_schema::<ExploreFailureFoundData>(
+                generator,
+                "explore",
+                "failure_found",
+                "`pgsim explore` failure-found envelope.",
+            ),
+            command_envelope_schema::<FuzzAllPassedData>(
+                generator,
+                "fuzz",
+                "all_passed",
+                "`pgsim fuzz` all-passed envelope.",
+            ),
+            command_envelope_schema::<FuzzFailureFoundData>(
+                generator,
+                "fuzz",
+                "failure_found",
+                "`pgsim fuzz` failure-found envelope.",
+            ),
+            generator.subschema_for::<ErrorEnvelopeJson>(),
+            generator.subschema_for::<ServerEventEnvelopeJson>(),
+        ];
+
+        schemars::json_schema!({
+            "description": "Root schema union covering every CLI JSON envelope and streaming NDJSON event.",
+            "anyOf": any_of
+        })
+    }
 }
 
 #[cfg(test)]

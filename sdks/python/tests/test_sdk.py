@@ -51,6 +51,9 @@ from pgsim import (  # noqa: E402
     SidecarStateError,
     SweepResult,
     TriggeredFault,
+    VerifyEntryResult,
+    VerifyResult,
+    VerifyTraceStatus,
     Worker,
     explore,
     fuzz,
@@ -58,6 +61,7 @@ from pgsim import (  # noqa: E402
     resolve_binary,
     shrink,
     sweep,
+    verify,
 )
 from pgsim.protocol import (  # noqa: E402
     ActiveWorkers,
@@ -2962,7 +2966,7 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim
         import pgsim.protocol as protocol_mod
 
-        self.assertEqual(len(pgsim.__all__), 34)
+        self.assertEqual(len(pgsim.__all__), 38)
         self.assertIn("ExploreDivergence", pgsim.__all__)
         self.assertNotIn("encode_request_line", pgsim.__all__)
         self.assertNotIn("WorkerId", pgsim.__all__)
@@ -2970,6 +2974,10 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         self.assertIn("ShrunkSummary", pgsim.__all__)
         self.assertIn("replay", pgsim.__all__)
         self.assertIn("ReplayResult", pgsim.__all__)
+        self.assertIn("verify", pgsim.__all__)
+        self.assertIn("VerifyResult", pgsim.__all__)
+        self.assertIn("VerifyEntryResult", pgsim.__all__)
+        self.assertIn("VerifyTraceStatus", pgsim.__all__)
         self.assertIn("encode_request_line", protocol_mod.__all__)
         self.assertIn("WorkerId", protocol_mod.__all__)
 
@@ -3058,6 +3066,33 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
             self.assertFalse(exp_fail.ok)
             self.assertEqual(exp_fail.choices[0].domain_len, 2)
             assert exp_fail.shrunk is not None
+
+            vf_ok = _run_vector("verify_passed", 0, lambda b: verify("./traces", ["app"], upstream=upstream, binary=b))
+            self.assertIsInstance(vf_ok, VerifyResult)
+            self.assertTrue(vf_ok.ok)
+            self.assertEqual(vf_ok.outcome, "passed")
+            self.assertEqual(vf_ok.traces_replayed, 1)
+            self.assertEqual(vf_ok.passed_count, 1)
+            self.assertEqual(vf_ok.failed_count, 0)
+            self.assertEqual(len(vf_ok.results), 1)
+            self.assertIsInstance(vf_ok.results[0], VerifyEntryResult)
+            self.assertTrue(vf_ok.results[0].ok)
+            self.assertEqual(vf_ok.results[0].name, "01-deadlock.trace")
+            self.assertEqual(vf_ok.results[0].coverage_features, 6)
+
+            vf_fail = _run_vector("verify_failed", 1, lambda b: verify("./traces", ["app"], upstream=upstream, binary=b))
+            self.assertIsInstance(vf_fail, VerifyResult)
+            self.assertFalse(vf_fail.ok)
+            self.assertEqual(vf_fail.outcome, "failed")
+            self.assertEqual(vf_fail.traces_replayed, 2)
+            self.assertEqual(vf_fail.passed_count, 1)
+            self.assertEqual(vf_fail.failed_count, 1)
+            self.assertTrue(vf_fail.results[0].ok)
+            self.assertFalse(vf_fail.results[1].ok)
+            self.assertEqual(vf_fail.results[1].status, "failed")
+            self.assertEqual(vf_fail.results[1].deadlocks, ((1, 2),))
+            self.assertEqual(vf_fail.results[1].harness_exit_code, 1)
+            self.assertEqual(vf_fail.results[1].harness_stderr_tail, "invariant violated\n")
             self.assertFalse(exp_fail.shrunk.reproduced)
 
             fz_ok = _run_vector("fuzz_all_passed", 0, lambda b: fuzz(["app"], upstream=upstream, binary=b))
@@ -4159,6 +4194,642 @@ exit 0
             srv_sock2.close()
             t2.join(timeout=1.0)
             _wait_dead(gc_pid2)
+
+    def test_verify_arg_building_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args_file = Path(tmp) / "argv.json"
+            record_bin = Path(tmp) / "record_verify.py"
+            record_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['OUT'], 'w', encoding='utf-8') as f:\n"
+                "    json.dump(sys.argv[1:], f)\n"
+                "print(json.dumps({\n"
+                "    'schema_version': 1,\n"
+                "    'command': 'verify',\n"
+                "    'outcome': 'passed',\n"
+                "    'duration_ms': 10,\n"
+                "    'data': {\n"
+                "        'traces_replayed': 1,\n"
+                "        'passed_count': 1,\n"
+                "        'failed_count': 0,\n"
+                "        'results': [{\n"
+                "            'name': '01.trace',\n"
+                "            'path': 'traces/01.trace',\n"
+                "            'status': 'passed',\n"
+                "            'duration_ms': 8,\n"
+                "            'observed_site_count': 2,\n"
+                "            'faults_fired': [],\n"
+                "            'deadlocks': [],\n"
+                "            'choices': [],\n"
+                "            'coverage_features': 3,\n"
+                "        }],\n"
+                "    },\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            record_bin.chmod(0o755)
+
+            # Default upstream=None omits --upstream so CLI falls back to DATABASE_URL.
+            res = verify(
+                "traces",
+                ["python3", "harness.py"],
+                binary=str(record_bin),
+                env={"OUT": str(args_file)},
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(
+                json.loads(args_file.read_text(encoding="utf-8")),
+                ["verify", "traces", "--", "python3", "harness.py"],
+            )
+
+            # All flags forwarded cleanly in expected order.
+            verify(
+                "-odd-dir",
+                ["python3", "harness.py", "--mode", "fast"],
+                upstream="postgres://postgres@127.0.0.1:5432/db",
+                setup_sql="CREATE TABLE t (id int);",
+                reset_sql="TRUNCATE t;",
+                fault_policy="permissive",
+                divergence="fallback",
+                fail_fast=True,
+                extra_args=("--compact",),
+                binary=str(record_bin),
+                env={"OUT": str(args_file)},
+            )
+            self.assertEqual(
+                json.loads(args_file.read_text(encoding="utf-8")),
+                [
+                    "verify",
+                    "--upstream",
+                    "postgres://postgres@127.0.0.1:5432/db",
+                    "--fault-policy",
+                    "permissive",
+                    "--divergence",
+                    "fallback",
+                    "--fail-fast",
+                    "--setup-sql",
+                    "CREATE TABLE t (id int);",
+                    "--reset-sql",
+                    "TRUNCATE t;",
+                    "--compact",
+                    "./-odd-dir",
+                    "--",
+                    "python3",
+                    "harness.py",
+                    "--mode",
+                    "fast",
+                ],
+            )
+
+            # Input validation failures.
+            with self.assertRaises(ValueError):
+                verify("", ["app"], binary=str(record_bin))
+            with self.assertRaises(TypeError):
+                verify(b"traces", ["app"], binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                verify("traces", ["app"], fail_fast=1, binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify("traces", ["app"], fault_policy="invalid", binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify("traces", ["app"], divergence="invalid", binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                verify("traces", ["app"], setup_sql=123, binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                verify("traces", ["app"], reset_sql=123, binary=str(record_bin))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify("traces", ["app"], extra_args=("--",), binary=str(record_bin))
+
+    def test_verify_exit_codes_decoding_and_pytest_helpers(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+
+        def _entry(
+            name: str,
+            status: str,
+            *,
+            reason: str | None = None,
+            stderr_tail: str | None = None,
+            exit_code: int | None = None,
+        ) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "name": name,
+                "path": f"traces/{name}",
+                "status": status,
+                "duration_ms": 12,
+                "observed_site_count": 1,
+                "faults_fired": [],
+                "deadlocks": [],
+                "choices": [],
+                "coverage_features": 2,
+            }
+            if reason is not None:
+                item["reason"] = reason
+            if stderr_tail is not None:
+                item["harness_stderr_tail"] = stderr_tail
+            if exit_code is not None:
+                item["harness_exit_code"] = exit_code
+            return item
+
+        def _envelope(
+            outcome: str,
+            entries: list[dict[str, Any]],
+            *,
+            schema_version: int = 1,
+            command: str = "verify",
+            traces_replayed: int | None = None,
+            passed_count: int | None = None,
+            failed_count: int | None = None,
+        ) -> dict[str, Any]:
+            actual_passed = sum(1 for e in entries if e["status"] == "passed")
+            actual_failed = len(entries) - actual_passed
+            return {
+                "schema_version": schema_version,
+                "command": command,
+                "outcome": outcome,
+                "duration_ms": 25,
+                "data": {
+                    "traces_replayed": len(entries) if traces_replayed is None else traces_replayed,
+                    "passed_count": actual_passed if passed_count is None else passed_count,
+                    "failed_count": actual_failed if failed_count is None else failed_count,
+                    "results": entries,
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake_verify.py"
+
+            def _emit(exit_code: int, payload: str) -> str:
+                fake.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "sys.stdout.write(os.environ['PAYLOAD'])\n"
+                    "sys.exit(int(os.environ['EXIT_CODE']))\n",
+                    encoding="utf-8",
+                )
+                fake.chmod(0o755)
+                return str(fake)
+
+            bin_path = _emit(0, "{}")
+
+            def _run(exit_code: int, payload: dict[str, Any]) -> VerifyResult:
+                return verify(
+                    "traces",
+                    ["app"],
+                    upstream=upstream,
+                    binary=bin_path,
+                    env={"EXIT_CODE": str(exit_code), "PAYLOAD": json.dumps(payload)},
+                )
+
+            # Exit 0 -> passed VerifyResult
+            passed_env = _envelope("passed", [_entry("01.trace", "passed")])
+            passed = _run(0, passed_env)
+            self.assertTrue(passed.ok)
+            self.assertEqual(passed.returncode, 0)
+            self.assertEqual(passed.results[0].ok, True)
+            with self.assertRaises(TypeError):
+                passed.raw["extra"] = 1  # type: ignore[index]
+
+            # Exit 1 -> failed VerifyResult (does NOT raise)
+            failed_env = _envelope(
+                "failed",
+                [
+                    _entry("01.trace", "passed"),
+                    _entry(
+                        "02.trace",
+                        "failed",
+                        reason="balance mismatch",
+                        stderr_tail="assertion failed\n",
+                        exit_code=1,
+                    ),
+                ],
+            )
+            failed = _run(1, failed_env)
+            self.assertFalse(failed.ok)
+            self.assertEqual(failed.outcome, "failed")
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(failed.failed_count, 1)
+            self.assertFalse(failed.results[1].ok)
+            self.assertEqual(failed.results[1].reason, "balance mismatch")
+
+            # Exit 2 error envelope -> SidecarError (PgsimError subclass)
+            err2_env = {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "error",
+                "error": {"code": "empty_trace_suite", "message": "no .trace files"},
+            }
+            with self.assertRaises(SidecarError) as e2:
+                _run(2, err2_env)
+            self.assertIsInstance(e2.exception, PgsimError)
+            self.assertIn("empty_trace_suite", str(e2.exception))
+
+            # Exit 3 error envelope -> SidecarError
+            err3_env = {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "error",
+                "error": {"code": "runtime_error", "message": "pg unreachable"},
+            }
+            with self.assertRaises(SidecarError) as e3:
+                _run(3, err3_env)
+            self.assertIn("runtime_error", str(e3.exception))
+
+            # Exit 3 with diverged entry -> failed VerifyResult (matches Go/TypeScript)
+            div_env = _envelope(
+                "failed",
+                [
+                    _entry("01.trace", "passed"),
+                    _entry("02.trace", "diverged", reason="strict replay diverged at step 4"),
+                ],
+            )
+            div_res = _run(3, div_env)
+            self.assertFalse(div_res.ok)
+            self.assertEqual(div_res.outcome, "failed")
+            self.assertEqual(div_res.returncode, 3)
+            self.assertEqual(div_res.results[1].status, "diverged")
+            self.assertEqual(div_res.results[1].reason, "strict replay diverged at step 4")
+
+            # Exit 3 with runtime error entry -> failed VerifyResult
+            errentry_env = _envelope(
+                "failed",
+                [_entry("03.trace", "error", reason="proxy crashed")],
+            )
+            err_res = _run(3, errentry_env)
+            self.assertFalse(err_res.ok)
+            self.assertEqual(err_res.returncode, 3)
+            self.assertEqual(err_res.results[0].status, "error")
+            self.assertEqual(err_res.results[0].reason, "proxy crashed")
+
+            # Schema version mismatch -> ProtocolMismatchError
+            with self.assertRaises(ProtocolMismatchError):
+                _run(0, _envelope("passed", [_entry("01.trace", "passed")], schema_version=2))
+
+            # Wrong command -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [_entry("01.trace", "passed")], command="replay"))
+
+            # Unknown entry status -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, _envelope("failed", [_entry("01.trace", "mystery")]))
+
+            # Count mismatches -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [_entry("01.trace", "passed")], traces_replayed=2))
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [_entry("01.trace", "passed")], passed_count=0))
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [_entry("01.trace", "passed")], failed_count=1))
+
+            # Contradictory exit codes -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, failed_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, passed_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, div_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(2, passed_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(2, failed_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(42, failed_env)
+            with self.assertRaises(SidecarProtocolError):
+                _run(3, failed_env)
+
+            # Malformed JSON -> SidecarProtocolError
+            with self.assertRaises(SidecarProtocolError):
+                verify(
+                    "traces",
+                    ["app"],
+                    binary=bin_path,
+                    env={"EXIT_CODE": "0", "PAYLOAD": "{not-json"},
+                )
+
+            # Dataclass validation
+            self.assertEqual(passed.results[0].status, VerifyTraceStatus.PASSED)
+            self.assertIsInstance(passed.results[0].status, VerifyTraceStatus)
+            self.assertEqual(div_res.results[1].status, VerifyTraceStatus.DIVERGED)
+            self.assertIsInstance(div_res.results[1].status, VerifyTraceStatus)
+            self.assertEqual(err_res.results[0].status, VerifyTraceStatus.ERROR)
+
+            # Unknown keys, whitespace-only name/path, invalid status/diagnostic pairing, int32 exit code
+            unknown_key_entry = _entry("01.trace", "passed")
+            unknown_key_entry["unexpected"] = True
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [unknown_key_entry]))
+
+            blank_name_entry = _entry("   ", "passed")
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [blank_name_entry]))
+
+            blank_path_entry = _entry("01.trace", "passed")
+            blank_path_entry["path"] = "  \t "
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [blank_path_entry]))
+
+            passed_with_reason = _entry("01.trace", "passed", reason="should not be here")
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [passed_with_reason]))
+
+            passed_with_diag = _entry("01.trace", "passed", stderr_tail="boom")
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [passed_with_diag]))
+
+            passed_with_stdout = _entry("01.trace", "passed")
+            passed_with_stdout["harness_stdout_tail"] = "hi"
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [passed_with_stdout]))
+
+            passed_with_exit = _entry("01.trace", "passed", exit_code=0)
+            with self.assertRaises(SidecarProtocolError):
+                _run(0, _envelope("passed", [passed_with_exit]))
+
+            failed_without_reason = _entry("01.trace", "failed")
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, _envelope("failed", [failed_without_reason]))
+
+            diverged_without_reason = _entry("01.trace", "diverged")
+            with self.assertRaises(SidecarProtocolError):
+                _run(3, _envelope("failed", [diverged_without_reason]))
+
+            overflow_exit = _entry("01.trace", "failed", reason="bad", exit_code=2**31)
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, _envelope("failed", [overflow_exit]))
+
+            underflow_exit = _entry("01.trace", "failed", reason="bad", exit_code=-(2**31) - 1)
+            with self.assertRaises(SidecarProtocolError):
+                _run(1, _envelope("failed", [underflow_exit]))
+
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="   ",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status="unknown",  # type: ignore[arg-type]
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason="not allowed",
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.FAILED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=[],  # type: ignore[arg-type]
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=((),),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=((True,),),
+                    choices=(),
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.PASSED,
+                    duration_ms=0,
+                    reason=None,
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=("bad",),  # type: ignore[arg-type]
+                    coverage_features=0,
+                )
+            with self.assertRaises(ValueError):
+                VerifyEntryResult(
+                    name="a.trace",
+                    path="traces/a.trace",
+                    status=VerifyTraceStatus.FAILED,
+                    duration_ms=0,
+                    reason="boom",
+                    observed_site_count=0,
+                    faults_fired=(),
+                    deadlocks=(),
+                    choices=(),
+                    coverage_features=0,
+                    harness_exit_code=2**31,
+                )
+            with self.assertRaises(ValueError):
+                VerifyResult(
+                    ok=True,
+                    outcome="bogus",
+                    duration_ms=0,
+                    traces_replayed=0,
+                    passed_count=0,
+                    failed_count=0,
+                    results=(),
+                    returncode=0,
+                    stderr="",
+                    raw={},
+                )
+            with self.assertRaises(ValueError):
+                VerifyResult(
+                    ok=True,
+                    outcome="passed",
+                    duration_ms=0,
+                    traces_replayed=0,
+                    passed_count=0,
+                    failed_count=5,
+                    results=(),
+                    returncode=2,
+                    stderr="",
+                    raw={},
+                )
+            with self.assertRaises(ValueError):
+                VerifyResult(
+                    ok=False,
+                    outcome="passed",
+                    duration_ms=0,
+                    traces_replayed=0,
+                    passed_count=0,
+                    failed_count=0,
+                    results=(),
+                    returncode=0,
+                    stderr="",
+                    raw={},
+                )
+
+            # VerifyEntryResult coerces raw status strings to VerifyTraceStatus
+            coerced_entry = VerifyEntryResult(
+                name="a.trace",
+                path="traces/a.trace",
+                status="failed",  # type: ignore[arg-type]
+                duration_ms=1,
+                reason="mismatch",
+                observed_site_count=0,
+                faults_fired=(),
+                deadlocks=(),
+                choices=(),
+                coverage_features=0,
+                harness_stdout_tail="out line\n",
+                harness_stderr_tail="err line\n",
+                harness_exit_code=1,
+            )
+            self.assertIs(coerced_entry.status, VerifyTraceStatus.FAILED)
+
+            # pytest_helpers exports and behavior
+            self.assertIn("VerifyOptions", pytest_helpers.__all__)
+            self.assertIn("format_verify_failure", pytest_helpers.__all__)
+            self.assertIn("replay_traces", pytest_helpers.__all__)
+            self.assertIn("assert_traces_pass", pytest_helpers.__all__)
+
+            manual_failed = VerifyResult(
+                ok=False,
+                outcome="failed",
+                duration_ms=1,
+                traces_replayed=1,
+                passed_count=0,
+                failed_count=1,
+                results=(coerced_entry,),
+                returncode=1,
+                stderr="",
+                raw={},
+            )
+            formatted = pytest_helpers.format_verify_failure("my-traces", manual_failed)
+            self.assertIn("my-traces", formatted)
+            self.assertIn("exit_code=1", formatted)
+            self.assertIn("1/1 trace(s) failed (0 passed, exit_code=1)", formatted)
+            self.assertIn("a.trace (failed): mismatch [exit=1]", formatted)
+            self.assertIn("stdout: out line", formatted)
+            self.assertIn("stderr: err line", formatted)
+
+            rt_ok = pytest_helpers.replay_traces(
+                "traces",
+                ["app"],
+                upstream=upstream,
+                binary=bin_path,
+                env={"EXIT_CODE": "0", "PAYLOAD": json.dumps(passed_env)},
+            )
+            self.assertIsInstance(rt_ok, VerifyResult)
+            self.assertTrue(rt_ok.ok)
+
+            atp_ok = pytest_helpers.assert_traces_pass(
+                "traces",
+                ["app"],
+                upstream=upstream,
+                binary=bin_path,
+                env={"EXIT_CODE": "0", "PAYLOAD": json.dumps(passed_env)},
+            )
+            self.assertTrue(atp_ok.ok)
+
+            rt_fail = pytest_helpers.replay_traces(
+                "traces",
+                ["app"],
+                upstream=upstream,
+                binary=bin_path,
+                env={"EXIT_CODE": "1", "PAYLOAD": json.dumps(failed_env)},
+            )
+            self.assertFalse(rt_fail.ok)
+
+            with self.assertRaises(AssertionError) as assert_ctx:
+                pytest_helpers.assert_traces_pass(
+                    "traces",
+                    ["app"],
+                    upstream=upstream,
+                    binary=bin_path,
+                    env={"EXIT_CODE": "1", "PAYLOAD": json.dumps(failed_env)},
+                )
+            msg = str(assert_ctx.exception)
+            self.assertIn("'traces'", msg)
+            self.assertIn("exit_code=1", msg)
+            self.assertIn("1/2 trace(s) failed", msg)
+            self.assertIn("02.trace (failed): balance mismatch [exit=1]", msg)
+            self.assertIn("assertion failed", msg)
+
+            with self.assertRaises(AssertionError) as div_assert_ctx:
+                pytest_helpers.assert_traces_pass(
+                    "traces",
+                    ["app"],
+                    upstream=upstream,
+                    binary=bin_path,
+                    env={"EXIT_CODE": "3", "PAYLOAD": json.dumps(div_env)},
+                )
+            div_msg = str(div_assert_ctx.exception)
+            self.assertIn("'traces'", div_msg)
+            self.assertIn("exit_code=3", div_msg)
+            self.assertIn("02.trace (diverged): strict replay diverged at step 4", div_msg)
 
 
 if __name__ == "__main__":

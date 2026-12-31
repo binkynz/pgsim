@@ -4,7 +4,7 @@ This document summarizes the language-neutral contracts enforced across `pgsim`,
 
 ## Environment Variables
 
-- `DATABASE_URL` — fallback for `--upstream` on `doctor`, `proxy`, `replay`, `sweep`, `shrink`, `explore`, and `fuzz`.
+- `DATABASE_URL` — fallback for `--upstream` on `doctor`, `proxy`, `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz`.
 - `PGSIM_PROXY_ADDR` — bound TCP address (`host:port` or `[ipv6]:port`) of the PostgreSQL proxy listener.
 - `PGSIM_PROXY_URL` — upstream URL rewritten to route through `PGSIM_PROXY_ADDR` (contains credentials verbatim for connecting to PostgreSQL).
 - `PGSIM_RPC_ADDR` — bound TCP address of the NDJSON Control RPC listener.
@@ -67,4 +67,6 @@ Non-streaming commands emit JSON only (pretty on TTY, compact when piped; overri
 - Errors emit `{ "schema_version": 1, "command": "...", "outcome": "error", "error": { "code": "...", "message": "..." } }`.
 - Streaming commands (`proxy`, and `replay` without `-- <cmd>`) emit NDJSON lines with `schema_version: 1` and `"event": "ready"|"completed"|"error"`.
 - One-shot `pgsim replay <trace> -- <cmd>` runs the harness once against an ephemeral proxy (`127.0.0.1:0`) with `PGSIM_PHASE=replay` and `PGSIM_WORKERS` set from the recorded trace (when non-empty), emitting a standard non-streaming JSON envelope (`outcome: "passed"` exit `0`, `outcome: "failed"` exit `1`, divergence/runtime error envelope exit `3`).
-- `--setup-sql` executes once directly on the upstream control connection before `--reset-sql` and before listeners start (on `proxy`, sidecar/one-shot `replay`, `sweep`, `shrink`, `explore`, and `fuzz`). `--reset-sql` runs before every iteration (or before listeners start in sidecar mode).
+- `pgsim verify <trace_dir> -- <cmd>` loads and validates every regular `*.trace` file in deterministic filename order up front (exit `2` on missing/non-dir/empty dir or malformed `.trace` input), runs `--setup-sql` once before iterating traces and `--reset-sql` before each trace, and emits a standard non-streaming JSON envelope (`outcome: "passed"` exit `0`, invariant failure exit `1`, strict divergence or runtime error exit `3`).
+- `pgsim inspect` supports `--timeline` (plain-text timeline) and `--markdown` (redacted Markdown summary table + fenced timeline preview), emitting plain text on success and JSON v1 error envelopes on error.
+- `--setup-sql` executes once directly on the upstream control connection before `--reset-sql` and before listeners start (on `proxy`, sidecar/one-shot `replay`, `verify`, `sweep`, `shrink`, `explore`, and `fuzz`). `--reset-sql` runs before every iteration (or before listeners start in sidecar mode).

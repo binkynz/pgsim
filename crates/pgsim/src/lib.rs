@@ -47,6 +47,7 @@ pub mod prelude;
 pub mod scenario;
 pub mod shrink;
 pub mod sim;
+pub mod suite;
 pub mod sweep;
 #[cfg(test)]
 mod test_support;

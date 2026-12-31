@@ -1,0 +1,255 @@
+name: Verify pgsim traces
+description: Replay a directory of redacted .trace v1 files via `pgsim verify` and post Markdown summaries for failing traces to GITHUB_STEP_SUMMARY.
+
+inputs:
+  trace-dir:
+    description: Directory containing `.trace` v1 files to replay in deterministic filename order.
+    required: true
+  command:
+    description: Harness command executed after `--` (shell-tokenized without `eval`).
+    required: true
+  upstream:
+    description: Upstream PostgreSQL connection URL (falls back to `DATABASE_URL` when omitted).
+    required: false
+    default: ""
+  setup-sql:
+    description: Optional SQL executed once before iterating traces.
+    required: false
+    default: ""
+  reset-sql:
+    description: Optional SQL executed before each trace replay.
+    required: false
+    default: ""
+  divergence:
+    description: Replay divergence mode (`strict` or `fallback`).
+    required: false
+    default: "strict"
+  fault-policy:
+    description: Fault gating policy (`strict` or `permissive`).
+    required: false
+    default: "strict"
+  fail-fast:
+    description: Stop after the first failing, diverged, or errored trace (`true` or `false`).
+    required: false
+    default: "false"
+  pgsim-bin:
+    description: Path or name of the `pgsim` CLI binary.
+    required: false
+    default: "pgsim"
+
+outputs:
+  exit-code:
+    description: Exit code returned by `pgsim verify`.
+    value: ${{ steps.verify.outputs.exit-code }}
+  report-path:
+    description: Path to the JSON output envelope written by `pgsim verify`.
+    value: ${{ steps.verify.outputs.report-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run pgsim verify
+      id: verify
+      shell: bash
+      env:
+        PGSIM_BIN: ${{ inputs.pgsim-bin }}
+        INPUT_TRACE_DIR: ${{ inputs.trace-dir }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_UPSTREAM: ${{ inputs.upstream }}
+        INPUT_SETUP_SQL: ${{ inputs.setup-sql }}
+        INPUT_RESET_SQL: ${{ inputs.reset-sql }}
+        INPUT_DIVERGENCE: ${{ inputs.divergence }}
+        INPUT_FAULT_POLICY: ${{ inputs.fault-policy }}
+        INPUT_FAIL_FAST: ${{ inputs.fail-fast }}
+      run: |
+        set -euo pipefail
+
+        report_path="$(mktemp -t pgsim-verify-report.XXXXXX.json)"
+        echo "report-path=${report_path}" >> "${GITHUB_OUTPUT}"
+
+        args=(verify "${INPUT_TRACE_DIR}" --divergence "${INPUT_DIVERGENCE}" --fault-policy "${INPUT_FAULT_POLICY}")
+
+        if [ -n "${INPUT_UPSTREAM}" ]; then
+          args+=(--upstream "${INPUT_UPSTREAM}")
+        fi
+
+        if [ -n "${INPUT_SETUP_SQL}" ]; then
+          args+=(--setup-sql "${INPUT_SETUP_SQL}")
+        fi
+
+        if [ -n "${INPUT_RESET_SQL}" ]; then
+          args+=(--reset-sql "${INPUT_RESET_SQL}")
+        fi
+
+        case "${INPUT_FAIL_FAST}" in
+          true)
+            args+=(--fail-fast)
+            ;;
+          false|"")
+            ;;
+          *)
+            echo "fail-fast input must be 'true' or 'false' (got '${INPUT_FAIL_FAST}')" >&2
+            echo "exit-code=2" >> "${GITHUB_OUTPUT}"
+            exit 2
+            ;;
+        esac
+
+        cmd_file="$(mktemp -t pgsim-verify-cmd.XXXXXX)"
+        trap 'rm -f "${cmd_file}"' EXIT
+
+        if ! python3 - "${cmd_file}" <<'PY'
+        import os
+        import shlex
+        import sys
+
+        out_path = sys.argv[1]
+        raw = os.environ["INPUT_COMMAND"]
+        try:
+            parts = shlex.split(raw)
+        except ValueError as exc:
+            print(f"invalid command input: {exc}", file=sys.stderr)
+            sys.exit(2)
+
+        with open(out_path, "wb") as fh:
+            fh.write(b"\0".join(s.encode("utf-8") for s in parts))
+        PY
+        then
+          echo "exit-code=2" >> "${GITHUB_OUTPUT}"
+          exit 2
+        fi
+
+        mapfile -d '' -t cmd_parts < "${cmd_file}"
+
+        if [ "${#cmd_parts[@]}" -eq 0 ]; then
+          echo "command input must not be empty" >&2
+          echo "exit-code=2" >> "${GITHUB_OUTPUT}"
+          exit 2
+        fi
+
+        args+=(-- "${cmd_parts[@]}")
+
+        set +e
+        "${PGSIM_BIN}" "${args[@]}" > "${report_path}"
+        verify_exit=$?
+        set -e
+
+        echo "exit-code=${verify_exit}" >> "${GITHUB_OUTPUT}"
+
+        if [ "${verify_exit}" -ne 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          set +e
+          REPORT_PATH="${report_path}" VERIFY_EXIT="${verify_exit}" python3 - <<'PY'
+        import html
+        import json
+        import os
+        import subprocess
+        import sys
+
+        INSPECT_TIMEOUT_SECONDS = 30
+        FAILING_STATUSES = {"failed", "diverged", "error"}
+
+        def esc_inline(value):
+            text = str(value).replace("\r", " ").replace("\n", " ").replace("`", "\\`")
+            return html.escape(text, quote=False)
+
+        def is_within_dir(candidate_path, root_dir):
+            try:
+                root_real = os.path.realpath(root_dir)
+                candidate_real = os.path.realpath(candidate_path)
+                return os.path.commonpath([root_real, candidate_real]) == root_real
+            except ValueError:
+                return False
+
+        summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+        report_path = os.environ["REPORT_PATH"]
+        verify_exit = os.environ["VERIFY_EXIT"]
+        pgsim_bin = os.environ["PGSIM_BIN"]
+        trace_dir = os.environ["INPUT_TRACE_DIR"]
+
+        with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write(f"## pgsim verify failed (exit `{esc_inline(verify_exit)}`)\n\n")
+            try:
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, json.JSONDecodeError) as exc:
+                summary.write(f"Failed to parse verification report: `{esc_inline(exc)}`\n")
+                sys.exit(0)
+
+            if doc.get("outcome") == "error":
+                err = doc.get("error") or {}
+                code = esc_inline(err.get("code", "unknown"))
+                message = esc_inline(err.get("message", ""))
+                summary.write(f"- Error code: `{code}`\n- Message: {message}\n")
+                sys.exit(0)
+
+            data = doc.get("data") or {}
+            results = data.get("results") or []
+            failing = []
+            for item in results:
+                status_val = item.get("status")
+                if status_val in FAILING_STATUSES:
+                    failing.append(item)
+                elif status_val != "passed":
+                    name_warn = esc_inline(item.get("name", "<unknown>"))
+                    print(
+                        f"::warning::Unexpected trace status {status_val!r} for {name_warn}",
+                        file=sys.stderr,
+                    )
+
+            summary.write(
+                f"Replayed `{esc_inline(data.get('traces_replayed', 0))}` trace(s): "
+                f"`{esc_inline(data.get('passed_count', 0))}` passed, "
+                f"`{esc_inline(data.get('failed_count', 0))}` failed.\n\n"
+            )
+
+            for item in failing:
+                name = esc_inline(item.get("name", "<unknown>"))
+                raw_path = item.get("path", "")
+                path = esc_inline(raw_path)
+                status = esc_inline(item.get("status", "failed"))
+                reason = item.get("reason")
+                summary.write(f"**`{name}`** (`{status}`)")
+                if reason:
+                    summary.write(f": {esc_inline(reason)}")
+                summary.write("\n\n")
+
+                if not raw_path or not os.path.isfile(raw_path):
+                    continue
+
+                if not is_within_dir(raw_path, trace_dir):
+                    summary.write(
+                        f"_Skipped markdown summary for `{path}` (outside configured trace-dir)._\n\n"
+                    )
+                    continue
+
+                try:
+                    proc = subprocess.run(
+                        [pgsim_bin, "inspect", "--markdown", raw_path],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=INSPECT_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    summary.write(
+                        f"_Timed out rendering markdown summary for `{path}` "
+                        f"after {INSPECT_TIMEOUT_SECONDS}s._\n\n"
+                    )
+                    continue
+
+                if proc.returncode == 0:
+                    summary.write(proc.stdout)
+                    summary.write("\n")
+                else:
+                    summary.write(
+                        f"_Failed to render markdown summary for `{path}` "
+                        f"(exit `{proc.returncode}`)._\n\n"
+                    )
+        PY
+          summary_exit=$?
+          set -e
+          if [ "${summary_exit}" -ne 0 ]; then
+            echo "::warning::Failed to write pgsim verify step summary (exit ${summary_exit}); preserving verify exit code ${verify_exit}." >&2
+          fi
+        fi
+
+        exit "${verify_exit}"

@@ -1,8 +1,8 @@
 //! Top-level error types for `pgsim` simulation, worker callbacks, and shrinking runs.
 
-use std::num::TryFromIntError;
+use std::{num::TryFromIntError, path::PathBuf};
 
-use pgsim_core::{error as core_error, ids};
+use pgsim_core::{choice, error as core_error, ids};
 use thiserror::Error;
 
 /// Convenience boxed thread-safe error alias for simulation callbacks and examples.
@@ -74,6 +74,51 @@ impl From<&str> for WorkerError {
     }
 }
 
+/// Focused error returned when loading a trace suite directory or one of its `.trace` files.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TraceSuiteLoadError {
+    /// Reading or iterating the trace directory failed.
+    #[error("failed to read trace directory `{}`: {source}", path.display())]
+    DirIo {
+        /// Path of the directory that could not be read.
+        path: PathBuf,
+        /// Underlying operating system I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The trace directory contained no regular `.trace` files.
+    #[error("trace suite directory `{}` contains no `.trace` files", dir.display())]
+    EmptyDir {
+        /// Directory path inspected for `.trace` files.
+        dir: PathBuf,
+    },
+    /// A `.trace` directory entry had a filename that is not valid UTF-8.
+    #[error("trace file `{}` has a non-UTF-8 filename", path.display())]
+    NonUtf8FileName {
+        /// Path of the `.trace` file whose filename could not be decoded as UTF-8.
+        path: PathBuf,
+    },
+    /// Reading an individual `.trace` file failed.
+    #[error("failed to read trace file `{}`: {source}", path.display())]
+    FileIo {
+        /// Path of the `.trace` file that could not be read.
+        path: PathBuf,
+        /// Underlying operating system I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Decoding or validating an individual `.trace` file failed.
+    #[error("invalid trace file `{}`: {source}", path.display())]
+    InvalidTrace {
+        /// Path of the malformed `.trace` file.
+        path: PathBuf,
+        /// Underlying core codec or validation error.
+        #[source]
+        source: core_error::CoreError,
+    },
+}
+
 /// Top-level error returned by `pgsim` simulation runs.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -123,37 +168,80 @@ pub enum SimError {
     /// An invariant check closure returned an application error (`BoxError`).
     #[error("invariant check failed: {0}")]
     Check(#[source] BoxError),
+    /// A trace suite was constructed with no `.trace` entries.
+    #[error("trace suite contains no `.trace` files")]
+    EmptyTraceSuite,
+    /// A trace suite entry failed `name` or `path` validation.
+    #[error("invalid trace suite entry `{field}`: {reason}")]
+    InvalidTraceSuiteEntry {
+        /// Name of the invalid entry field (`name` or `path`).
+        field: &'static str,
+        /// Reason validation failed.
+        reason: &'static str,
+    },
+    /// Reading or parsing a trace suite directory or `.trace` file failed.
+    #[error(transparent)]
+    TraceLoadFailed(#[from] TraceSuiteLoadError),
     /// Local trace file I/O failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
 impl SimError {
+    /// Returns `Some(expected)` when this error represents a schedule-divergence condition
+    /// regardless of whether it originated from `ScenarioExplore`, `SimBuilder`, or
+    /// `Scenario::replay`.
+    #[must_use]
+    pub const fn schedule_diverged_expected(&self) -> Option<Option<ids::WorkerId>> {
+        match self {
+            Self::ScheduleDiverged { expected }
+            | Self::Core(core_error::CoreError::ScheduleDiverged { expected })
+            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
+                core_error::CoreError::ScheduleDiverged { expected },
+            )) => Some(*expected),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(index)` when this error represents a choice-oracle divergence condition
+    /// regardless of whether it originated from `ScenarioExplore`, `SimBuilder`, or
+    /// `Scenario::replay`.
+    #[must_use]
+    pub const fn choice_diverged_index(&self) -> Option<choice::ChoiceIndex> {
+        match self {
+            Self::Core(core_error::CoreError::ChoiceDiverged { index })
+            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
+                core_error::CoreError::ChoiceDiverged { index },
+            )) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(worker)` when this error reports a trace or operation referencing an
+    /// unregistered worker regardless of whether it originated from `pgsim-core` or `pgsim-proxy`.
+    #[must_use]
+    pub const fn unknown_worker_id(&self) -> Option<ids::WorkerId> {
+        match self {
+            Self::Core(core_error::CoreError::UnknownWorker(worker))
+            | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
+                core_error::CoreError::UnknownWorker(worker),
+            )) => Some(*worker),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if this error represents a schedule-divergence condition regardless of
     /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay`.
     #[must_use]
     pub const fn is_schedule_diverged(&self) -> bool {
-        matches!(
-            self,
-            Self::ScheduleDiverged { .. }
-                | Self::Core(core_error::CoreError::ScheduleDiverged { .. })
-                | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
-                    core_error::CoreError::ScheduleDiverged { .. }
-                ))
-        )
+        self.schedule_diverged_expected().is_some()
     }
 
     /// Returns `true` if this error represents a choice-oracle divergence condition regardless of
     /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay`.
     #[must_use]
     pub const fn is_choice_diverged(&self) -> bool {
-        matches!(
-            self,
-            Self::Core(core_error::CoreError::ChoiceDiverged { .. })
-                | Self::Proxy(pgsim_proxy::error::ProxyError::Core(
-                    core_error::CoreError::ChoiceDiverged { .. }
-                ))
-        )
+        self.choice_diverged_index().is_some()
     }
 }
 

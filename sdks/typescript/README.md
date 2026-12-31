@@ -80,6 +80,26 @@ if (!exp.ok) {
 
 Use `ProxySidecar.replay(...)` when you want a managed streaming sidecar instead of the one-shot `replay(...)` runner. `sweep(...)` and `fuzz(...)` follow the same pattern and also accept `autoShrink: true` and `setupSql`.
 
+## Trace Suite Verification (`@pgsim/sdk/test`)
+
+Replay a directory of `.trace` v1 files in deterministic filename order using `verify(...)` or the framework-agnostic test helpers (`node:test`, Vitest, Jest):
+
+```ts
+import { assertTracesPass, replayTraces } from "@pgsim/sdk/test";
+
+const result = await replayTraces("./traces", ["node", "harness.js"], {
+  upstream: process.env.DATABASE_URL!,
+  resetSql: "TRUNCATE accounts;",
+  divergence: "strict",
+  failFast: true,
+});
+
+await assertTracesPass("./traces", ["node", "harness.js"], {
+  upstream: process.env.DATABASE_URL!,
+  resetSql: "TRUNCATE accounts;",
+});
+```
+
 ## Harness (`pgsim sweep/shrink/explore/fuzz/replay`)
 
 `Harness.fromEnv()` parses `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before launching handlers concurrently, guarantees `done()`, and implements `Symbol.asyncDispose`:
@@ -99,7 +119,8 @@ const results = await harness.run(
 
 ## Package Exports
 
-- **Root (`@pgsim/sdk`)**: `Harness`, `Worker`, `ProxySidecar`, `ControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `replay`, `resolveBinary`, `DEFAULT_CLI_TIMEOUT_MS`, errors (`ParseError`, `ControlRpcError`, `SidecarError`), and option/result/DTO types (`ExploreOptions`, `ExploreResult`, `SweepOptions`, `SweepResult`, `FuzzOptions`, `FuzzResult`, `ShrinkOptions`, `ShrinkResult`, `ReplayOptions`, `ReplayOutcome`, `ReplayPassedResult`, `ReplayFailedResult`, `ReplayResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `FaultKind`, `SiteKind`, `IsolationLevel`, `FaultPolicy`, `SamplingStrategy`, `ExploreDivergence`, `ReplayDivergence`, `ProxySidecarOptions`, `ReplaySidecarOptions`, `HarnessOptions`, `WorkerHandler`).
+- **Root (`@pgsim/sdk`)**: `Harness`, `Worker`, `ProxySidecar`, `ControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `replay`, `verify`, `resolveBinary`, `DEFAULT_CLI_TIMEOUT_MS`, errors (`ParseError`, `ControlRpcError`, `SidecarError`), and option/result/DTO types (`ExploreOptions`, `ExploreResult`, `SweepOptions`, `SweepResult`, `FuzzOptions`, `FuzzResult`, `ShrinkOptions`, `ShrinkResult`, `ReplayOptions`, `ReplayOutcome`, `ReplayPassedResult`, `ReplayFailedResult`, `ReplayResult`, `VerifyOptions`, `VerifyOutcome`, `VerifyTraceStatus`, `VerifyEntryResult`, `VerifyPassedResult`, `VerifyFailedResult`, `VerifyResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `FaultKind`, `SiteKind`, `IsolationLevel`, `FaultPolicy`, `SamplingStrategy`, `ExploreDivergence`, `ReplayDivergence`, `ProxySidecarOptions`, `ReplaySidecarOptions`, `HarnessOptions`, `WorkerHandler`).
+- **Test helpers (`@pgsim/sdk/test`)**: `replayTraces`, `assertTracesPass`, and verify option/result types (zero test-framework imports).
 - **Low-level (`@pgsim/sdk/protocol`)**: `LineFrameDecoder`, `encodeRpcRequestLine`, `parseRpcRequest`, `parseRpcResponse`, `parseSidecarEvent`, `buildSidecarArgs`, `CLI_SCHEMA_VERSION`, `PROTOCOL_VERSION`, `SDK_VERSION`, and all CLI/value parsers (`parseWorkerId`, `parsePostgresEndpoint`, `parseHostPort`, `parseActiveWorkers`, `parseHarnessEnv`, etc.).
 
 All runners decode the v1 nested JSON envelope (`{ schema_version, command, outcome, duration_ms, data }`), normalized fields (`coverage_features`, `site_index`, `domain_len`), and `outcome` as the single source of truth.

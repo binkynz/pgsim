@@ -11,6 +11,7 @@ import type {
   SiteKind,
   SqlFingerprint,
   StepIndex,
+  VerifyTraceStatus,
   WorkerId,
 } from "./types.ts";
 
@@ -24,6 +25,7 @@ export type {
   SamplingStrategy,
   SiteKind,
   SqlFingerprint,
+  VerifyTraceStatus,
 } from "./types.ts";
 
 export interface ScheduledFault {
@@ -73,6 +75,7 @@ export type SweepOutcome = "all_passed" | "baseline_failed" | "failure_found";
 export type FuzzOutcome = "all_passed" | "failure_found";
 export type ShrinkOutcome = "reproduced" | "not_reproduced";
 export type ReplayOutcome = "passed" | "failed";
+export type VerifyOutcome = "passed" | "failed";
 
 export type ShrunkSummary =
   | {
@@ -91,7 +94,7 @@ export type ShrunkSummary =
       readonly evaluations: number;
     };
 
-export type RunnerCommand = "explore" | "sweep" | "fuzz" | "shrink" | "replay";
+export type RunnerCommand = "explore" | "sweep" | "fuzz" | "shrink" | "replay" | "verify";
 
 export interface CommonRunnerOptions {
   readonly upstream: PostgresEndpoint | string;
@@ -311,3 +314,84 @@ export interface ReplayFailedResult extends ReplayResultBase {
  * Discriminated union result parsed from one-shot `pgsim replay <trace> -- <cmd>`.
  */
 export type ReplayResult = ReplayPassedResult | ReplayFailedResult;
+
+/**
+ * Options for invoking `pgsim verify <trace_dir> -- <cmd>`.
+ *
+ * `upstream` may be omitted to rely on the CLI's `DATABASE_URL` environment variable fallback.
+ */
+export interface VerifyOptions extends Omit<CommonRunnerOptions, "upstream" | "traceOut"> {
+  readonly upstream?: PostgresEndpoint | string;
+  readonly divergence?: ReplayDivergence;
+  readonly faultPolicy?: FaultPolicy;
+  readonly failFast?: boolean;
+}
+
+interface VerifyEntryResultBase {
+  readonly name: string;
+  readonly path: string;
+  readonly durationMs: number;
+  readonly observedSiteCount: number;
+  readonly faultsFired: readonly ScheduledFault[];
+  readonly deadlocks: readonly (readonly WorkerId[])[];
+  readonly choices: readonly ChoiceDecision[];
+  readonly coverageFeatures: number;
+}
+
+/**
+ * Passing per-trace replay result reported by `pgsim verify`.
+ */
+export interface VerifyPassedEntryResult extends VerifyEntryResultBase {
+  readonly status: "passed";
+}
+
+/**
+ * Failing, diverged, or errored per-trace replay result reported by `pgsim verify`.
+ */
+export interface VerifyFailedEntryResult extends VerifyEntryResultBase {
+  readonly status: "failed" | "diverged" | "error";
+  readonly reason: string;
+  readonly harnessStdoutTail?: string;
+  readonly harnessStderrTail?: string;
+  readonly harnessExitCode?: number;
+}
+
+/**
+ * Discriminated union per-trace replay result reported by `pgsim verify`.
+ */
+export type VerifyEntryResult = VerifyPassedEntryResult | VerifyFailedEntryResult;
+
+interface VerifyResultBase {
+  readonly durationMs: number;
+  readonly tracesReplayed: number;
+  readonly passedCount: number;
+  readonly stderr: string;
+  readonly raw: JsonObject;
+}
+
+/**
+ * Passing result parsed from `pgsim verify <trace_dir> -- <cmd>`.
+ */
+export interface VerifyPassedResult extends VerifyResultBase {
+  readonly ok: true;
+  readonly outcome: "passed";
+  readonly exitCode: 0;
+  readonly failedCount: 0;
+  readonly results: readonly VerifyPassedEntryResult[];
+}
+
+/**
+ * Failing result parsed from `pgsim verify <trace_dir> -- <cmd>`.
+ */
+export interface VerifyFailedResult extends VerifyResultBase {
+  readonly ok: false;
+  readonly outcome: "failed";
+  readonly exitCode: 1 | 3;
+  readonly failedCount: number;
+  readonly results: readonly VerifyEntryResult[];
+}
+
+/**
+ * Discriminated union result parsed from `pgsim verify <trace_dir> -- <cmd>`.
+ */
+export type VerifyResult = VerifyPassedResult | VerifyFailedResult;

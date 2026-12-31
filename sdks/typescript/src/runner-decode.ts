@@ -3,6 +3,7 @@ import {
   CANONICAL_DECIMAL_KEY,
   freezeJsonObject,
   hasOnlyKeys,
+  isI32Integer,
   isNonNegativeSafeInteger,
   isPlainObject,
   isPositiveSafeInteger,
@@ -27,6 +28,10 @@ import type {
   SweepOutcome,
   SweepResult,
   TriggeredFault,
+  VerifyEntryResult,
+  VerifyOutcome,
+  VerifyPassedEntryResult,
+  VerifyResult,
 } from "./runner-types.ts";
 import {
   parseChoiceDomain,
@@ -35,6 +40,7 @@ import {
   parseSiteKind,
   parseSqlFingerprint,
   parseStepIndex,
+  parseVerifyTraceStatus,
   parseWorkerId,
 } from "./types.ts";
 import type { ChoiceDomain, StepIndex, WorkerId } from "./types.ts";
@@ -237,22 +243,23 @@ function parseWorkerIdArray(
 
 function parseDeadlocks(
   value: unknown,
+  field: string,
   command: RunnerCommand,
   exec: ExecResult,
 ): readonly (readonly WorkerId[])[] {
   if (!Array.isArray(value)) {
-    throw protocolError(command, "deadlocks must be an array", exec);
+    throw protocolError(command, `${field} must be an array`, exec);
   }
 
   const cycles: WorkerId[][] = [];
   for (let i = 0; i < value.length; i += 1) {
     const cycle = value[i];
     if (!Array.isArray(cycle) || cycle.length === 0) {
-      throw protocolError(command, `deadlocks[${i}] must be a non-empty array`, exec);
+      throw protocolError(command, `${field}[${i}] must be a non-empty array`, exec);
     }
     cycles.push(
       cycle.map((entry, j) =>
-        parseWorkerIdField(entry, `deadlocks[${i}][${j}]`, command, exec),
+        parseWorkerIdField(entry, `${field}[${i}][${j}]`, command, exec),
       ),
     );
   }
@@ -578,15 +585,24 @@ function parseEvolutionInput(
   });
 }
 
+function formatFieldPath(field: string, prefix?: string): string {
+  return prefix !== undefined ? `${prefix}.${field}` : field;
+}
+
 function requireNonNegativeInt(
   obj: Record<string, unknown>,
   field: string,
   command: RunnerCommand,
   exec: ExecResult,
+  prefix?: string,
 ): number {
   const val = obj[field];
   if (!isNonNegativeSafeInteger(val)) {
-    throw protocolError(command, `${field} must be a non-negative safe integer`, exec);
+    throw protocolError(
+      command,
+      `${formatFieldPath(field, prefix)} must be a non-negative safe integer`,
+      exec,
+    );
   }
 
   return val === 0 ? 0 : val;
@@ -597,30 +613,40 @@ function optionalNonNegativeInt(
   field: string,
   command: RunnerCommand,
   exec: ExecResult,
+  prefix?: string,
 ): number | undefined {
   const val = obj[field];
   if (val === undefined) {
     return undefined;
   }
   if (!isNonNegativeSafeInteger(val)) {
-    throw protocolError(command, `${field} must be a non-negative safe integer`, exec);
+    throw protocolError(
+      command,
+      `${formatFieldPath(field, prefix)} must be a non-negative safe integer`,
+      exec,
+    );
   }
 
   return val === 0 ? 0 : val;
 }
 
-function optionalSafeInt(
+function optionalI32Int(
   obj: Record<string, unknown>,
   field: string,
   command: RunnerCommand,
   exec: ExecResult,
+  prefix?: string,
 ): number | undefined {
   const val = obj[field];
   if (val === undefined) {
     return undefined;
   }
-  if (typeof val !== "number" || !Number.isSafeInteger(val)) {
-    throw protocolError(command, `${field} must be a safe integer`, exec);
+  if (!isI32Integer(val)) {
+    throw protocolError(
+      command,
+      `${formatFieldPath(field, prefix)} must be a signed 32-bit integer`,
+      exec,
+    );
   }
 
   return val === 0 ? 0 : val;
@@ -631,22 +657,43 @@ function optionalString(
   field: string,
   command: RunnerCommand,
   exec: ExecResult,
+  prefix?: string,
 ): string | undefined {
   const val = obj[field];
   if (val === undefined) {
     return undefined;
   }
   if (typeof val !== "string") {
-    throw protocolError(command, `${field} must be a string`, exec);
+    throw protocolError(command, `${formatFieldPath(field, prefix)} must be a string`, exec);
   }
 
   return val;
 }
 
-interface DataExtras {
+interface HarnessDiagnostics {
   readonly harnessStdoutTail?: string;
   readonly harnessStderrTail?: string;
   readonly harnessExitCode?: number;
+}
+
+function parseHarnessDiagnostics(
+  obj: Record<string, unknown>,
+  fieldPrefix: string | undefined,
+  command: RunnerCommand,
+  exec: ExecResult,
+): HarnessDiagnostics {
+  const harnessStdoutTail = optionalString(obj, "harness_stdout_tail", command, exec, fieldPrefix);
+  const harnessStderrTail = optionalString(obj, "harness_stderr_tail", command, exec, fieldPrefix);
+  const harnessExitCode = optionalI32Int(obj, "harness_exit_code", command, exec, fieldPrefix);
+
+  return {
+    ...(harnessStdoutTail !== undefined ? { harnessStdoutTail } : {}),
+    ...(harnessStderrTail !== undefined ? { harnessStderrTail } : {}),
+    ...(harnessExitCode !== undefined ? { harnessExitCode } : {}),
+  };
+}
+
+interface DataExtras extends HarnessDiagnostics {
   readonly nextCommands?: NextCommands;
   readonly shrunk?: ShrunkSummary;
 }
@@ -656,9 +703,7 @@ function parseDataExtras(
   command: RunnerCommand,
   exec: ExecResult,
 ): DataExtras {
-  const harnessStdoutTail = optionalString(data, "harness_stdout_tail", command, exec);
-  const harnessStderrTail = optionalString(data, "harness_stderr_tail", command, exec);
-  const harnessExitCode = optionalSafeInt(data, "harness_exit_code", command, exec);
+  const diagnostics = parseHarnessDiagnostics(data, undefined, command, exec);
   const nextCommands =
     data.next_commands !== undefined
       ? parseNextCommands(data.next_commands, "next_commands", command, exec)
@@ -667,9 +712,7 @@ function parseDataExtras(
     data.shrunk !== undefined ? parseShrunkSummary(data.shrunk, command, exec) : undefined;
 
   return {
-    ...(harnessStdoutTail !== undefined ? { harnessStdoutTail } : {}),
-    ...(harnessStderrTail !== undefined ? { harnessStderrTail } : {}),
-    ...(harnessExitCode !== undefined ? { harnessExitCode } : {}),
+    ...diagnostics,
     ...(nextCommands !== undefined ? { nextCommands } : {}),
     ...(shrunk !== undefined ? { shrunk } : {}),
   };
@@ -728,7 +771,7 @@ export function parseExploreResult(exec: ExecResult): ExploreResult {
     choices: parseChoiceDecisionArray(data.choices, "choices", "explore", exec),
     ...(traceOut !== undefined ? { traceOut } : {}),
     observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "explore", exec),
-    deadlocks: parseDeadlocks(data.deadlocks, "explore", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "deadlocks", "explore", exec),
     coverageFeatures: requireNonNegativeInt(data, "coverage_features", "explore", exec),
     ...extras,
     stderr: exec.stderr,
@@ -766,7 +809,7 @@ export function parseSweepResult(exec: ExecResult): SweepResult {
     ...(traceOut !== undefined ? { traceOut } : {}),
     observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "sweep", exec),
     faultsFired: parseScheduledFaultArray(data.faults_fired, "faults_fired", "sweep", exec),
-    deadlocks: parseDeadlocks(data.deadlocks, "sweep", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "deadlocks", "sweep", exec),
     coverageFeatures: requireNonNegativeInt(data, "coverage_features", "sweep", exec),
     ...extras,
     stderr: exec.stderr,
@@ -805,7 +848,7 @@ export function parseFuzzResult(exec: ExecResult): FuzzResult {
     ...(traceOut !== undefined ? { traceOut } : {}),
     observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "fuzz", exec),
     faultsFired: parseScheduledFaultArray(data.faults_fired, "faults_fired", "fuzz", exec),
-    deadlocks: parseDeadlocks(data.deadlocks, "fuzz", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "deadlocks", "fuzz", exec),
     choices: parseChoiceDecisionArray(data.choices, "choices", "fuzz", exec),
     ...extras,
     stderr: exec.stderr,
@@ -874,7 +917,7 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
 
   const observedSiteCount = requireNonNegativeInt(data, "observed_site_count", "replay", exec);
   const faultsFired = parseScheduledFaultArray(data.faults_fired, "faults_fired", "replay", exec);
-  const deadlocks = parseDeadlocks(data.deadlocks, "replay", exec);
+  const deadlocks = parseDeadlocks(data.deadlocks, "deadlocks", "replay", exec);
   const choices = parseChoiceDecisionArray(data.choices, "choices", "replay", exec);
   const coverageFeatures = requireNonNegativeInt(data, "coverage_features", "replay", exec);
   const raw = freezeRawEnvelope(envelope, "replay", exec);
@@ -900,9 +943,7 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
     throw protocolError("replay", "reason must be a string", exec);
   }
   const traceOut = optionalString(data, "trace_out", "replay", exec);
-  const harnessStdoutTail = optionalString(data, "harness_stdout_tail", "replay", exec);
-  const harnessStderrTail = optionalString(data, "harness_stderr_tail", "replay", exec);
-  const harnessExitCode = optionalSafeInt(data, "harness_exit_code", "replay", exec);
+  const diagnostics = parseHarnessDiagnostics(data, undefined, "replay", exec);
   const nextCommands =
     data.next_commands !== undefined
       ? parseNextCommands(data.next_commands, "next_commands", "replay", exec)
@@ -920,10 +961,280 @@ export function parseReplayResult(exec: ExecResult): ReplayResult {
     choices,
     coverageFeatures,
     ...(traceOut !== undefined ? { traceOut } : {}),
-    ...(harnessStdoutTail !== undefined ? { harnessStdoutTail } : {}),
-    ...(harnessStderrTail !== undefined ? { harnessStderrTail } : {}),
-    ...(harnessExitCode !== undefined ? { harnessExitCode } : {}),
+    ...diagnostics,
     ...(nextCommands !== undefined ? { nextCommands } : {}),
+    stderr: exec.stderr,
+    raw,
+  };
+}
+
+const VERIFY_ENTRY_KEYS = new Set([
+  "name",
+  "path",
+  "status",
+  "duration_ms",
+  "reason",
+  "observed_site_count",
+  "faults_fired",
+  "deadlocks",
+  "choices",
+  "coverage_features",
+  "harness_stdout_tail",
+  "harness_stderr_tail",
+  "harness_exit_code",
+]);
+
+const VERIFY_FAILED_ONLY_KEYS = [
+  "reason",
+  "harness_stdout_tail",
+  "harness_stderr_tail",
+  "harness_exit_code",
+] as const;
+
+function parseVerifyEntryResult(
+  value: unknown,
+  field: string,
+  exec: ExecResult,
+): VerifyEntryResult {
+  if (!isPlainObject(value)) {
+    throw protocolError("verify", `${field} must be an object`, exec);
+  }
+  assertNoUnknownKey(value, VERIFY_ENTRY_KEYS, field, "verify", exec);
+
+  if (typeof value.name !== "string" || value.name.trim().length === 0) {
+    throw protocolError("verify", `${field}.name must be a non-empty string`, exec);
+  }
+  if (typeof value.path !== "string" || value.path.trim().length === 0) {
+    throw protocolError("verify", `${field}.path must be a non-empty string`, exec);
+  }
+
+  const status = wrapParseField(
+    () => parseVerifyTraceStatus(value.status, `${field}.status`),
+    "verify",
+    exec,
+    `${field}.status`,
+  );
+  const durationMs = requireNonNegativeInt(value, "duration_ms", "verify", exec, field);
+  const observedSiteCount = requireNonNegativeInt(
+    value,
+    "observed_site_count",
+    "verify",
+    exec,
+    field,
+  );
+  const faultsFired = parseScheduledFaultArray(
+    value.faults_fired,
+    `${field}.faults_fired`,
+    "verify",
+    exec,
+  );
+  const deadlocks = parseDeadlocks(value.deadlocks, `${field}.deadlocks`, "verify", exec);
+  const choices = parseChoiceDecisionArray(value.choices, `${field}.choices`, "verify", exec);
+  const coverageFeatures = requireNonNegativeInt(
+    value,
+    "coverage_features",
+    "verify",
+    exec,
+    field,
+  );
+
+  const base = {
+    name: value.name,
+    path: value.path,
+    durationMs,
+    observedSiteCount,
+    faultsFired,
+    deadlocks,
+    choices,
+    coverageFeatures,
+  };
+
+  if (status === "passed") {
+    for (const forbidden of VERIFY_FAILED_ONLY_KEYS) {
+      if (value[forbidden] !== undefined) {
+        throw protocolError("verify", `unexpected field '${forbidden}' on passed ${field}`, exec);
+      }
+    }
+
+    return {
+      ...base,
+      status: "passed",
+    };
+  }
+
+  const reason = value.reason;
+  if (typeof reason !== "string" || reason.trim().length === 0) {
+    throw protocolError("verify", `${field}.reason must be a non-empty string`, exec);
+  }
+  const diagnostics = parseHarnessDiagnostics(value, field, "verify", exec);
+
+  return {
+    ...base,
+    status,
+    reason,
+    ...diagnostics,
+  };
+}
+
+type ValidatedVerifySummary =
+  | {
+      readonly ok: true;
+      readonly outcome: "passed";
+      readonly exitCode: 0;
+      readonly failedCount: 0;
+      readonly results: readonly VerifyPassedEntryResult[];
+    }
+  | {
+      readonly ok: false;
+      readonly outcome: "failed";
+      readonly exitCode: 1 | 3;
+      readonly failedCount: number;
+      readonly results: readonly VerifyEntryResult[];
+    };
+
+function validateVerifyCountsAndExitCode(
+  outcome: VerifyOutcome,
+  tracesReplayed: number,
+  passedCount: number,
+  failedCount: number,
+  results: readonly VerifyEntryResult[],
+  exec: ExecResult,
+): ValidatedVerifySummary {
+  if (passedCount + failedCount !== tracesReplayed) {
+    throw protocolError(
+      "verify",
+      `passed_count (${passedCount}) + failed_count (${failedCount}) must equal traces_replayed (${tracesReplayed})`,
+      exec,
+    );
+  }
+  if (results.length !== tracesReplayed) {
+    throw protocolError(
+      "verify",
+      `results.length (${results.length}) must equal traces_replayed (${tracesReplayed})`,
+      exec,
+    );
+  }
+
+  const passedEntries: VerifyPassedEntryResult[] = [];
+  let runtimeOrDivergence = 0;
+  for (const entry of results) {
+    if (entry.status === "passed") {
+      passedEntries.push(entry);
+    } else if (entry.status === "diverged" || entry.status === "error") {
+      runtimeOrDivergence += 1;
+    }
+  }
+  const actualPassed = passedEntries.length;
+  const actualFailed = results.length - actualPassed;
+
+  if (actualPassed !== passedCount || actualFailed !== failedCount) {
+    throw protocolError(
+      "verify",
+      `counts mismatch results: passed_count=${passedCount} (actual ${actualPassed}), failed_count=${failedCount} (actual ${actualFailed})`,
+      exec,
+    );
+  }
+  if (outcome === "passed") {
+    if (failedCount !== 0) {
+      throw protocolError(
+        "verify",
+        `outcome 'passed' expects failed_count == 0, got ${failedCount}`,
+        exec,
+      );
+    }
+    if (exec.exitCode !== 0 || runtimeOrDivergence > 0) {
+      throw protocolError(
+        "verify",
+        `exit code ${exec.exitCode} contradicts outcome 'passed' (failed_count=${failedCount}, runtime_or_divergence=${runtimeOrDivergence})`,
+        exec,
+      );
+    }
+
+    return {
+      ok: true,
+      outcome: "passed",
+      exitCode: 0,
+      failedCount: 0,
+      results: passedEntries,
+    };
+  }
+
+  if (failedCount === 0) {
+    throw protocolError("verify", "outcome 'failed' expects failed_count > 0", exec);
+  }
+  if (exec.exitCode === 1) {
+    if (runtimeOrDivergence > 0) {
+      throw protocolError(
+        "verify",
+        `exit code 1 contradicts outcome 'failed' (failed_count=${failedCount}, runtime_or_divergence=${runtimeOrDivergence})`,
+        exec,
+      );
+    }
+
+    return {
+      ok: false,
+      outcome: "failed",
+      exitCode: 1,
+      failedCount,
+      results,
+    };
+  }
+  if (exec.exitCode === 3) {
+    if (runtimeOrDivergence === 0) {
+      throw protocolError(
+        "verify",
+        `exit code 3 contradicts outcome 'failed' (failed_count=${failedCount}, runtime_or_divergence=${runtimeOrDivergence})`,
+        exec,
+      );
+    }
+
+    return {
+      ok: false,
+      outcome: "failed",
+      exitCode: 3,
+      failedCount,
+      results,
+    };
+  }
+
+  throw protocolError(
+    "verify",
+    `unexpected exit code ${exec.exitCode} for outcome 'failed'`,
+    exec,
+  );
+}
+
+export function parseVerifyResult(exec: ExecResult): VerifyResult {
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "verify");
+  if (outcome !== "passed" && outcome !== "failed") {
+    throw protocolError("verify", `unexpected outcome '${outcome}'`, exec);
+  }
+
+  const tracesReplayed = requireNonNegativeInt(data, "traces_replayed", "verify", exec);
+  const passedCount = requireNonNegativeInt(data, "passed_count", "verify", exec);
+  const failedCount = requireNonNegativeInt(data, "failed_count", "verify", exec);
+  if (!Array.isArray(data.results)) {
+    throw protocolError("verify", "results must be an array", exec);
+  }
+
+  const results = data.results.map((item, idx) =>
+    parseVerifyEntryResult(item, `results[${idx}]`, exec),
+  );
+  const summary = validateVerifyCountsAndExitCode(
+    outcome,
+    tracesReplayed,
+    passedCount,
+    failedCount,
+    results,
+    exec,
+  );
+  const raw = freezeRawEnvelope(envelope, "verify", exec);
+
+  return {
+    ...summary,
+    durationMs,
+    tracesReplayed,
+    passedCount,
     stderr: exec.stderr,
     raw,
   };

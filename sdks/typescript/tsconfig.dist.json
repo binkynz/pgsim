@@ -9,5 +9,5 @@
     "types": [],
     "noEmit": true
   },
-  "files": ["dist/index.d.ts"]
+  "files": ["dist/index.d.ts", "dist/test-helpers.d.ts"]
 }

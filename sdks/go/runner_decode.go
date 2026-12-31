@@ -16,6 +16,7 @@ var (
 	shrunkReproducedKeys    = map[string]struct{}{"outcome": {}, "initial_size": {}, "final_size": {}, "evaluations": {}, "workers": {}, "faults": {}, "preemptions": {}, "choices": {}}
 	shrunkNotReproducedKeys = map[string]struct{}{"outcome": {}, "initial_size": {}, "evaluations": {}}
 	evolutionInputKeys      = map[string]struct{}{"seed": {}, "max_preemptions": {}, "yield_budget": {}, "faults": {}, "choice_prefix": {}, "preemption_overrides": {}}
+	verifyEntryKeys         = map[string]struct{}{"name": {}, "path": {}, "status": {}, "duration_ms": {}, "reason": {}, "observed_site_count": {}, "faults_fired": {}, "deadlocks": {}, "choices": {}, "coverage_features": {}, "harness_stdout_tail": {}, "harness_stderr_tail": {}, "harness_exit_code": {}}
 )
 
 func checkCLIEnvelope(subcommand string, stdout, stderr []byte, exitCode int) (map[string]json.RawMessage, []byte, string, uint64, error) {
@@ -164,7 +165,7 @@ func optMinInt(fields map[string]json.RawMessage, key, context string, minimum i
 	return &v, nil
 }
 
-func optInt(fields map[string]json.RawMessage, key, context string) (*int, error) {
+func optInt32(fields map[string]json.RawMessage, key, context string) (*int, error) {
 	raw, ok := fields[key]
 	if !ok {
 		return nil, nil
@@ -172,11 +173,12 @@ func optInt(fields map[string]json.RawMessage, key, context string) (*int, error
 	if isJSONNull(raw) {
 		return nil, fmt.Errorf("%s: field %q must not be null", context, key)
 	}
-	var v int
+	var v int32
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, fmt.Errorf("%s: field %q must be an integer", context, key)
+		return nil, fmt.Errorf("%s: field %q must be an int32 integer", context, key)
 	}
-	return &v, nil
+	out := int(v)
+	return &out, nil
 }
 
 func reqString(fields map[string]json.RawMessage, key, context string, nonEmpty bool) (string, error) {
@@ -190,6 +192,17 @@ func reqString(fields map[string]json.RawMessage, key, context string, nonEmpty 
 			return "", fmt.Errorf("%s: field %q must be a non-empty string", context, key)
 		}
 		return "", fmt.Errorf("%s: field %q must be a string", context, key)
+	}
+	return v, nil
+}
+
+func reqNonBlankString(fields map[string]json.RawMessage, key, context string) (string, error) {
+	v, err := reqString(fields, key, context, true)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(v) == "" {
+		return "", fmt.Errorf("%s: field %q must not be blank", context, key)
 	}
 	return v, nil
 }
@@ -628,16 +641,24 @@ func parseShrunkSummary(raw json.RawMessage, context string) (*ShrunkSummary, er
 	}, nil
 }
 
-func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, *NextCommands, *ShrunkSummary, error) {
+func parseHarnessDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, error) {
 	stdoutTail, _, err := optString(fields, "harness_stdout_tail", context)
 	if err != nil {
-		return "", "", nil, nil, nil, err
+		return "", "", nil, err
 	}
 	stderrTail, _, err := optString(fields, "harness_stderr_tail", context)
 	if err != nil {
-		return "", "", nil, nil, nil, err
+		return "", "", nil, err
 	}
-	exitCode, err := optInt(fields, "harness_exit_code", context)
+	exitCode, err := optInt32(fields, "harness_exit_code", context)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return stdoutTail, stderrTail, exitCode, nil
+}
+
+func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, *NextCommands, *ShrunkSummary, error) {
+	stdoutTail, stderrTail, exitCode, err := parseHarnessDiagnostics(fields, context)
 	if err != nil {
 		return "", "", nil, nil, nil, err
 	}
@@ -1113,5 +1134,190 @@ func parseReplayResult(stdout, stderr []byte, exitCode int) (ReplayResult, error
 		TraceOut:          traceOut,
 		NextCommands:      nextCmds,
 		Raw:               bytes.Clone(trimmed),
+	}, nil
+}
+
+func parseVerifyEntryResult(raw json.RawMessage, context string) (VerifyEntryResult, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	if err := validateAllowedMapKeys(fields, verifyEntryKeys, context); err != nil {
+		return VerifyEntryResult{}, err
+	}
+	name, err := reqNonBlankString(fields, "name", context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	path, err := reqNonBlankString(fields, "path", context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	status, err := reqParsed(fields, "status", context, ParseVerifyTraceStatus)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	durationMS, err := reqUint64(fields, "duration_ms", context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	var reason string
+	if status == VerifyTraceStatusPassed {
+		for _, forbidden := range []string{"reason", "harness_stdout_tail", "harness_stderr_tail", "harness_exit_code"} {
+			if _, present := fields[forbidden]; present {
+				return VerifyEntryResult{}, fmt.Errorf("%s: field %q is not allowed when status is %q", context, forbidden, status)
+			}
+		}
+	} else {
+		reason, err = reqNonBlankString(fields, "reason", context)
+		if err != nil {
+			return VerifyEntryResult{}, err
+		}
+	}
+	observedSiteCount, err := reqMinInt(fields, "observed_site_count", context, 0)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	faultsFired, err := parseScheduledFaultArray(fields, "faults_fired", context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	deadlocks, err := parseDeadlocks(fields, context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	coverageFeatures, err := reqMinInt(fields, "coverage_features", context, 0)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	stdoutTail, stderrTail, harnessExit, err := parseHarnessDiagnostics(fields, context)
+	if err != nil {
+		return VerifyEntryResult{}, err
+	}
+	return VerifyEntryResult{
+		Name:              name,
+		Path:              path,
+		Status:            status,
+		DurationMS:        durationMS,
+		Reason:            reason,
+		ObservedSiteCount: observedSiteCount,
+		FaultsFired:       faultsFired,
+		Deadlocks:         deadlocks,
+		Choices:           choices,
+		CoverageFeatures:  coverageFeatures,
+		HarnessStdoutTail: stdoutTail,
+		HarnessStderrTail: stderrTail,
+		HarnessExitCode:   harnessExit,
+	}, nil
+}
+
+func validateVerifyCountsAndExitCode(ctx, outcome string, exitCode, tracesReplayed, passedCount, failedCount int, results []VerifyEntryResult) error {
+	if tracesReplayed < 1 || len(results) < 1 {
+		return fmt.Errorf("%s: verify envelope must contain at least one trace result (traces_replayed=%d, len(results)=%d)", ctx, tracesReplayed, len(results))
+	}
+	if tracesReplayed != len(results) {
+		return fmt.Errorf("%s: traces_replayed (%d) does not match len(results) (%d)", ctx, tracesReplayed, len(results))
+	}
+	if passedCount+failedCount != tracesReplayed {
+		return fmt.Errorf("%s: passed_count (%d) + failed_count (%d) does not equal traces_replayed (%d)", ctx, passedCount, failedCount, tracesReplayed)
+	}
+	actualPassed := 0
+	actualFailed := 0
+	runtimeOrDivergence := 0
+	for _, entry := range results {
+		if entry.Status == VerifyTraceStatusPassed {
+			actualPassed++
+		} else {
+			actualFailed++
+			if entry.Status == VerifyTraceStatusDiverged || entry.Status == VerifyTraceStatusError {
+				runtimeOrDivergence++
+			}
+		}
+	}
+	if actualPassed != passedCount || actualFailed != failedCount {
+		return fmt.Errorf("%s: counts (passed=%d, failed=%d) do not match results (passed=%d, failed=%d)", ctx, passedCount, failedCount, actualPassed, actualFailed)
+	}
+	if outcome == "passed" && failedCount > 0 {
+		return fmt.Errorf("%s: outcome \"passed\" contradicts failed_count %d", ctx, failedCount)
+	}
+	if outcome == "failed" && failedCount == 0 {
+		return fmt.Errorf("%s: outcome \"failed\" expects failed_count > 0", ctx)
+	}
+	switch exitCode {
+	case 0:
+		if outcome != "passed" || failedCount != 0 || runtimeOrDivergence > 0 {
+			return fmt.Errorf("%s: exit code 0 contradicts outcome %q (failed_count=%d, runtime_or_divergence=%d)", ctx, outcome, failedCount, runtimeOrDivergence)
+		}
+	case 1:
+		if outcome != "failed" || failedCount == 0 || runtimeOrDivergence > 0 {
+			return fmt.Errorf("%s: exit code 1 contradicts outcome %q (failed_count=%d, runtime_or_divergence=%d)", ctx, outcome, failedCount, runtimeOrDivergence)
+		}
+	case 3:
+		if outcome != "failed" || failedCount == 0 || runtimeOrDivergence == 0 {
+			return fmt.Errorf("%s: exit code 3 contradicts outcome %q (failed_count=%d, runtime_or_divergence=%d)", ctx, outcome, failedCount, runtimeOrDivergence)
+		}
+	default:
+		return fmt.Errorf("%s: unexpected exit code %d for outcome %q", ctx, exitCode, outcome)
+	}
+	return nil
+}
+
+func parseVerifyResult(stdout, stderr []byte, exitCode int) (VerifyResult, error) {
+	const ctx = "pgsim verify"
+	fields, trimmed, outcome, durationMS, err := checkCLIEnvelope("verify", stdout, stderr, exitCode)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	if outcome != "passed" && outcome != "failed" {
+		return VerifyResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
+	}
+	tracesReplayed, err := reqMinInt(fields, "traces_replayed", ctx, 1)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	passedCount, err := reqMinInt(fields, "passed_count", ctx, 0)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	failedCount, err := reqMinInt(fields, "failed_count", ctx, 0)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	rawResults, err := reqField(fields, "results", ctx)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	items, err := parseStrictArray(rawResults, ctx+".results")
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	results := make([]VerifyEntryResult, 0, len(items))
+	for i, item := range items {
+		itemCtx := fmt.Sprintf("%s.results[%d]", ctx, i)
+		entry, err := parseVerifyEntryResult(item, itemCtx)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		results = append(results, entry)
+	}
+	if err := validateVerifyCountsAndExitCode(ctx, outcome, exitCode, tracesReplayed, passedCount, failedCount, results); err != nil {
+		return VerifyResult{}, err
+	}
+	return VerifyResult{
+		OK:             exitCode == 0 && outcome == "passed",
+		ExitCode:       exitCode,
+		SchemaVersion:  CLISchemaVersion,
+		Command:        "verify",
+		Outcome:        outcome,
+		DurationMS:     durationMS,
+		TracesReplayed: tracesReplayed,
+		PassedCount:    passedCount,
+		FailedCount:    failedCount,
+		Results:        results,
+		Raw:            bytes.Clone(trimmed),
 	}, nil
 }

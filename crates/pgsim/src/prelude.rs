@@ -17,8 +17,12 @@ pub use crate::{
     explore::{ExploreDivergence, ExploreOutcome},
     fuzz::FuzzOutcome,
     nz,
-    scenario::{ReplayDivergence, Scenario},
+    scenario::{ReplayDivergence, Scenario, SuiteStopPolicy},
     shrink::{ReproductionStatus, ShrinkOutcome},
+    suite::{
+        NonEmpty, RuntimeFailureKind, SuiteOutcome, TraceEntryMeta, TraceEntryName, TraceFailure,
+        TraceFailureKind, TraceSuite, TraceSuiteEntry,
+    },
     sweep::SweepOutcome,
     worker::WorkerHandle,
 };

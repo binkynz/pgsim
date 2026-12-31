@@ -8,7 +8,7 @@ use std::{
 
 use pgsim_core::{
     choice,
-    policy::{self, pct, scripted},
+    policy::{pct, scripted},
     trace,
 };
 use pgsim_proxy::config as proxy_config;
@@ -74,43 +74,61 @@ impl<'a> ScenarioReplay<'a> {
         super::validate_replay_workers(self.recorded.workers(), &self.scenario.workers)?;
         self.scenario.run_setup_sql_once().await?;
 
-        let steps = self.recorded.to_scripted_steps();
-        let decisions = self.recorded.to_choice_decisions();
-        let fault_plan = self.recorded.to_fault_plan(self.scenario.fault_policy);
-        let workers = self.recorded.workers().to_vec();
-        let seed = self.recorded.seed();
-        let lock_obs = if matches!(
-            self.recorded.mode(),
-            policy::ExplorationMode::BoundedExhaustive | policy::ExplorationMode::Scripted
-        ) {
-            proxy_config::LockObservationMode::WaitAndRelationLocks
-        } else {
-            self.scenario.config.proxy.lock_observation
-        };
-
-        let base = self
-            .scenario
-            .builder_for_workers(seed, lock_obs, Some(&workers), self.scenario.pct)
-            .fault_injector(fault_plan);
-
-        let outcome = match self.divergence {
-            ReplayDivergence::Strict => {
-                base.policy(seed, scripted::Scripted::new(steps))
-                    .choice_oracle(choice::ScriptedChoices::new(decisions))
-                    .run()
-                    .await?
-            }
-            ReplayDivergence::Fallback => {
-                let fallback = pct::Pct::new(self.scenario.pct.to_pct_config(seed));
-                base.policy(seed, scripted::Scripted::with_fallback(steps, fallback))
-                    .choice_oracle(choice::FallbackChoices::new(decisions, seed))
-                    .run()
-                    .await?
-            }
-        };
-
-        super::Scenario::check_workers(outcome, self.worker_errors)
+        execute_without_setup(
+            self.scenario,
+            self.recorded,
+            self.divergence,
+            self.worker_errors,
+        )
+        .await
     }
+}
+
+/// Replays `recorded` against `scenario` without running `setup_sql`.
+///
+/// Shared by [`ScenarioReplay`] and [`super::ScenarioReplaySuite`] so lock observation
+/// (`WaitAndRelationLocks` for `BoundedExhaustive | Scripted`), choice oracle, and fault-plan
+/// reconstruction remain identical.
+pub(super) async fn execute_without_setup(
+    scenario: &super::Scenario<super::Ready>,
+    recorded: &trace::Trace,
+    divergence: ReplayDivergence,
+    worker_errors: check::WorkerErrors,
+) -> Result<sim::SimOutcome, error::SimError> {
+    super::validate_replay_workers(recorded.workers(), &scenario.workers)?;
+
+    let steps = recorded.to_scripted_steps();
+    let decisions = recorded.to_choice_decisions();
+    let fault_plan = recorded.to_fault_plan(scenario.fault_policy);
+    let workers = recorded.workers().to_vec();
+    let seed = recorded.seed();
+    let lock_obs = if recorded.requires_relation_lock_observation() {
+        proxy_config::LockObservationMode::WaitAndRelationLocks
+    } else {
+        scenario.config.proxy.lock_observation
+    };
+
+    let base = scenario
+        .builder_for_workers(seed, lock_obs, Some(&workers), scenario.pct)
+        .fault_injector(fault_plan);
+
+    let outcome = match divergence {
+        ReplayDivergence::Strict => {
+            base.policy(seed, scripted::Scripted::new(steps))
+                .choice_oracle(choice::ScriptedChoices::new(decisions))
+                .run()
+                .await?
+        }
+        ReplayDivergence::Fallback => {
+            let fallback = pct::Pct::new(scenario.pct.to_pct_config(seed));
+            base.policy(seed, scripted::Scripted::with_fallback(steps, fallback))
+                .choice_oracle(choice::FallbackChoices::new(decisions, seed))
+                .run()
+                .await?
+        }
+    };
+
+    super::Scenario::check_workers(outcome, worker_errors)
 }
 
 impl<'a> IntoFuture for ScenarioReplay<'a> {

@@ -10,4 +10,5 @@ mod scenario;
 mod scenarios;
 mod simulation;
 mod sqlx_driver;
+mod suite;
 mod wait_helpers;

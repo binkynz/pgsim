@@ -4,25 +4,53 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Literal, Protocol, TypeAlias, cast
+from typing import Any, Literal, Protocol, TypeAlias, TypedDict, cast
 
 from ._protocol import (
     DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
 )
 from .harness import Harness
+from .runner import VerifyResult, verify
 from .sidecar import ProxySidecar
-from .types import DivergenceModeInput, FaultPolicyInput, PostgresEndpoint
+from .types import (
+    DivergenceModeInput,
+    FaultPolicyInput,
+    NonEmptyCommand,
+    PostgresEndpoint,
+    VerifyTraceStatus,
+)
 
 PytestScope: TypeAlias = Literal["session", "package", "module", "class", "function"]
 
+
+class VerifyOptions(TypedDict, total=False):
+    """Keyword options forwarded to :func:`pgsim.verify`."""
+
+    upstream: PostgresEndpoint | str | None
+    setup_sql: str | None
+    reset_sql: str | None
+    fault_policy: FaultPolicyInput | None
+    divergence: DivergenceModeInput | None
+    fail_fast: bool
+    binary: str | None
+    env: Mapping[str, str] | None
+    extra_args: Sequence[str]
+    cwd: str | os.PathLike[str] | None
+    timeout: float
+
+
 __all__ = [
     "PytestScope",
+    "VerifyOptions",
+    "assert_traces_pass",
+    "format_verify_failure",
     "harness_from_env",
     "make_sidecar_fixture",
     "pgsim_sidecar",
+    "replay_traces",
 ]
 
 
@@ -141,3 +169,57 @@ def make_sidecar_fixture(
 def harness_from_env() -> Harness:
     """Return a connected :class:`Harness` for use inside ``pytest``-driven worker runs."""
     return Harness.from_env()
+
+
+def format_verify_failure(
+    trace_dir: str | os.PathLike[str],
+    result: VerifyResult,
+) -> str:
+    """Format a human-readable failure summary for a non-passing :class:`VerifyResult`."""
+    dir_str = os.fspath(trace_dir)
+    lines = [
+        f"pgsim verify failed for {dir_str!r}: "
+        f"{result.failed_count}/{result.traces_replayed} trace(s) failed "
+        f"({result.passed_count} passed, exit_code={result.returncode})"
+    ]
+    for entry in result.results:
+        if entry.status != VerifyTraceStatus.PASSED:
+            detail = f"  - {entry.name} ({entry.status.value})"
+            if entry.reason:
+                detail += f": {entry.reason}"
+            if entry.harness_exit_code is not None:
+                detail += f" [exit={entry.harness_exit_code}]"
+            lines.append(detail)
+            if entry.harness_stdout_tail and entry.harness_stdout_tail.strip():
+                lines.append(f"    stdout: {entry.harness_stdout_tail.strip()}")
+            if entry.harness_stderr_tail and entry.harness_stderr_tail.strip():
+                lines.append(f"    stderr: {entry.harness_stderr_tail.strip()}")
+    return "\n".join(lines)
+
+
+def replay_traces(
+    trace_dir: str | os.PathLike[str],
+    command: NonEmptyCommand | Sequence[str],
+    **kwargs: Any,
+) -> VerifyResult:
+    """Replay every ``.trace`` v1 file in ``trace_dir`` and return a :class:`VerifyResult`.
+
+    Accepts the same keyword options as :func:`pgsim.verify` (see :class:`VerifyOptions`).
+    """
+    return verify(trace_dir, command, **kwargs)
+
+
+def assert_traces_pass(
+    trace_dir: str | os.PathLike[str],
+    command: NonEmptyCommand | Sequence[str],
+    **kwargs: Any,
+) -> VerifyResult:
+    """Replay ``trace_dir`` and raise :class:`AssertionError` if any trace fails.
+
+    Accepts the same keyword options as :func:`pgsim.verify` (see :class:`VerifyOptions`).
+    Returns the passing :class:`VerifyResult` when every trace succeeds.
+    """
+    result = replay_traces(trace_dir, command, **kwargs)
+    if not result.ok:
+        raise AssertionError(format_verify_failure(trace_dir, result))
+    return result

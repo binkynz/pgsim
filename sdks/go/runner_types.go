@@ -660,3 +660,91 @@ type ReplayResult struct {
 	NextCommands      *NextCommands    `json:"next_commands,omitempty"`
 	Raw               json.RawMessage  `json:"-"`
 }
+
+// VerifyTraceStatus identifies the per-trace outcome reported by `pgsim verify`.
+type VerifyTraceStatus string
+
+const (
+	// VerifyTraceStatusPassed indicates the trace replayed and the harness exited cleanly.
+	VerifyTraceStatusPassed VerifyTraceStatus = "passed"
+	// VerifyTraceStatusFailed indicates the trace replayed and the harness exited non-zero.
+	VerifyTraceStatusFailed VerifyTraceStatus = "failed"
+	// VerifyTraceStatusDiverged indicates execution diverged from the trace under strict divergence mode.
+	VerifyTraceStatusDiverged VerifyTraceStatus = "diverged"
+	// VerifyTraceStatusError indicates an infrastructure or runtime error prevented replay from completing.
+	VerifyTraceStatusError VerifyTraceStatus = "error"
+)
+
+// ParseVerifyTraceStatus validates raw as a snake_case VerifyTraceStatus.
+func ParseVerifyTraceStatus(raw string) (VerifyTraceStatus, error) {
+	s := VerifyTraceStatus(raw)
+	if !s.Valid() {
+		return "", fmt.Errorf("invalid verify trace status %q", raw)
+	}
+	return s, nil
+}
+
+// Valid reports whether s is a recognized VerifyTraceStatus value.
+func (s VerifyTraceStatus) Valid() bool {
+	switch s {
+	case VerifyTraceStatusPassed,
+		VerifyTraceStatusFailed,
+		VerifyTraceStatusDiverged,
+		VerifyTraceStatusError:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the wire string representation of s.
+func (s VerifyTraceStatus) String() string { return string(s) }
+
+// VerifyOptions configures Verify (`pgsim verify <trace-dir> -- <cmd>`).
+type VerifyOptions struct {
+	Upstream    string
+	Binary      string
+	SetupSQL    string
+	ResetSQL    string
+	FaultPolicy FaultPolicy
+	Divergence  DivergenceMode
+	FailFast    bool
+	Dir         string
+	Env         []string
+	ExtraArgs   []string
+}
+
+// VerifyEntryResult holds the replay outcome for a single trace inside VerifyResult.
+type VerifyEntryResult struct {
+	Name              string            `json:"name"`
+	Path              string            `json:"path"`
+	Status            VerifyTraceStatus `json:"status"`
+	DurationMS        uint64            `json:"duration_ms"`
+	Reason            string            `json:"reason,omitempty"`
+	ObservedSiteCount int               `json:"observed_site_count"`
+	FaultsFired       []ScheduledFault  `json:"faults_fired"`
+	Deadlocks         [][]WorkerID      `json:"deadlocks"`
+	Choices           []ChoiceDecision  `json:"choices"`
+	CoverageFeatures  int               `json:"coverage_features"`
+	HarnessStdoutTail string            `json:"harness_stdout_tail,omitempty"`
+	HarnessStderrTail string            `json:"harness_stderr_tail,omitempty"`
+	HarnessExitCode   *int              `json:"harness_exit_code,omitempty"`
+}
+
+// Passed reports whether this trace entry replayed and passed.
+func (r VerifyEntryResult) Passed() bool { return r.Status == VerifyTraceStatusPassed }
+
+// VerifyResult is the parsed JSON envelope returned by `pgsim verify <trace-dir> -- <cmd>`.
+type VerifyResult struct {
+	OK             bool                `json:"-"`
+	ExitCode       int                 `json:"-"`
+	SchemaVersion  uint32              `json:"schema_version"`
+	Command        string              `json:"command"`
+	Outcome        string              `json:"outcome"`
+	DurationMS     uint64              `json:"duration_ms"`
+	TracesReplayed int                 `json:"traces_replayed"`
+	PassedCount    int                 `json:"passed_count"`
+	FailedCount    int                 `json:"failed_count"`
+	Results        []VerifyEntryResult `json:"results"`
+	Raw            json.RawMessage     `json:"-"`
+}

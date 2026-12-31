@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::ExitCode, time::Instant};
 use clap::{Args, ValueEnum};
 use pgsim::{
     core::{
-        choice,
+        choice, fault,
         policy::{self, pct, scripted},
         trace,
     },
@@ -14,6 +14,114 @@ use pgsim::{
 use pgsim_proxy::config as proxy_config;
 
 use crate::{args, error, harness, output, server, trace_io};
+
+/// Selects the lock observation mode matching the recorded trace exploration mode.
+pub(crate) const fn lock_observation_for_trace(
+    recorded: &trace::Trace,
+) -> proxy_config::LockObservationMode {
+    if recorded.requires_relation_lock_observation() {
+        proxy_config::LockObservationMode::WaitAndRelationLocks
+    } else {
+        proxy_config::LockObservationMode::WaitOnly
+    }
+}
+
+/// Scheduling policy selected by [`DivergenceMode`].
+enum ReplayPolicy {
+    Strict(scripted::Scripted<scripted::StrictDivergence>),
+    Fallback(Box<scripted::Scripted<pct::Pct>>),
+}
+
+/// Shared replay scheduling inputs constructed identically for sidecar and one-shot modes.
+struct ReplayPlan {
+    policy: ReplayPolicy,
+    fault_plan: fault::FaultPlan,
+    choice_oracle: Box<dyn choice::ChoiceOracle + Send>,
+    lock_observation: proxy_config::LockObservationMode,
+}
+
+fn build_replay_plan(
+    recorded: &trace::Trace,
+    fault_policy: fault::FaultPolicy,
+    divergence: DivergenceMode,
+) -> ReplayPlan {
+    let steps = recorded.to_scripted_steps();
+    let decisions = recorded.to_choice_decisions();
+    let fault_plan = recorded.to_fault_plan(fault_policy);
+    let lock_observation = lock_observation_for_trace(recorded);
+
+    let (policy, choice_oracle): (ReplayPolicy, Box<dyn choice::ChoiceOracle + Send>) =
+        match divergence {
+            DivergenceMode::Strict => (
+                ReplayPolicy::Strict(scripted::Scripted::new(steps)),
+                Box::new(choice::ScriptedChoices::new(decisions)),
+            ),
+            DivergenceMode::Fallback => {
+                let fallback = pct::Pct::new(pct::PctConfig::new(recorded.seed()));
+                (
+                    ReplayPolicy::Fallback(Box::new(scripted::Scripted::with_fallback(
+                        steps, fallback,
+                    ))),
+                    Box::new(choice::FallbackChoices::new(decisions, recorded.seed())),
+                )
+            }
+        };
+
+    ReplayPlan {
+        policy,
+        fault_plan,
+        choice_oracle,
+        lock_observation,
+    }
+}
+
+/// Runs a single validated trace against an active external harness session without invoking
+/// `HarnessSession::finish`.
+///
+/// Shared by one-shot `pgsim replay -- <cmd>` and `pgsim verify <TRACE_DIR> -- <cmd>`.
+pub(crate) async fn run_trace_on_session(
+    session: &harness::HarnessSession,
+    recorded: &trace::Trace,
+    fault_policy: fault::FaultPolicy,
+    divergence: DivergenceMode,
+) -> Result<harness::HarnessRunResult, error::CliError> {
+    let workers = (!recorded.workers().is_empty()).then(|| recorded.workers().to_vec());
+    let meta = harness::HarnessRunMeta {
+        run_index: session.next_run_index(),
+        phase: harness::HarnessPhase::Replay,
+        workers,
+    };
+    let plan = build_replay_plan(recorded, fault_policy, divergence);
+
+    match plan.policy {
+        ReplayPolicy::Strict(policy) => {
+            session
+                .run_spec_raw(harness::HarnessRunSpec {
+                    meta,
+                    seed: recorded.seed(),
+                    mode: policy::ExplorationMode::Scripted,
+                    policy,
+                    fault_injector: plan.fault_plan,
+                    choice_oracle: Some(plan.choice_oracle),
+                    lock_observation: plan.lock_observation,
+                })
+                .await
+        }
+        ReplayPolicy::Fallback(policy) => {
+            session
+                .run_spec_raw(harness::HarnessRunSpec {
+                    meta,
+                    seed: recorded.seed(),
+                    mode: policy::ExplorationMode::Scripted,
+                    policy: *policy,
+                    fault_injector: plan.fault_plan,
+                    choice_oracle: Some(plan.choice_oracle),
+                    lock_observation: plan.lock_observation,
+                })
+                .await
+        }
+    }
+}
 
 /// Behavior when a live run diverges from the recorded `.trace` v1 step or choice sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -25,7 +133,16 @@ pub(crate) enum DivergenceMode {
     Fallback,
 }
 
-/// Arguments for `pgsim replay`.
+/// Parsed execution mode for `pgsim replay`.
+#[derive(Debug)]
+pub(crate) enum ReplayMode {
+    /// Streaming NDJSON sidecar server waiting for Control RPC `shutdown` or signal.
+    Sidecar,
+    /// One-shot execution spawning the validated external harness command once.
+    OneShot(harness::HarnessCommand),
+}
+
+/// Raw clap arguments for `pgsim replay`, converted into [`ParsedReplayCmd`] before execution.
 #[derive(Debug, Args)]
 #[command(after_help = "\
 One-shot mode (with `-- <cmd>`):
@@ -64,131 +181,121 @@ pub(crate) struct ReplayCmd {
 }
 
 impl ReplayCmd {
-    /// Returns `true` when `replay` was invoked in one-shot mode (with `--`), even if the
-    /// command vector is empty.
-    pub(crate) fn is_oneshot(&self) -> bool {
-        self.explicit_command || !self.command.is_empty()
+    /// Parses the raw clap arguments into a validated [`ParsedReplayCmd`] carrying an explicit
+    /// [`ReplayMode`].
+    pub(crate) fn into_parsed(self) -> Result<ParsedReplayCmd, error::CliError> {
+        let mode = if self.explicit_command || !self.command.is_empty() {
+            ReplayMode::OneShot(harness::HarnessCommand::try_from(self.command)?)
+        } else {
+            ReplayMode::Sidecar
+        };
+
+        Ok(ParsedReplayCmd {
+            trace_path: self.trace_path,
+            server: self.server,
+            divergence: self.divergence,
+            mode,
+        })
+    }
+}
+
+/// Validated `pgsim replay` command carrying its parsed [`ReplayMode`].
+#[derive(Debug)]
+pub(crate) struct ParsedReplayCmd {
+    pub(crate) trace_path: PathBuf,
+    pub(crate) server: args::ServerListenArgs,
+    pub(crate) divergence: DivergenceMode,
+    pub(crate) mode: ReplayMode,
+}
+
+impl ParsedReplayCmd {
+    /// Returns `true` when running in streaming NDJSON sidecar mode.
+    #[cfg(test)]
+    pub(crate) const fn is_streaming(&self) -> bool {
+        matches!(self.mode, ReplayMode::Sidecar)
     }
 
     /// Validates the input trace, builds the scripted policy and fault plan, and runs either
-    /// one-shot harness mode (when `-- <cmd>` is present) or streaming sidecar mode.
+    /// one-shot harness mode or streaming sidecar mode.
     pub(crate) async fn run(
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        if self.is_oneshot() {
-            self.run_oneshot(formatting).await
-        } else {
-            self.run_sidecar().await
+        match self.mode {
+            ReplayMode::Sidecar => {
+                Self::run_sidecar(self.trace_path, self.server, self.divergence).await
+            }
+            ReplayMode::OneShot(command) => {
+                Self::run_oneshot(
+                    self.trace_path,
+                    self.server,
+                    self.divergence,
+                    command,
+                    formatting,
+                )
+                .await
+            }
         }
     }
 
-    async fn run_sidecar(self) -> Result<ExitCode, error::CliError> {
-        let raw = trace_io::read(&self.trace_path)?;
+    async fn run_sidecar(
+        trace_path: PathBuf,
+        server: args::ServerListenArgs,
+        divergence: DivergenceMode,
+    ) -> Result<ExitCode, error::CliError> {
+        let raw = trace_io::read(&trace_path)?;
         let recorded = trace::Trace::from_json(&raw)?;
-        let steps = recorded.to_scripted_steps();
-        let decisions = recorded.to_choice_decisions();
-        let fault_policy = self.server.fault_policy.to_fault_policy();
-        let fault_plan = recorded.to_fault_plan(fault_policy);
-
+        let fault_policy = server.fault_policy.to_fault_policy();
+        let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
-                listen: self.server.listen,
-                rpc_listen: self.server.rpc_listen,
-                upstream: self.server.upstream,
+                listen: server.listen,
+                rpc_listen: server.rpc_listen,
+                upstream: server.upstream,
                 seed: recorded.seed(),
                 mode: policy::ExplorationMode::Scripted,
-                reset_sql: self.server.reset_sql,
-                lock_observation: proxy_config::LockObservationMode::WaitOnly,
+                reset_sql: server.reset_sql,
+                lock_observation: plan.lock_observation,
             },
-            setup_sql: self.server.setup_sql,
-            trace_out: self.server.trace_out,
+            setup_sql: server.setup_sql,
+            trace_out: server.trace_out,
         };
 
-        match self.divergence {
-            DivergenceMode::Strict => {
-                let choice_oracle = Some(Box::new(choice::ScriptedChoices::new(decisions))
-                    as Box<dyn choice::ChoiceOracle + Send>);
-                let sched = scripted::Scripted::new(steps);
+        match plan.policy {
+            ReplayPolicy::Strict(policy) => {
                 run_cfg
-                    .run_with_policy(sched, fault_plan, choice_oracle)
+                    .run_with_policy(policy, plan.fault_plan, Some(plan.choice_oracle))
                     .await
             }
-            DivergenceMode::Fallback => {
-                let choice_oracle = Some(Box::new(choice::FallbackChoices::new(
-                    decisions,
-                    recorded.seed(),
-                ))
-                    as Box<dyn choice::ChoiceOracle + Send>);
-                let fallback = pct::Pct::new(pct::PctConfig::new(recorded.seed()));
-                let sched = scripted::Scripted::with_fallback(steps, fallback);
+            ReplayPolicy::Fallback(policy) => {
                 run_cfg
-                    .run_with_policy(sched, fault_plan, choice_oracle)
+                    .run_with_policy(*policy, plan.fault_plan, Some(plan.choice_oracle))
                     .await
             }
         }
     }
 
     async fn run_oneshot(
-        self,
+        trace_path: PathBuf,
+        server: args::ServerListenArgs,
+        divergence: DivergenceMode,
+        command: harness::HarnessCommand,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
-        let command = harness::HarnessCommand::try_from(self.command)?;
-        let raw = trace_io::read(&self.trace_path)?;
+        let raw = trace_io::read(&trace_path)?;
         let recorded = trace::Trace::from_json(&raw)?;
-        let upstream = self.server.upstream.clone();
-        let ext_harness = harness::ExternalHarness::new(command, self.server.upstream)
-            .with_reset_sql(self.server.reset_sql);
+        let upstream = server.upstream.clone();
+        let ext_harness = harness::ExternalHarness::new(command, server.upstream)
+            .with_reset_sql(server.reset_sql);
 
         ext_harness
-            .run_setup_sql(self.server.setup_sql.as_deref())
+            .run_setup_sql(server.setup_sql.as_deref())
             .await?;
 
         let session = harness::HarnessSession::new(ext_harness);
-        let steps = recorded.to_scripted_steps();
-        let decisions = recorded.to_choice_decisions();
-        let fault_policy = self.server.fault_policy.to_fault_policy();
-        let fault_plan = recorded.to_fault_plan(fault_policy);
-        let workers = (!recorded.workers().is_empty()).then(|| recorded.workers().to_vec());
-        let meta = harness::HarnessRunMeta {
-            run_index: session.next_run_index(),
-            phase: harness::HarnessPhase::Replay,
-            workers,
-        };
-
-        let run_result = match self.divergence {
-            DivergenceMode::Strict => {
-                let spec = harness::HarnessRunSpec {
-                    meta,
-                    seed: recorded.seed(),
-                    mode: policy::ExplorationMode::Scripted,
-                    policy: scripted::Scripted::new(steps),
-                    fault_injector: fault_plan,
-                    choice_oracle: Some(Box::new(choice::ScriptedChoices::new(decisions))
-                        as Box<dyn choice::ChoiceOracle + Send>),
-                    lock_observation: proxy_config::LockObservationMode::WaitOnly,
-                };
-                session.run_spec_raw(spec).await
-            }
-            DivergenceMode::Fallback => {
-                let fallback = pct::Pct::new(pct::PctConfig::new(recorded.seed()));
-                let spec = harness::HarnessRunSpec {
-                    meta,
-                    seed: recorded.seed(),
-                    mode: policy::ExplorationMode::Scripted,
-                    policy: scripted::Scripted::with_fallback(steps, fallback),
-                    fault_injector: fault_plan,
-                    choice_oracle: Some(Box::new(choice::FallbackChoices::new(
-                        decisions,
-                        recorded.seed(),
-                    ))
-                        as Box<dyn choice::ChoiceOracle + Send>),
-                    lock_observation: proxy_config::LockObservationMode::WaitOnly,
-                };
-                session.run_spec_raw(spec).await
-            }
-        };
+        let fault_policy = server.fault_policy.to_fault_policy();
+        let run_result = run_trace_on_session(&session, &recorded, fault_policy, divergence).await;
 
         let run = session.finish(run_result)?;
         let snapshot = harness::LastChildSnapshot {
@@ -201,11 +308,7 @@ impl ReplayCmd {
         match harness::evaluate_child_status(Some(&snapshot)) {
             sweep::InvariantStatus::Held => {
                 let data = output::ReplayPassedData {
-                    observed_site_count: run.sim.broker.observed_sites.len(),
-                    faults_fired: run.sim.broker.faults_fired,
-                    deadlocks: run.sim.broker.deadlocks,
-                    choices: run.sim.broker.choices,
-                    coverage_features: run.sim.broker.coverage.len(),
+                    summary: output::RunSummaryJson::into_from_broker(run.sim.broker),
                 };
                 let envelope = output::CommandEnvelope::new("replay", "passed", elapsed, data);
 
@@ -215,21 +318,15 @@ impl ReplayCmd {
             }
             sweep::InvariantStatus::Violated(reason) => {
                 let written = trace_io::write_optional_atomic(
-                    self.server.trace_out.as_deref(),
+                    server.trace_out.as_deref(),
                     &run.sim.broker.trace,
                 )?;
-                let saved = output::SavedTraceJson::from_optional(written, &upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let saved_trace = output::SavedTraceJson::from_optional(written, &upstream);
                 let data = output::ReplayFailedData {
                     reason,
-                    observed_site_count: run.sim.broker.observed_sites.len(),
-                    faults_fired: run.sim.broker.faults_fired,
-                    deadlocks: run.sim.broker.deadlocks,
-                    choices: run.sim.broker.choices,
-                    coverage_features: run.sim.broker.coverage.len(),
+                    summary: output::RunSummaryJson::into_from_broker(run.sim.broker),
                     harness: snapshot.to_diagnostics(),
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                 };
                 let envelope = output::CommandEnvelope::new("replay", "failed", elapsed, data);
 
@@ -244,6 +341,7 @@ impl ReplayCmd {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{Command, try_parse_cli_from};
 
     const UPSTREAM: &str = "postgres://postgres@127.0.0.1:1/postgres";
@@ -252,11 +350,11 @@ mod tests {
     fn replay_distinguishes_omitted_and_explicit_separator() {
         let sidecar =
             try_parse_cli_from(["pgsim", "replay", "in.trace", "--upstream", UPSTREAM]).unwrap();
-        assert!(sidecar.command.is_streaming());
         match sidecar.command {
             Command::Replay(cmd) => {
-                assert!(!cmd.explicit_command);
-                assert!(!cmd.is_oneshot());
+                let parsed = cmd.into_parsed().unwrap();
+                assert!(parsed.is_streaming());
+                assert!(matches!(parsed.mode, ReplayMode::Sidecar));
             }
             other => panic!("expected Replay command, got {other:?}"),
         }
@@ -270,12 +368,12 @@ mod tests {
             "--reset-sql=--",
         ])
         .unwrap();
-        assert!(sidecar_with_dashdash_value.command.is_streaming());
         match sidecar_with_dashdash_value.command {
             Command::Replay(cmd) => {
-                assert!(!cmd.explicit_command);
-                assert!(!cmd.is_oneshot());
-                assert_eq!(cmd.server.reset_sql.as_deref(), Some("--"));
+                let parsed = cmd.into_parsed().unwrap();
+                assert!(parsed.is_streaming());
+                assert!(matches!(parsed.mode, ReplayMode::Sidecar));
+                assert_eq!(parsed.server.reset_sql.as_deref(), Some("--"));
             }
             other => panic!("expected Replay command, got {other:?}"),
         }
@@ -283,12 +381,12 @@ mod tests {
         let empty_sep =
             try_parse_cli_from(["pgsim", "replay", "in.trace", "--upstream", UPSTREAM, "--"])
                 .unwrap();
-        assert!(!empty_sep.command.is_streaming());
         match empty_sep.command {
             Command::Replay(cmd) => {
-                assert!(cmd.explicit_command);
-                assert!(cmd.is_oneshot());
-                assert!(cmd.command.is_empty());
+                assert!(matches!(
+                    cmd.into_parsed(),
+                    Err(error::CliError::EmptyCommand)
+                ));
             }
             other => panic!("expected Replay command, got {other:?}"),
         }
@@ -303,12 +401,11 @@ mod tests {
             "true",
         ])
         .unwrap();
-        assert!(!with_cmd.command.is_streaming());
         match with_cmd.command {
             Command::Replay(cmd) => {
-                assert!(cmd.explicit_command);
-                assert!(cmd.is_oneshot());
-                assert_eq!(cmd.command, vec!["true"]);
+                let parsed = cmd.into_parsed().unwrap();
+                assert!(!parsed.is_streaming());
+                assert!(matches!(parsed.mode, ReplayMode::OneShot(ref c) if c.program() == "true"));
             }
             other => panic!("expected Replay command, got {other:?}"),
         }

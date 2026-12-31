@@ -3,7 +3,7 @@ export { ControlRpcError, ParseError, SidecarError } from "./errors.ts";
 export { Harness } from "./harness.ts";
 export type { HarnessOptions, WorkerHandler } from "./harness.ts";
 export { ControlRpcClient } from "./rpc.ts";
-export { DEFAULT_CLI_TIMEOUT_MS, explore, fuzz, replay, shrink, sweep } from "./runner.ts";
+export { DEFAULT_CLI_TIMEOUT_MS, explore, fuzz, replay, shrink, sweep, verify } from "./runner.ts";
 export type {
   ChoiceDecision,
   EvolutionInput,
@@ -36,6 +36,15 @@ export type {
   SweepOutcome,
   SweepResult,
   TriggeredFault,
+  VerifyEntryResult,
+  VerifyFailedEntryResult,
+  VerifyFailedResult,
+  VerifyOptions,
+  VerifyOutcome,
+  VerifyPassedEntryResult,
+  VerifyPassedResult,
+  VerifyResult,
+  VerifyTraceStatus,
 } from "./runner.ts";
 export { ProxySidecar } from "./sidecar.ts";
 export type {

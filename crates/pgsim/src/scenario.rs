@@ -2,8 +2,15 @@
 //! shrinking, and trace replay from one worker definition.
 
 use std::{
-    collections::BTreeSet, fmt, future::Future, marker::PhantomData, num::NonZeroUsize,
-    path::PathBuf, pin::Pin, sync::Arc, time::Duration,
+    collections::BTreeSet,
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
 
 use pgsim_core::{error as core_error, fault, ids, policy::pct, trace};
@@ -13,12 +20,14 @@ use pgsim_proxy::{
 };
 
 use crate::{
-    check, config, error, explore as crate_explore, shrink as crate_shrink, sim, trace_io, worker,
+    check, config, error, explore as crate_explore, shrink as crate_shrink, sim, suite, trace_io,
+    worker,
 };
 
 mod explore;
 mod fuzz;
 mod replay;
+mod replay_suite;
 mod run;
 mod shrink;
 mod sweep;
@@ -27,6 +36,7 @@ pub use self::{
     explore::ScenarioExplore,
     fuzz::ScenarioFuzz,
     replay::{ReplayDivergence, ScenarioReplay},
+    replay_suite::{ScenarioReplaySuite, SuiteStopPolicy},
     run::ScenarioRun,
     shrink::ScenarioShrink,
     sweep::{ScenarioSweep, SweepConfig},
@@ -365,6 +375,20 @@ impl Scenario<Ready> {
     #[must_use]
     pub fn replay<'a>(&'a self, recorded: &'a trace::Trace) -> ScenarioReplay<'a> {
         ScenarioReplay::new(self, recorded)
+    }
+
+    /// Creates a deterministic trace-suite replay builder for an already-parsed
+    /// [`suite::TraceSuite`].
+    #[must_use]
+    pub fn replay_suite<'a>(&'a self, loaded: &'a suite::TraceSuite) -> ScenarioReplaySuite<'a> {
+        ScenarioReplaySuite::from_suite(self, loaded)
+    }
+
+    /// Creates a deterministic trace-suite replay builder that loads and validates all `*.trace`
+    /// files in `dir` up front before connecting to PostgreSQL or executing `setup_sql`.
+    #[must_use]
+    pub fn replay_dir<'a>(&'a self, dir: impl AsRef<Path>) -> ScenarioReplaySuite<'a> {
+        ScenarioReplaySuite::from_dir(self, dir.as_ref().to_path_buf())
     }
 
     /// Creates a 4-stage delta-debugging shrink builder for `recorded`.

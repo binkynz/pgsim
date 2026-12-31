@@ -3705,3 +3705,520 @@ sleep 5
 		}
 	})
 }
+
+type recordingTB struct {
+	testing.TB
+	helperCalled bool
+	fatalfCalled bool
+	message      string
+}
+
+func (r *recordingTB) Helper() { r.helperCalled = true }
+
+func (r *recordingTB) Fatalf(format string, args ...any) {
+	r.fatalfCalled = true
+	r.message = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+func runReplayDirWithTB(tb *recordingTB, ctx context.Context, traceDir string, cmd []string, opts VerifyOptions) VerifyResult {
+	var res VerifyResult
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res = ReplayDir(tb, ctx, traceDir, cmd, opts)
+	}()
+	<-done
+	return res
+}
+
+func TestVerifyArgsAndValidation(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+
+	t.Run("full_options", func(t *testing.T) {
+		args, err := buildVerifyArgs("./traces", []string{"./harness", "-flag"}, VerifyOptions{
+			Upstream:    upstream,
+			FaultPolicy: FaultPolicyPermissive,
+			Divergence:  DivergenceFallback,
+			FailFast:    true,
+			SetupSQL:    "CREATE TABLE t(id int);",
+			ResetSQL:    "TRUNCATE t;",
+			ExtraArgs:   []string{"--compact"},
+		})
+		if err != nil {
+			t.Fatalf("buildVerifyArgs: %v", err)
+		}
+		want := []string{
+			"verify", "./traces",
+			"--upstream", upstream,
+			"--divergence", "fallback",
+			"--fault-policy", "permissive",
+			"--fail-fast",
+			"--setup-sql", "CREATE TABLE t(id int);",
+			"--reset-sql", "TRUNCATE t;",
+			"--compact",
+			"--", "./harness", "-flag",
+		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("buildVerifyArgs = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("minimal_options_and_leading_dash_dir", func(t *testing.T) {
+		args, err := buildVerifyArgs("-traces", []string{"app"}, VerifyOptions{Upstream: upstream})
+		if err != nil {
+			t.Fatalf("buildVerifyArgs: %v", err)
+		}
+		want := []string{"verify", "./-traces", "--upstream", upstream, "--", "app"}
+		if !slices.Equal(args, want) {
+			t.Fatalf("buildVerifyArgs = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("empty_upstream_omits_flag_for_database_url_fallback", func(t *testing.T) {
+		args, err := buildVerifyArgs("./traces", []string{"app"}, VerifyOptions{})
+		if err != nil {
+			t.Fatalf("buildVerifyArgs with empty upstream: %v", err)
+		}
+		want := []string{"verify", "./traces", "--", "app"}
+		if !slices.Equal(args, want) {
+			t.Fatalf("buildVerifyArgs = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("validation_errors_and_url_redaction", func(t *testing.T) {
+		if _, err := buildVerifyArgs("", []string{"./h"}, VerifyOptions{Upstream: upstream}); err == nil {
+			t.Error("expected error for empty trace_dir")
+		}
+		if _, err := buildVerifyArgs("   ", []string{"./h"}, VerifyOptions{Upstream: upstream}); err == nil {
+			t.Error("expected error for whitespace trace_dir")
+		}
+		if _, err := buildVerifyArgs("./traces", nil, VerifyOptions{Upstream: upstream}); err == nil {
+			t.Error("expected error for empty command")
+		}
+		if _, err := buildVerifyArgs("./traces", []string{"./h"}, VerifyOptions{Upstream: "   "}); !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("expected ErrInvalidEndpoint for whitespace upstream, got %v", err)
+		}
+		_, err := buildVerifyArgs("./traces", []string{"./h"}, VerifyOptions{Upstream: "postgres://alice:supersecret@127.0.0.1:99999/db"})
+		if !errors.Is(err, ErrInvalidEndpoint) {
+			t.Errorf("expected ErrInvalidEndpoint for invalid upstream, got %v", err)
+		}
+		if strings.Contains(err.Error(), "supersecret") {
+			t.Errorf("expected redacted upstream URL in error, got %q", err.Error())
+		}
+		if _, err := buildVerifyArgs("./traces", []string{"./h"}, VerifyOptions{Upstream: upstream, FaultPolicy: FaultPolicy("bogus")}); err == nil {
+			t.Error("expected error for invalid fault_policy")
+		}
+		if _, err := buildVerifyArgs("./traces", []string{"./h"}, VerifyOptions{Upstream: upstream, Divergence: DivergenceMode("bogus")}); err == nil {
+			t.Error("expected error for invalid divergence")
+		}
+		if _, err := buildVerifyArgs("./traces", []string{"./h"}, VerifyOptions{Upstream: upstream, ExtraArgs: []string{"--"}}); err == nil {
+			t.Error("expected error for '--' in extra_args")
+		}
+	})
+}
+
+func TestVerifyDecode(t *testing.T) {
+	t.Run("passed", func(t *testing.T) {
+		raw := []byte(`{
+			"schema_version": 1,
+			"command": "verify",
+			"outcome": "passed",
+			"duration_ms": 120,
+			"data": {
+				"traces_replayed": 2,
+				"passed_count": 2,
+				"failed_count": 0,
+				"results": [
+					{
+						"name": "001.trace",
+						"path": "./traces/001.trace",
+						"status": "passed",
+						"duration_ms": 50,
+						"observed_site_count": 3,
+						"faults_fired": [{"worker": 1, "site_index": 2, "kind": "serialization_failure"}],
+						"deadlocks": [],
+						"choices": [{"index": 0, "worker": 1, "domain_len": 2, "value": 1}],
+						"coverage_features": 7
+					},
+					{
+						"name": "002.trace",
+						"path": "./traces/002.trace",
+						"status": "passed",
+						"duration_ms": 70,
+						"observed_site_count": 1,
+						"faults_fired": [],
+						"deadlocks": [[1, 2]],
+						"choices": [],
+						"coverage_features": 2
+					}
+				]
+			}
+		}`)
+
+		res, err := parseVerifyResult(raw, nil, 0)
+		if err != nil {
+			t.Fatalf("parseVerifyResult: %v", err)
+		}
+		if !res.OK || res.ExitCode != 0 || res.SchemaVersion != CLISchemaVersion || res.Command != "verify" || res.Outcome != "passed" {
+			t.Fatalf("unexpected header: %+v", res)
+		}
+		if res.DurationMS != 120 || res.TracesReplayed != 2 || res.PassedCount != 2 || res.FailedCount != 0 {
+			t.Fatalf("unexpected counts: %+v", res)
+		}
+		if len(res.Results) != 2 || !res.Results[0].Passed() || !res.Results[1].Passed() {
+			t.Fatalf("unexpected results: %+v", res.Results)
+		}
+		if res.Results[0].Name != "001.trace" || res.Results[0].Path != "./traces/001.trace" || res.Results[0].DurationMS != 50 || res.Results[0].ObservedSiteCount != 3 || res.Results[0].CoverageFeatures != 7 {
+			t.Fatalf("unexpected entry[0]: %+v", res.Results[0])
+		}
+		if len(res.Results[0].FaultsFired) != 1 || res.Results[0].FaultsFired[0].Kind != FaultKindSerializationFailure {
+			t.Fatalf("unexpected faults_fired: %+v", res.Results[0].FaultsFired)
+		}
+		if len(res.Results[0].Choices) != 1 || res.Results[0].Choices[0].DomainLen != 2 || res.Results[0].Choices[0].Value != 1 {
+			t.Fatalf("unexpected choices: %+v", res.Results[0].Choices)
+		}
+		if len(res.Results[1].Deadlocks) != 1 || !slices.Equal(res.Results[1].Deadlocks[0], []WorkerID{1, 2}) {
+			t.Fatalf("unexpected deadlocks: %+v", res.Results[1].Deadlocks)
+		}
+		if len(res.Raw) == 0 {
+			t.Fatal("expected Raw JSON to be preserved")
+		}
+	})
+
+	t.Run("failed_invariant", func(t *testing.T) {
+		raw := []byte(`{
+			"schema_version": 1,
+			"command": "verify",
+			"outcome": "failed",
+			"duration_ms": 95,
+			"data": {
+				"traces_replayed": 2,
+				"passed_count": 1,
+				"failed_count": 1,
+				"results": [
+					{
+						"name": "001.trace",
+						"path": "./traces/001.trace",
+						"status": "passed",
+						"duration_ms": 40,
+						"observed_site_count": 1,
+						"faults_fired": [],
+						"deadlocks": [],
+						"choices": [],
+						"coverage_features": 2
+					},
+					{
+						"name": "002.trace",
+						"path": "./traces/002.trace",
+						"status": "failed",
+						"duration_ms": 55,
+						"reason": "exit status 1: lost update",
+						"observed_site_count": 4,
+						"faults_fired": [],
+						"deadlocks": [],
+						"choices": [],
+						"coverage_features": 5,
+						"harness_stdout_tail": "stdout\n",
+						"harness_stderr_tail": "lost update\n",
+						"harness_exit_code": 1
+					}
+				]
+			}
+		}`)
+
+		res, err := parseVerifyResult(raw, nil, 1)
+		if err != nil {
+			t.Fatalf("parseVerifyResult: %v", err)
+		}
+		if res.OK || res.ExitCode != 1 || res.Outcome != "failed" || res.PassedCount != 1 || res.FailedCount != 1 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		failed := res.Results[1]
+		if failed.Passed() || failed.Status != VerifyTraceStatusFailed || failed.Reason != "exit status 1: lost update" {
+			t.Fatalf("unexpected failed entry: %+v", failed)
+		}
+		if failed.HarnessStdoutTail != "stdout\n" || failed.HarnessStderrTail != "lost update\n" || failed.HarnessExitCode == nil || *failed.HarnessExitCode != 1 {
+			t.Fatalf("unexpected harness diagnostics: %+v", failed)
+		}
+	})
+
+	t.Run("failed_diverged_and_error_exit_3", func(t *testing.T) {
+		raw := []byte(`{
+			"schema_version": 1,
+			"command": "verify",
+			"outcome": "failed",
+			"duration_ms": 30,
+			"data": {
+				"traces_replayed": 2,
+				"passed_count": 0,
+				"failed_count": 2,
+				"results": [
+					{
+						"name": "001.trace",
+						"path": "./traces/001.trace",
+						"status": "diverged",
+						"duration_ms": 15,
+						"reason": "schedule diverged at step 3",
+						"observed_site_count": 0,
+						"faults_fired": [],
+						"deadlocks": [],
+						"choices": [],
+						"coverage_features": 0
+					},
+					{
+						"name": "002.trace",
+						"path": "./traces/002.trace",
+						"status": "error",
+						"duration_ms": 15,
+						"reason": "connection reset",
+						"observed_site_count": 0,
+						"faults_fired": [],
+						"deadlocks": [],
+						"choices": [],
+						"coverage_features": 0
+					}
+				]
+			}
+		}`)
+
+		res, err := parseVerifyResult(raw, nil, 3)
+		if err != nil {
+			t.Fatalf("parseVerifyResult: %v", err)
+		}
+		if res.OK || res.ExitCode != 3 || res.Results[0].Status != VerifyTraceStatusDiverged || res.Results[1].Status != VerifyTraceStatusError {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("error_and_invalid_envelopes", func(t *testing.T) {
+		errEnv := []byte(`{"schema_version":1,"command":"verify","outcome":"error","error":{"code":"empty_trace_suite","message":"no .trace files found"}}`)
+		if _, err := parseVerifyResult(errEnv, nil, 2); err == nil || !strings.Contains(err.Error(), "empty_trace_suite") || !strings.Contains(err.Error(), "no .trace files found") {
+			t.Errorf("expected empty_trace_suite error, got %v", err)
+		}
+
+		badVersion := []byte(`{"schema_version":99,"command":"verify","outcome":"passed","duration_ms":1,"data":{}}`)
+		_, err := parseVerifyResult(badVersion, nil, 0)
+		var protoErr *ProtocolVersionError
+		if !errors.As(err, &protoErr) {
+			t.Errorf("expected *ProtocolVersionError, got %T: %v", err, err)
+		}
+
+		validPassed := []byte(`{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`)
+		validFailed := []byte(`{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"reason":"boom","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`)
+		validDiverged := []byte(`{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"diverged","duration_ms":1,"reason":"step mismatch","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`)
+
+		if _, err := parseVerifyResult(validPassed, nil, 1); err == nil {
+			t.Error("expected error for passed with non-zero exit code")
+		}
+		if _, err := parseVerifyResult(validFailed, nil, 0); err == nil {
+			t.Error("expected error for failed with exit code 0")
+		}
+		if _, err := parseVerifyResult(validDiverged, nil, 1); err == nil {
+			t.Error("expected error for diverged entry with exit code 1")
+		}
+		if _, err := parseVerifyResult(validFailed, nil, 3); err == nil {
+			t.Error("expected error for failed-only envelope with exit code 3")
+		}
+		if _, err := parseVerifyResult(validFailed, nil, 2); err == nil {
+			t.Error("expected error for failed envelope with unexpected exit code 2")
+		}
+		if _, err := parseVerifyResult(validFailed, nil, 42); err == nil {
+			t.Error("expected error for failed envelope with unexpected exit code 42")
+		}
+
+		cases := []struct {
+			name string
+			raw  string
+			exit int
+		}{
+			{"empty_stdout", "", 1},
+			{"invalid_json", "{nope", 1},
+			{"wrong_command", `{"schema_version":1,"command":"replay","outcome":"passed","duration_ms":1,"data":{"traces_replayed":0,"passed_count":0,"failed_count":0,"results":[]}}`, 0},
+			{"unexpected_outcome", `{"schema_version":1,"command":"verify","outcome":"all_passed","duration_ms":1,"data":{"traces_replayed":0,"passed_count":0,"failed_count":0,"results":[]}}`, 0},
+			{"invalid_status", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"skipped","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 1},
+			{"mismatched_traces_replayed", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":2,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"mismatched_sum", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"mismatched_actual_counts", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"passed_with_failed_count", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"failed_with_zero_failed_count", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 1},
+			{"missing_name", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"blank_name", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"   ","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"blank_path", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":" \t ","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"unknown_entry_key", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"extra":true}]}}`, 0},
+			{"passed_with_reason", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"reason":"should not be set","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"passed_with_empty_reason", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"reason":"","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 0},
+			{"passed_with_harness_stdout", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"harness_stdout_tail":""}]}}`, 0},
+			{"passed_with_harness_stderr", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"harness_stderr_tail":"warn"}]}}`, 0},
+			{"passed_with_harness_exit_code", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"a.trace","path":"a.trace","status":"passed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"harness_exit_code":0}]}}`, 0},
+			{"failed_without_reason", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 1},
+			{"diverged_without_reason", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"diverged","duration_ms":1,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 3},
+			{"error_with_blank_reason", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"error","duration_ms":1,"reason":"   ","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`, 3},
+			{"harness_exit_code_int32_overflow", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"reason":"boom","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"harness_exit_code":2147483648}]}}`, 1},
+			{"harness_exit_code_int32_underflow", `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":1,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"a.trace","path":"a.trace","status":"failed","duration_ms":1,"reason":"boom","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0,"harness_exit_code":-2147483649}]}}`, 1},
+			{"empty_results_passed", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":0,"passed_count":0,"failed_count":0,"results":[]}}`, 0},
+			{"missing_results", `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":1,"data":{"traces_replayed":0,"passed_count":0,"failed_count":0}}`, 0},
+		}
+		for _, tc := range cases {
+			if _, err := parseVerifyResult([]byte(tc.raw), []byte("stderr detail"), tc.exit); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		}
+
+		if _, err := ParseVerifyTraceStatus("unknown"); err == nil {
+			t.Error("expected error for invalid VerifyTraceStatus")
+		}
+	})
+}
+
+func TestVerifyRunnerAndReplayDir(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+	passedJSON := `{"schema_version":1,"command":"verify","outcome":"passed","duration_ms":10,"data":{"traces_replayed":1,"passed_count":1,"failed_count":0,"results":[{"name":"001.trace","path":"./traces/001.trace","status":"passed","duration_ms":10,"observed_site_count":2,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":3}]}}`
+	failedJSON := `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":12,"data":{"traces_replayed":2,"passed_count":1,"failed_count":1,"results":[{"name":"001.trace","path":"./traces/001.trace","status":"passed","duration_ms":5,"observed_site_count":1,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":1},{"name":"002.trace","path":"./traces/002.trace","status":"failed","duration_ms":7,"reason":"invariant violated","observed_site_count":3,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":4}]}}`
+	divergedJSON := `{"schema_version":1,"command":"verify","outcome":"failed","duration_ms":8,"data":{"traces_replayed":1,"passed_count":0,"failed_count":1,"results":[{"name":"001.trace","path":"./traces/001.trace","status":"diverged","duration_ms":8,"reason":"step mismatch","observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[],"coverage_features":0}]}}`
+	errorJSON := `{"schema_version":1,"command":"verify","outcome":"error","error":{"code":"empty_trace_suite","message":"directory has no traces"}}`
+
+	t.Run("verify_passed_failed_diverged_error_and_cancel", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		res, err := Verify(ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + passedJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=0",
+			},
+		})
+		if err != nil || !res.OK || res.PassedCount != 1 || res.FailedCount != 0 {
+			t.Fatalf("Verify passed = (%+v, %v)", res, err)
+		}
+
+		res, err = Verify(ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + failedJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=1",
+			},
+		})
+		if err != nil || res.OK || res.ExitCode != 1 || res.FailedCount != 1 {
+			t.Fatalf("Verify failed = (%+v, %v)", res, err)
+		}
+
+		res, err = Verify(ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + divergedJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=3",
+			},
+		})
+		if err != nil || res.OK || res.ExitCode != 3 || res.Results[0].Status != VerifyTraceStatusDiverged {
+			t.Fatalf("Verify diverged = (%+v, %v)", res, err)
+		}
+
+		if _, err := Verify(ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + errorJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=2",
+			},
+		}); err == nil || !strings.Contains(err.Error(), "empty_trace_suite") {
+			t.Fatalf("Verify error envelope = %v, want empty_trace_suite", err)
+		}
+
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := Verify(canceled, "./traces", []string{"app"}, VerifyOptions{Upstream: upstream, Binary: exe}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Verify canceled err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("replay_dir_pass_fail_and_error", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		passTB := &recordingTB{}
+		passRes := runReplayDirWithTB(passTB, ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + passedJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=0",
+			},
+		})
+		if !passTB.helperCalled || passTB.fatalfCalled {
+			t.Fatalf("ReplayDir passed: helper=%v fatalf=%v msg=%q", passTB.helperCalled, passTB.fatalfCalled, passTB.message)
+		}
+		if !passRes.OK || passRes.PassedCount != 1 || passRes.TracesReplayed != 1 {
+			t.Fatalf("ReplayDir passed returned unexpected result: %+v", passRes)
+		}
+
+		failTB := &recordingTB{}
+		runReplayDirWithTB(failTB, ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + failedJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=1",
+			},
+		})
+		if !failTB.helperCalled || !failTB.fatalfCalled {
+			t.Fatalf("ReplayDir failed: helper=%v fatalf=%v", failTB.helperCalled, failTB.fatalfCalled)
+		}
+		if !strings.Contains(failTB.message, "002.trace") || !strings.Contains(failTB.message, "invariant violated") || !strings.Contains(failTB.message, "1/2 passed") {
+			t.Fatalf("ReplayDir failed unexpected message: %q", failTB.message)
+		}
+
+		errTB := &recordingTB{}
+		runReplayDirWithTB(errTB, ctx, "./traces", []string{"app"}, VerifyOptions{
+			Upstream: upstream,
+			Binary:   exe,
+			Env: []string{
+				helperModeEnv + "=cli_json",
+				"PGSIM_GO_HELPER_STDOUT=" + errorJSON,
+				"PGSIM_GO_HELPER_EXIT_CODE=2",
+			},
+		})
+		if !errTB.helperCalled || !errTB.fatalfCalled || !strings.Contains(errTB.message, "empty_trace_suite") {
+			t.Fatalf("ReplayDir error: helper=%v fatalf=%v msg=%q", errTB.helperCalled, errTB.fatalfCalled, errTB.message)
+		}
+	})
+
+	t.Run("format_verify_failure_includes_harness_diagnostics", func(t *testing.T) {
+		exitCode := 42
+		msg := formatVerifyFailure("./traces", VerifyResult{
+			ExitCode:       1,
+			TracesReplayed: 2,
+			PassedCount:    1,
+			FailedCount:    1,
+			Results: []VerifyEntryResult{
+				{Name: "001.trace", Status: VerifyTraceStatusPassed},
+				{
+					Name:              "002.trace",
+					Status:            VerifyTraceStatusFailed,
+					Reason:            "invariant violated",
+					HarnessExitCode:   &exitCode,
+					HarnessStderrTail: "boom stderr\n",
+					HarnessStdoutTail: "boom stdout\n",
+				},
+			},
+		})
+		for _, want := range []string{"002.trace (failed): invariant violated", "exit_code=42", `stderr="boom stderr"`, `stdout="boom stdout"`, "1/2 passed", "exit 1"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("formatVerifyFailure(%q) missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "001.trace") {
+			t.Errorf("formatVerifyFailure should omit passing trace, got %q", msg)
+		}
+	})
+}

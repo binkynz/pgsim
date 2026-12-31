@@ -8,9 +8,28 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use pgsim_core::trace;
+use pgsim_core::{error as core_error, trace};
+use thiserror::Error;
 
 use crate::error;
+
+/// Path-attributed error returned by [`save_trace_with_path`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TraceSaveError {
+    /// Encoding the trace as `.trace` v1 JSON failed.
+    #[error(transparent)]
+    Core(#[from] core_error::CoreError),
+    /// Creating, writing, syncing, or renaming the destination or temporary file failed.
+    #[error("I/O error on `{}`: {source}", path.display())]
+    FileIo {
+        /// Path of the file whose operation failed.
+        path: PathBuf,
+        /// Underlying operating system I/O error.
+        #[source]
+        source: io::Error,
+    },
+}
 
 /// Maximum retries when choosing a sibling temporary file name after `AlreadyExists` collisions.
 const MAX_TEMP_ATTEMPTS: usize = 64;
@@ -33,6 +52,41 @@ pub fn load_trace(path: impl AsRef<Path>) -> Result<trace::Trace, error::SimErro
     let recorded = trace::Trace::from_json(&raw)?;
 
     Ok(recorded)
+}
+
+/// Reads and validates a `.trace` v1 file while preserving path-attributed load error causes.
+pub(crate) fn load_trace_for_suite(
+    path: &Path,
+) -> Result<trace::Trace, error::TraceSuiteLoadError> {
+    let raw = fs::read_to_string(path).map_err(|source| error::TraceSuiteLoadError::FileIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let recorded = trace::Trace::from_json(&raw).map_err(|source| {
+        error::TraceSuiteLoadError::InvalidTrace {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+
+    Ok(recorded)
+}
+
+/// Atomically writes `recorded` as `.trace` v1 JSON to `path`, preserving the failing path on
+/// I/O errors.
+///
+/// # Errors
+///
+/// Returns [`TraceSaveError::Core`] if encoding fails, or [`TraceSaveError::FileIo`] if creating,
+/// writing, syncing, or renaming the temporary or destination file fails.
+pub fn save_trace_with_path(
+    path: impl AsRef<Path>,
+    recorded: &trace::Trace,
+) -> Result<(), TraceSaveError> {
+    let json = recorded.to_json()?;
+
+    write_trace_atomic_with_path(path.as_ref(), json.as_bytes())
+        .map_err(|(path, source)| TraceSaveError::FileIo { path, source })
 }
 
 /// Atomically writes `recorded` as `.trace` v1 JSON to `path`.
@@ -98,6 +152,10 @@ pub(crate) async fn save_trace_if_set(
 }
 
 fn write_trace_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_trace_atomic_with_path(path, bytes).map_err(|(_path, err)| err)
+}
+
+fn write_trace_atomic_with_path(path: &Path, bytes: &[u8]) -> Result<(), (PathBuf, io::Error)> {
     let parent = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -114,12 +172,12 @@ fn write_trace_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(err);
+        return Err((tmp, err));
     }
 
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(err);
+        return Err((path.to_path_buf(), err));
     }
 
     if let Ok(dir) = fs::File::open(parent) {
@@ -129,7 +187,10 @@ fn write_trace_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn open_unique_temp(parent: &Path, stem: &str) -> io::Result<(PathBuf, fs::File)> {
+fn open_unique_temp(
+    parent: &Path,
+    stem: &str,
+) -> Result<(PathBuf, fs::File), (PathBuf, io::Error)> {
     let pid = process::id();
     let mut last_err = None;
 
@@ -144,16 +205,19 @@ fn open_unique_temp(parent: &Path, stem: &str) -> io::Result<(PathBuf, fs::File)
         {
             Ok(file) => return Ok((tmp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                last_err = Some(err);
+                last_err = Some((tmp, err));
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err((tmp, err)),
         }
     }
 
     Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "exhausted temporary trace file names",
+        (
+            parent.to_path_buf(),
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary trace file names",
+            ),
         )
     }))
 }

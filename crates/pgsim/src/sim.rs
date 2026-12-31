@@ -136,50 +136,51 @@ pub enum SimRunState<P> {
 
 /// Result returned by [`SimBuilder::run_with_policy`], preserving the owned scheduling policy `P`
 /// even when the broker stopped early (such as `SleepSetPruned` or `ScheduleDiverged`).
+///
+/// Wraps [`SimRunState<P>`] so `(Ok(_), None)` is unrepresentable in the public API.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct SimRunOutput<P> {
-    /// Completed simulation outcome or fatal error.
-    pub outcome: Result<SimOutcome, error::SimError>,
-    /// Owned scheduling policy recovered from the runtime, if the runtime started and shut down.
-    pub policy: Option<P>,
+    state: SimRunState<P>,
 }
 
 impl<P> SimRunOutput<P> {
-    pub(crate) const fn completed(outcome: SimOutcome, policy: P) -> Self {
+    pub(crate) fn completed(outcome: SimOutcome, policy: P) -> Self {
         Self {
-            outcome: Ok(outcome),
-            policy: Some(policy),
+            state: SimRunState::Completed {
+                outcome: Box::new(outcome),
+                policy,
+            },
         }
     }
 
     pub(crate) const fn failed_with_policy(error: error::SimError, policy: P) -> Self {
         Self {
-            outcome: Err(error),
-            policy: Some(policy),
+            state: SimRunState::FailedWithPolicy { error, policy },
         }
     }
 
     pub(crate) const fn failed_before_start(error: error::SimError) -> Self {
         Self {
-            outcome: Err(error),
-            policy: None,
+            state: SimRunState::FailedBeforeStart { error },
         }
     }
 
-    /// Consumes this output into a [`SimRunState<P>`], mapping an externally constructed
-    /// `(Ok(_), None)` state to [`proxy_error::ProxyError::BrokerClosed`].
+    /// Consumes this output into its validated [`SimRunState<P>`].
     pub fn into_state(self) -> SimRunState<P> {
-        match (self.outcome, self.policy) {
-            (Ok(outcome), Some(policy)) => SimRunState::Completed {
-                outcome: Box::new(outcome),
-                policy,
-            },
-            (Err(error), Some(policy)) => SimRunState::FailedWithPolicy { error, policy },
-            (Err(error), None) => SimRunState::FailedBeforeStart { error },
-            (Ok(_), None) => SimRunState::FailedBeforeStart {
-                error: error::SimError::Proxy(proxy_error::ProxyError::BrokerClosed),
-            },
+        self.state
+    }
+
+    /// Consumes this output and discards the recovered scheduling policy, returning only the
+    /// simulation outcome or error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`error::SimError`] if the simulation failed or stopped early.
+    pub fn into_outcome(self) -> Result<SimOutcome, error::SimError> {
+        match self.state {
+            SimRunState::Completed { outcome, .. } => Ok(*outcome),
+            SimRunState::FailedWithPolicy { error, .. }
+            | SimRunState::FailedBeforeStart { error } => Err(error),
         }
     }
 }
@@ -192,27 +193,27 @@ impl SimRunOutput<policy::dpor::DporPolicy> {
     ///
     /// Propagates any [`error::SimError`] other than `SleepSetPruned` or `ScheduleDiverged`.
     pub fn into_dpor_outcome(self) -> Result<crate::explore::DporRunOutcome, error::SimError> {
-        match (self.outcome, self.policy) {
-            (Ok(outcome), Some(policy)) => Ok(crate::explore::DporRunOutcome::Completed {
-                outcome: Box::new(outcome),
+        match self.state {
+            SimRunState::Completed { outcome, policy } => {
+                Ok(crate::explore::DporRunOutcome::Completed { outcome, policy })
+            }
+            SimRunState::FailedWithPolicy {
+                error:
+                    error::SimError::Core(core_error::CoreError::SleepSetPruned)
+                    | error::SimError::Proxy(proxy_error::ProxyError::Core(
+                        core_error::CoreError::SleepSetPruned,
+                    )),
                 policy,
-            }),
-            (
-                Err(error::SimError::Proxy(proxy_error::ProxyError::Core(
-                    core_error::CoreError::SleepSetPruned,
-                ))),
-                Some(policy),
-            ) => Ok(crate::explore::DporRunOutcome::SleepSetPruned { policy }),
-            (
-                Err(error::SimError::Proxy(proxy_error::ProxyError::Core(
-                    core_error::CoreError::ScheduleDiverged { expected },
-                ))),
-                _,
-            ) => Ok(crate::explore::DporRunOutcome::ScheduleDiverged { expected }),
-            (Err(err), _) => Err(err),
-            (Ok(_), None) => Err(error::SimError::Proxy(
-                proxy_error::ProxyError::BrokerClosed,
-            )),
+            } => Ok(crate::explore::DporRunOutcome::SleepSetPruned { policy }),
+            SimRunState::FailedWithPolicy { error, .. }
+            | SimRunState::FailedBeforeStart { error } => {
+                match error.schedule_diverged_expected() {
+                    Some(expected) => {
+                        Ok(crate::explore::DporRunOutcome::ScheduleDiverged { expected })
+                    }
+                    None => Err(error),
+                }
+            }
         }
     }
 }
@@ -226,12 +227,18 @@ impl SimRunOutput<policy::coverage::CoveragePolicy> {
     ///
     /// Propagates any [`error::SimError`] other than `ChoiceDiverged`.
     pub fn into_fuzz_outcome(self) -> Result<crate::fuzz::FuzzRunOutcome, error::SimError> {
-        match self.outcome {
-            Ok(outcome) => Ok(crate::fuzz::FuzzRunOutcome::Completed(Box::new(outcome))),
-            Err(error::SimError::Proxy(proxy_error::ProxyError::Core(
-                core_error::CoreError::ChoiceDiverged { .. },
-            ))) => Ok(crate::fuzz::FuzzRunOutcome::ChoiceDiverged),
-            Err(err) => Err(err),
+        match self.state {
+            SimRunState::Completed { outcome, .. } => {
+                Ok(crate::fuzz::FuzzRunOutcome::Completed(outcome))
+            }
+            SimRunState::FailedWithPolicy { error, .. }
+            | SimRunState::FailedBeforeStart { error } => {
+                if error.choice_diverged_index().is_some() {
+                    Ok(crate::fuzz::FuzzRunOutcome::ChoiceDiverged)
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 }
@@ -455,7 +462,7 @@ where
     /// Returns [`error::SimError`] if no workers were registered, duplicate worker IDs were
     /// provided, doctor preflight failed, a proxy/control error occurred, or a worker panicked.
     pub async fn run(self) -> Result<SimOutcome, error::SimError> {
-        self.run_with_policy().await.outcome
+        self.run_with_policy().await.into_outcome()
     }
 
     /// Runs the simulation and returns [`SimRunOutput<P>`] so the owned scheduling policy `P` is
@@ -634,14 +641,15 @@ where
                     worker_results.insert(id, WorkerResult::Failed(msg));
                 }
                 Err(join_err) => {
-                    let worker = task_workers
-                        .get(&join_err.id())
-                        .copied()
-                        .unwrap_or(ids::WorkerId(0));
-
-                    return Err(error::SimError::WorkerPanicked {
-                        worker,
-                        detail: join_err.to_string(),
+                    return Err(match task_workers.get(&join_err.id()).copied() {
+                        Some(worker) => error::SimError::WorkerPanicked {
+                            worker,
+                            detail: join_err.to_string(),
+                        },
+                        None => error::SimError::Io(std::io::Error::other(format!(
+                            "worker task failed for unknown task id {}: {join_err}",
+                            join_err.id()
+                        ))),
                     });
                 }
             }
@@ -702,5 +710,47 @@ mod tests {
 
         assert_eq!(builder.config.mode, policy::ExplorationMode::Scripted);
         assert_eq!(builder.config.seed, target);
+    }
+
+    #[test]
+    fn sim_run_output_maps_core_and_top_level_divergence_variants() {
+        let dpor_div = SimRunOutput::<policy::dpor::DporPolicy>::failed_before_start(
+            error::SimError::ScheduleDiverged {
+                expected: Some(ids::WorkerId(2)),
+            },
+        );
+        assert!(matches!(
+            dpor_div.into_dpor_outcome(),
+            Ok(crate::explore::DporRunOutcome::ScheduleDiverged {
+                expected: Some(ids::WorkerId(2))
+            })
+        ));
+
+        let dpor_core_div = SimRunOutput::<policy::dpor::DporPolicy>::failed_before_start(
+            error::SimError::Core(core_error::CoreError::ScheduleDiverged { expected: None }),
+        );
+        assert!(matches!(
+            dpor_core_div.into_dpor_outcome(),
+            Ok(crate::explore::DporRunOutcome::ScheduleDiverged { expected: None })
+        ));
+
+        let dpor_pruned = SimRunOutput::<policy::dpor::DporPolicy>::failed_with_policy(
+            error::SimError::Core(core_error::CoreError::SleepSetPruned),
+            policy::dpor::DporPolicy::new(policy::dpor::DporConfig::new(crate::nz!(1))),
+        );
+        assert!(matches!(
+            dpor_pruned.into_dpor_outcome(),
+            Ok(crate::explore::DporRunOutcome::SleepSetPruned { .. })
+        ));
+
+        let fuzz_div = SimRunOutput::<policy::coverage::CoveragePolicy>::failed_before_start(
+            error::SimError::Core(core_error::CoreError::ChoiceDiverged {
+                index: choice::ChoiceIndex(1),
+            }),
+        );
+        assert!(matches!(
+            fuzz_div.into_fuzz_outcome(),
+            Ok(crate::fuzz::FuzzRunOutcome::ChoiceDiverged)
+        ));
     }
 }

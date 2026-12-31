@@ -20,6 +20,7 @@ import {
   resolveBinary,
   shrink,
   sweep,
+  verify,
 } from "../src/index.ts";
 import type {
   ExploreOutcome,
@@ -28,6 +29,15 @@ import type {
   ShrinkOutcome,
   SqlFingerprint,
   SweepOutcome,
+  VerifyEntryResult,
+  VerifyFailedEntryResult,
+  VerifyFailedResult,
+  VerifyOptions,
+  VerifyOutcome,
+  VerifyPassedEntryResult,
+  VerifyPassedResult,
+  VerifyResult,
+  VerifyTraceStatus,
 } from "../src/index.ts";
 import {
   buildExploreArgs,
@@ -35,6 +45,7 @@ import {
   buildReplayArgs,
   buildShrinkArgs,
   buildSweepArgs,
+  buildVerifyArgs,
 } from "../src/runner-args.ts";
 import {
   parseEnvelope,
@@ -43,7 +54,9 @@ import {
   parseReplayResult,
   parseShrinkResult,
   parseSweepResult,
+  parseVerifyResult,
 } from "../src/runner-decode.ts";
+import { assertTracesPass, formatVerifyFailure, replayTraces } from "../src/test-helpers.ts";
 import { redactUrlCredentials } from "../src/url.ts";
 import {
   CLI_SCHEMA_VERSION,
@@ -81,6 +94,7 @@ import {
   parseSiteKind,
   parseSqlFingerprint,
   parseStepIndex,
+  parseVerifyTraceStatus,
   parseWorkerId,
   platformPackageName,
   rewriteEndpointWithAppName,
@@ -3094,6 +3108,806 @@ exit 0
       }
     }
     rpcServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("buildVerifyArgs builds exact verify CLI flags and rejects invalid inputs", () => {
+  const upstream = "postgres://postgres@127.0.0.1:5432/db";
+
+  assert.deepEqual(buildVerifyArgs("./traces", ["node", "harness.js"], { upstream }), [
+    "verify",
+    "./traces",
+    "--upstream",
+    upstream,
+    "--",
+    "node",
+    "harness.js",
+  ]);
+
+  // Omitting upstream (or options altogether) omits --upstream so CLI falls back to DATABASE_URL.
+  assert.deepEqual(buildVerifyArgs("./traces", ["node", "harness.js"]), [
+    "verify",
+    "./traces",
+    "--",
+    "node",
+    "harness.js",
+  ]);
+  assert.deepEqual(buildVerifyArgs("./traces", ["node", "harness.js"], { failFast: true }), [
+    "verify",
+    "./traces",
+    "--fail-fast",
+    "--",
+    "node",
+    "harness.js",
+  ]);
+
+  const fullOptions: VerifyOptions = {
+    upstream: parsePostgresEndpoint(upstream),
+    setupSql: "CREATE TABLE t(id int);",
+    resetSql: "TRUNCATE t;",
+    faultPolicy: "permissive",
+    divergence: "fallback",
+    failFast: true,
+    extraArgs: ["--compact"],
+    timeoutMs: 5_000,
+  };
+  assert.deepEqual(buildVerifyArgs("traces/suite", ["node", "h.js", "--flag"], fullOptions), [
+    "verify",
+    "traces/suite",
+    "--divergence",
+    "fallback",
+    "--fault-policy",
+    "permissive",
+    "--fail-fast",
+    "--upstream",
+    upstream,
+    "--setup-sql",
+    "CREATE TABLE t(id int);",
+    "--reset-sql",
+    "TRUNCATE t;",
+    "--compact",
+    "--",
+    "node",
+    "h.js",
+    "--flag",
+  ]);
+
+  // failFast: false omits --fail-fast; leading-dash traceDir guarded to './<dir>';
+  // traceOut is ignored even if passed via an unchecked cast.
+  assert.deepEqual(
+    buildVerifyArgs("-odd-traces", ["true"], {
+      upstream,
+      failFast: false,
+      traceOut: "/tmp/ignored.trace",
+    } as VerifyOptions),
+    ["verify", "./-odd-traces", "--upstream", upstream, "--", "true"],
+  );
+
+  // Compile-time check for re-exported verify types and parseVerifyTraceStatus.
+  const _vo: VerifyOutcome = "passed";
+  const _vs: VerifyTraceStatus = parseVerifyTraceStatus("diverged");
+  assert.equal(_vo, "passed");
+  assert.equal(_vs, "diverged");
+  assert.throws(() => parseVerifyTraceStatus("bogus", "results[0].status"), ParseError);
+
+  assert.throws(() => buildVerifyArgs("", ["true"], { upstream }), ParseError);
+  assert.throws(() => buildVerifyArgs("   ", ["true"], { upstream }), ParseError);
+  assert.throws(() => buildVerifyArgs("./traces", [], { upstream }), ParseError);
+  assert.throws(
+    () => buildVerifyArgs("./traces", ["true"], { upstream, divergence: "skip" as "strict" }),
+    ParseError,
+  );
+  assert.throws(
+    () => buildVerifyArgs("./traces", ["true"], { upstream, faultPolicy: "lax" as "strict" }),
+    ParseError,
+  );
+  assert.throws(
+    () =>
+      buildVerifyArgs("./traces", ["true"], {
+        upstream,
+        failFast: "yes" as unknown as boolean,
+      }),
+    ParseError,
+  );
+  assert.throws(
+    () => buildVerifyArgs("./traces", ["true"], { upstream, extraArgs: ["--"] }),
+    ParseError,
+  );
+});
+
+test("parseVerifyResult decodes passed, failed, diverged/error envelopes and rejects malformed inputs", () => {
+  const mkExec = (exitCode: number, payload: unknown) => ({
+    exitCode,
+    stdout: JSON.stringify(payload),
+    stderr: "",
+  });
+
+  // Passing envelope with exit code 0.
+  const passedEntry = {
+    name: "01_ok.trace",
+    path: "traces/01_ok.trace",
+    status: "passed",
+    duration_ms: 12,
+    observed_site_count: 3,
+    faults_fired: [{ worker: 1, site_index: 0, kind: "ambiguous_commit" }],
+    deadlocks: [],
+    choices: [{ index: 0, worker: 1, domain_len: 2, value: 1 }],
+    coverage_features: 4,
+  };
+  const passed: VerifyResult = parseVerifyResult(
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 15,
+      data: {
+        traces_replayed: 1,
+        passed_count: 1,
+        failed_count: 0,
+        results: [passedEntry],
+      },
+    }),
+  );
+  assert.equal(passed.ok, true);
+  assert.equal(passed.outcome, "passed");
+  assert.equal(passed.exitCode, 0);
+  assert.equal(passed.durationMs, 15);
+  assert.equal(passed.tracesReplayed, 1);
+  assert.equal(passed.passedCount, 1);
+  assert.equal(passed.failedCount, 0);
+  assert(Object.isFrozen(passed.raw));
+  const _typedPassed: VerifyPassedResult = passed;
+  const _passedExit: 0 = _typedPassed.exitCode;
+  const _passedFailedCount: 0 = _typedPassed.failedCount;
+  assert.equal(_passedExit, 0);
+  assert.equal(_passedFailedCount, 0);
+  assert.equal(_typedPassed.results.length, 1);
+  const firstEntry: VerifyPassedEntryResult = _typedPassed.results[0]!;
+  const _asUnion: VerifyEntryResult = firstEntry;
+  assert.equal(_asUnion.status, "passed");
+  assert.equal(firstEntry.name, "01_ok.trace");
+  assert.equal(firstEntry.path, "traces/01_ok.trace");
+  assert.equal(firstEntry.status, "passed");
+  assert.equal(firstEntry.durationMs, 12);
+  assert.equal(firstEntry.observedSiteCount, 3);
+  assert.equal(firstEntry.coverageFeatures, 4);
+  assert.deepEqual(firstEntry.faultsFired, [
+    { worker: parseWorkerId(1), site_index: 0, kind: "ambiguous_commit" },
+  ]);
+  assert.deepEqual(firstEntry.choices, [
+    { index: 0, worker: parseWorkerId(1), domain_len: 2, value: 1 },
+  ]);
+  assert.equal("reason" in firstEntry, false);
+
+  // Domain-failure envelope (exit code 1) with invariant failure diagnostics.
+  const failed: VerifyResult = parseVerifyResult({
+    exitCode: 1,
+    stderr: "verify stderr",
+    stdout: JSON.stringify({
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 40,
+      data: {
+        traces_replayed: 2,
+        passed_count: 1,
+        failed_count: 1,
+        results: [
+          passedEntry,
+          {
+            name: "02_bad.trace",
+            path: "traces/02_bad.trace",
+            status: "failed",
+            duration_ms: 25,
+            reason: "harness exited with status 1",
+            observed_site_count: 2,
+            faults_fired: [],
+            deadlocks: [[1, 2]],
+            choices: [],
+            coverage_features: 2,
+            harness_stdout_tail: "out-tail",
+            harness_stderr_tail: "err-tail",
+            harness_exit_code: 1,
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.stderr, "verify stderr");
+  assert.equal(failed.passedCount, 1);
+  assert.equal(failed.failedCount, 1);
+  const _typedFailed: VerifyFailedResult = failed;
+  const _failedExit: 1 | 3 = _typedFailed.exitCode;
+  assert.equal(_failedExit, 1);
+  const failedEntry = _typedFailed.results[1];
+  assert(failedEntry !== undefined && failedEntry.status !== "passed");
+  const _narrowedFailed: VerifyFailedEntryResult = failedEntry;
+  assert.equal(_narrowedFailed.status, "failed");
+  assert.equal(_narrowedFailed.reason, "harness exited with status 1");
+  assert.equal(_narrowedFailed.harnessStdoutTail, "out-tail");
+  assert.equal(_narrowedFailed.harnessStderrTail, "err-tail");
+  assert.equal(_narrowedFailed.harnessExitCode, 1);
+  assert.deepEqual(_narrowedFailed.deadlocks, [[parseWorkerId(1), parseWorkerId(2)]]);
+
+  // Runtime/divergence envelope (exit code 3) with diverged and error statuses.
+  const diverged = parseVerifyResult(
+    mkExec(3, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 30,
+      data: {
+        traces_replayed: 2,
+        passed_count: 0,
+        failed_count: 2,
+        results: [
+          {
+            name: "01_div.trace",
+            path: "traces/01_div.trace",
+            status: "diverged",
+            duration_ms: 10,
+            reason: "schedule diverged at step 4",
+            observed_site_count: 0,
+            faults_fired: [],
+            deadlocks: [],
+            choices: [],
+            coverage_features: 0,
+          },
+          {
+            name: "02_err.trace",
+            path: "traces/02_err.trace",
+            status: "error",
+            duration_ms: 20,
+            reason: "connection refused",
+            observed_site_count: 0,
+            faults_fired: [],
+            deadlocks: [],
+            choices: [],
+            coverage_features: 0,
+          },
+        ],
+      },
+    }),
+  );
+  assert.equal(diverged.ok, false);
+  assert.equal(diverged.exitCode, 3);
+  assert.equal(diverged.results[0]?.status, "diverged");
+  assert.equal(diverged.results[1]?.status, "error");
+
+  // CLI error envelope (e.g., empty_trace_suite exit code 2).
+  assert.throws(
+    () =>
+      parseVerifyResult(
+        mkExec(2, {
+          schema_version: 1,
+          command: "verify",
+          outcome: "error",
+          error: { code: "empty_trace_suite", message: "trace suite contains no .trace files" },
+        }),
+      ),
+    (err: unknown) =>
+      err instanceof SidecarError &&
+      err.code === "PROCESS_EXITED" &&
+      err.errorCode === "empty_trace_suite" &&
+      err.exitCode === 2,
+  );
+
+  // Invalid JSON output.
+  assert.throws(
+    () => parseVerifyResult({ exitCode: 0, stdout: "{not-json", stderr: "" }),
+    (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+  );
+
+  // Wrong command.
+  assert.throws(
+    () =>
+      parseVerifyResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "replay",
+          outcome: "passed",
+          duration_ms: 1,
+          data: { traces_replayed: 0, passed_count: 0, failed_count: 0, results: [] },
+        }),
+      ),
+    (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+  );
+
+  // Wrong schema_version.
+  assert.throws(
+    () =>
+      parseVerifyResult(
+        mkExec(0, {
+          schema_version: 99,
+          command: "verify",
+          outcome: "passed",
+          duration_ms: 1,
+          data: { traces_replayed: 0, passed_count: 0, failed_count: 0, results: [] },
+        }),
+      ),
+    (err: unknown) =>
+      err instanceof SidecarError &&
+      err.code === "PROTOCOL_MISMATCH" &&
+      err.serverVersion === 99 &&
+      err.expectedVersion === CLI_SCHEMA_VERSION,
+  );
+
+  // Empty or whitespace-only name or path rejected.
+  for (const field of ["name", "path"] as const) {
+    for (const badVal of ["", "   \t\n"]) {
+      const entry: Record<string, unknown> = {
+        name: "01.trace",
+        path: "traces/01.trace",
+        status: "passed",
+        duration_ms: 1,
+        observed_site_count: 0,
+        faults_fired: [],
+        deadlocks: [],
+        choices: [],
+        coverage_features: 0,
+      };
+      entry[field] = badVal;
+      assert.throws(
+        () =>
+          parseVerifyResult(
+            mkExec(0, {
+              schema_version: 1,
+              command: "verify",
+              outcome: "passed",
+              duration_ms: 1,
+              data: { traces_replayed: 1, passed_count: 1, failed_count: 0, results: [entry] },
+            }),
+          ),
+        (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+      );
+    }
+  }
+
+  // Passed entries reject reason and harness_* diagnostics; non-passed entries require non-empty reason.
+  for (const forbidden of [
+    ["reason", "should not be present"],
+    ["harness_stdout_tail", "out"],
+    ["harness_stderr_tail", "err"],
+    ["harness_exit_code", 1],
+  ] as const) {
+    assert.throws(
+      () =>
+        parseVerifyResult(
+          mkExec(0, {
+            schema_version: 1,
+            command: "verify",
+            outcome: "passed",
+            duration_ms: 1,
+            data: {
+              traces_replayed: 1,
+              passed_count: 1,
+              failed_count: 0,
+              results: [{ ...passedEntry, [forbidden[0]]: forbidden[1] }],
+            },
+          }),
+        ),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes(`'${forbidden[0]}'`) &&
+        err.message.includes("results[0]"),
+    );
+  }
+
+  for (const status of ["failed", "diverged", "error"] as const) {
+    const exitCode = status === "failed" ? 1 : 3;
+    for (const badReason of [undefined, "", "   ", 123] as const) {
+      const entry: Record<string, unknown> = { ...passedEntry, status };
+      if (badReason !== undefined) {
+        entry.reason = badReason;
+      }
+      assert.throws(
+        () =>
+          parseVerifyResult(
+            mkExec(exitCode, {
+              schema_version: 1,
+              command: "verify",
+              outcome: "failed",
+              duration_ms: 1,
+              data: { traces_replayed: 1, passed_count: 0, failed_count: 1, results: [entry] },
+            }),
+          ),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.code === "PROTOCOL_ERROR" &&
+          err.message.includes("results[0].reason"),
+      );
+    }
+  }
+
+  // Unknown entry key rejected with entry index.
+  assert.throws(
+    () =>
+      parseVerifyResult(
+        mkExec(0, {
+          schema_version: 1,
+          command: "verify",
+          outcome: "passed",
+          duration_ms: 1,
+          data: {
+            traces_replayed: 1,
+            passed_count: 1,
+            failed_count: 0,
+            results: [{ ...passedEntry, extra_key: true }],
+          },
+        }),
+      ),
+    (err: unknown) =>
+      err instanceof SidecarError &&
+      err.code === "PROTOCOL_ERROR" &&
+      err.message.includes("'extra_key'") &&
+      err.message.includes("results[0]"),
+  );
+
+  // Entry field error paths include results[i], and harness_exit_code is bounded to int32.
+  for (const [entry, expectedSubstr] of [
+    [{ ...passedEntry, duration_ms: -1 }, "results[1].duration_ms"],
+    [{ ...passedEntry, deadlocks: [[]] }, "results[1].deadlocks[0]"],
+    [
+      { ...passedEntry, status: "failed", reason: "boom", harness_exit_code: 2_147_483_648 },
+      "results[1].harness_exit_code",
+    ],
+    [
+      { ...passedEntry, status: "failed", reason: "boom", harness_exit_code: -2_147_483_649 },
+      "results[1].harness_exit_code",
+    ],
+    [
+      { ...passedEntry, status: "failed", reason: "boom", harness_stderr_tail: 42 },
+      "results[1].harness_stderr_tail",
+    ],
+  ] as const) {
+    const isFail = "status" in entry && entry.status === "failed";
+    assert.throws(
+      () =>
+        parseVerifyResult(
+          mkExec(isFail ? 1 : 0, {
+            schema_version: 1,
+            command: "verify",
+            outcome: isFail ? "failed" : "passed",
+            duration_ms: 1,
+            data: {
+              traces_replayed: 2,
+              passed_count: isFail ? 1 : 2,
+              failed_count: isFail ? 1 : 0,
+              results: [passedEntry, entry],
+            },
+          }),
+        ),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes(expectedSubstr),
+      `expected error containing ${expectedSubstr}`,
+    );
+  }
+
+  // Unexpected outcome and contradictory (exitCode, outcome).
+  for (const bad of [
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "all_passed",
+      duration_ms: 1,
+      data: { traces_replayed: 0, passed_count: 0, failed_count: 0, results: [] },
+    }),
+    mkExec(1, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: { traces_replayed: 0, passed_count: 0, failed_count: 0, results: [] },
+    }),
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: { traces_replayed: 0, passed_count: 0, failed_count: 0, results: [] },
+    }),
+    // Exit 1 with diverged/error entry.
+    mkExec(1, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "diverged", reason: "step mismatch" }],
+      },
+    }),
+    // Exit 3 with failed-only entry.
+    mkExec(3, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "failed", reason: "boom" }],
+      },
+    }),
+    // Unexpected non-zero exit codes (2, 42) with outcome "failed".
+    mkExec(2, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "failed", reason: "boom" }],
+      },
+    }),
+    mkExec(42, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "failed", reason: "boom" }],
+      },
+    }),
+    // Invalid entry status.
+    mkExec(1, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "failed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "unknown" }],
+      },
+    }),
+    // Count inconsistencies.
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: { traces_replayed: 2, passed_count: 1, failed_count: 0, results: [passedEntry] },
+    }),
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: { traces_replayed: 2, passed_count: 1, failed_count: 1, results: [passedEntry] },
+    }),
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 0,
+        failed_count: 1,
+        results: [{ ...passedEntry, status: "failed" }],
+      },
+    }),
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 1,
+        failed_count: 0,
+        results: [{ ...passedEntry, status: "failed" }],
+      },
+    }),
+    // Missing results array.
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: { traces_replayed: 0, passed_count: 0, failed_count: 0 },
+    }),
+    // Missing entry name.
+    mkExec(0, {
+      schema_version: 1,
+      command: "verify",
+      outcome: "passed",
+      duration_ms: 1,
+      data: {
+        traces_replayed: 1,
+        passed_count: 1,
+        failed_count: 0,
+        results: [{ ...passedEntry, name: 123 }],
+      },
+    }),
+  ]) {
+    assert.throws(
+      () => parseVerifyResult(bad),
+      (err: unknown) => err instanceof SidecarError && err.code === "PROTOCOL_ERROR",
+      bad.stdout,
+    );
+  }
+});
+
+test("verify, replayTraces, and assertTracesPass run end-to-end against mock CLI", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-verify-"));
+  const argsFile = path.join(tmpDir, "args.json");
+  const upstream = "postgres://postgres@127.0.0.1:5432/db";
+
+  const makeScript = (name: string, body: string): string => {
+    const filePath = path.join(tmpDir, name);
+    fs.writeFileSync(filePath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+    return filePath;
+  };
+
+  try {
+    const passScript = makeScript(
+      "verify-pass.mjs",
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "verify",
+  outcome: "passed",
+  duration_ms: 18,
+  data: {
+    traces_replayed: 1,
+    passed_count: 1,
+    failed_count: 0,
+    results: [{
+      name: "01_happy.trace",
+      path: "./traces/01_happy.trace",
+      status: "passed",
+      duration_ms: 16,
+      observed_site_count: 2,
+      faults_fired: [],
+      deadlocks: [],
+      choices: [],
+      coverage_features: 3
+    }]
+  }
+}));`,
+    );
+
+    const direct = await verify("./traces", ["node", "app.js"], {
+      binary: passScript,
+      upstream,
+      resetSql: "TRUNCATE t;",
+      divergence: "strict",
+      faultPolicy: "strict",
+      failFast: true,
+    });
+    assert.equal(direct.ok, true);
+    assert.equal(direct.passedCount, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(argsFile, "utf8")), [
+      "verify",
+      "./traces",
+      "--divergence",
+      "strict",
+      "--fault-policy",
+      "strict",
+      "--fail-fast",
+      "--upstream",
+      upstream,
+      "--reset-sql",
+      "TRUNCATE t;",
+      "--",
+      "node",
+      "app.js",
+    ]);
+
+    const replayedOk = await replayTraces("./traces", ["node", "app.js"], {
+      binary: passScript,
+      upstream,
+    });
+    assert.equal(replayedOk.ok, true);
+
+    const assertedOk: VerifyPassedResult = await assertTracesPass("./traces", ["node", "app.js"], {
+      binary: passScript,
+      upstream,
+    });
+    assert.equal(assertedOk.ok, true);
+    assert.equal(assertedOk.exitCode, 0);
+    assert.equal(assertedOk.failedCount, 0);
+    assert.equal(assertedOk.tracesReplayed, 1);
+
+    // Verify omitting upstream relies on DATABASE_URL without emitting --upstream.
+    const envOnly = await verify("./traces", ["node", "app.js"], { binary: passScript });
+    assert.equal(envOnly.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(argsFile, "utf8")), [
+      "verify",
+      "./traces",
+      "--",
+      "node",
+      "app.js",
+    ]);
+
+    const failScript = makeScript(
+      "verify-fail.mjs",
+      `process.stdout.write(JSON.stringify({
+  schema_version: 1,
+  command: "verify",
+  outcome: "failed",
+  duration_ms: 22,
+  data: {
+    traces_replayed: 2,
+    passed_count: 1,
+    failed_count: 1,
+    results: [
+      {
+        name: "01_happy.trace",
+        path: "./traces/01_happy.trace",
+        status: "passed",
+        duration_ms: 10,
+        observed_site_count: 1,
+        faults_fired: [],
+        deadlocks: [],
+        choices: [],
+        coverage_features: 1
+      },
+      {
+        name: "02_regression.trace",
+        path: "./traces/02_regression.trace",
+        status: "failed",
+        duration_ms: 12,
+        reason: "invariant violated",
+        observed_site_count: 2,
+        faults_fired: [],
+        deadlocks: [],
+        choices: [],
+        coverage_features: 2,
+        harness_exit_code: 42,
+        harness_stdout_tail: "step 2 completed\\n",
+        harness_stderr_tail: "balance dropped below zero\\n"
+      }
+    ]
+  }
+}));
+process.exitCode = 1;`,
+    );
+
+    const replayedFail = await replayTraces("./traces", ["node", "app.js"], {
+      binary: failScript,
+      upstream,
+    });
+    assert.equal(replayedFail.ok, false);
+    assert.equal(replayedFail.failedCount, 1);
+    const formatted = formatVerifyFailure("./traces", replayedFail);
+    assert.match(formatted, /stdout: step 2 completed/);
+    assert.match(formatted, /stderr: balance dropped below zero/);
+
+    await assert.rejects(
+      () => assertTracesPass("./traces", ["node", "app.js"], { binary: failScript, upstream }),
+      (err: unknown) => {
+        assert(err instanceof Error);
+        assert.match(err.message, /\.\/traces/);
+        assert.match(err.message, /1\/2 failed/);
+        assert.match(err.message, /exitCode=1/);
+        assert.match(err.message, /02_regression\.trace \[failed\]: invariant violated/);
+        assert.match(err.message, /harness_exit_code: 42/);
+        assert.match(err.message, /stdout: step 2 completed/);
+        assert.match(err.message, /stderr: balance dropped below zero/);
+        return true;
+      },
+    );
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -78,7 +78,13 @@ async fn explore_finds_hidden_choice_branch_writes_trace_and_outputs_json() {
         assert_eq!(env.data.choices.len(), 2);
         assert_eq!(env.data.choices[0].value(), choice::ChoiceValue(1));
         assert_eq!(env.data.choices[1].value(), choice::ChoiceValue(1));
-        assert!(env.data.next_commands.is_some());
+        assert!(
+            env.data
+                .saved_trace
+                .as_ref()
+                .and_then(|s| s.next_commands.as_ref())
+                .is_some()
+        );
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -339,14 +345,20 @@ async fn fuzz_finds_ambiguous_commit_writes_trace_and_outputs_json() {
         let env: output::CommandEnvelope<output::FuzzFailureFoundData> =
             serde_json::from_value(raw).unwrap();
         assert_eq!(env.outcome, "failure_found");
-        assert!(env.data.coverage_features > 0);
+        assert!(env.data.summary.metrics.coverage_features > 0);
         assert!(
-            !env.data.faults_fired.is_empty(),
+            !env.data.summary.faults_fired.is_empty(),
             "expected non-empty faults_fired in JSON output: {:?}",
             env.data
         );
         assert!(env.data.runs_attempted >= 1);
-        assert!(env.data.next_commands.is_some());
+        assert!(
+            env.data
+                .saved_trace
+                .as_ref()
+                .and_then(|s| s.next_commands.as_ref())
+                .is_some()
+        );
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -420,7 +432,7 @@ async fn fuzz_all_passed_exits_zero_without_writing_trace_and_counts_exact_runs(
         assert_eq!(env.outcome, "all_passed");
         assert_eq!(env.data.runs_executed, 3);
         assert_eq!(env.data.runs_attempted, 3);
-        assert!(env.data.coverage_features > 0);
+        assert!(env.data.summary.metrics.coverage_features > 0);
 
         assert_zero_backends(&db).await;
     })
@@ -531,6 +543,7 @@ async fn fuzz_permissive_policy_injects_serialization_failure_under_read_committ
         assert_eq!(env.outcome, "failure_found");
         assert!(
             env.data
+                .summary
                 .faults_fired
                 .iter()
                 .any(|entry| entry.kind == fault::FaultKind::SerializationFailure),

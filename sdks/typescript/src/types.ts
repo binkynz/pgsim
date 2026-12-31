@@ -73,6 +73,7 @@ export type SamplingStrategy = "uniform" | "prefix";
 export type ExploreDivergence = "fail_fast" | "skip_and_continue";
 export type FaultPolicy = "strict" | "permissive";
 export type ReplayDivergence = "strict" | "fallback";
+export type VerifyTraceStatus = "passed" | "failed" | "diverged" | "error";
 
 const FAULT_KINDS: ReadonlySet<string> = new Set<FaultKind>([
   "ambiguous_commit",
@@ -109,6 +110,12 @@ const EXPLORE_DIVERGENCES: ReadonlySet<string> = new Set<ExploreDivergence>([
 
 const FAULT_POLICIES: ReadonlySet<string> = new Set<FaultPolicy>(["strict", "permissive"]);
 const REPLAY_DIVERGENCES: ReadonlySet<string> = new Set<ReplayDivergence>(["strict", "fallback"]);
+const VERIFY_TRACE_STATUSES: ReadonlySet<string> = new Set<VerifyTraceStatus>([
+  "passed",
+  "failed",
+  "diverged",
+  "error",
+]);
 
 export type ActiveWorkers =
   | { readonly kind: "all" }
@@ -453,6 +460,17 @@ export function parseReplayDivergence(raw: unknown, field = "divergence"): Repla
   }
 
   return raw as ReplayDivergence;
+}
+
+/**
+ * Parse and validate a per-trace {@link VerifyTraceStatus}.
+ */
+export function parseVerifyTraceStatus(raw: unknown, field = "status"): VerifyTraceStatus {
+  if (typeof raw !== "string" || !VERIFY_TRACE_STATUSES.has(raw)) {
+    throw new ParseError(`unexpected ${field} '${String(raw)}'`, field);
+  }
+
+  return raw as VerifyTraceStatus;
 }
 
 /**

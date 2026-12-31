@@ -13,8 +13,10 @@ from .types import (
     ExploreDivergence,
     FaultKind,
     IsolationLevel,
+    MAX_WORKER_ID,
     SiteKind,
     SqlFingerprint,
+    VerifyTraceStatus,
     WorkerId,
     _validate_non_bool_int_range,
 )
@@ -26,8 +28,11 @@ _VALID_SWEEP_OUTCOMES: Final[frozenset[str]] = frozenset(
 _VALID_FUZZ_OUTCOMES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
 _VALID_SHRINK_OUTCOMES: Final[frozenset[str]] = frozenset({"reproduced", "not_reproduced"})
 _VALID_REPLAY_OUTCOMES: Final[frozenset[str]] = frozenset({"passed", "failed"})
+_VALID_VERIFY_OUTCOMES: Final[frozenset[str]] = frozenset({"passed", "failed"})
 _CANONICAL_UINT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
 _MAX_U32: Final[int] = 0xFFFF_FFFF
+_MIN_I32: Final[int] = -(2**31)
+_MAX_I32: Final[int] = 2**31 - 1
 
 __all__ = [
     "ChoiceDecision",
@@ -43,6 +48,9 @@ __all__ = [
     "ShrunkSummary",
     "SweepResult",
     "TriggeredFault",
+    "VerifyEntryResult",
+    "VerifyResult",
+    "VerifyTraceStatus",
 ]
 
 
@@ -424,4 +432,240 @@ class ReplayResult:
             expected=(self.returncode == 0 and self.outcome == "passed"),
             context="ReplayResult",
         )
+        object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))
+
+
+def _validate_deadlock_cycles(deadlocks: object, context: str) -> None:
+    if not isinstance(deadlocks, tuple):
+        raise ValueError(f"{context}.deadlocks must be a tuple of tuples of worker IDs")
+    for cycle_idx, cycle in enumerate(deadlocks):
+        if not isinstance(cycle, tuple) or len(cycle) == 0:
+            raise ValueError(
+                f"{context}.deadlocks[{cycle_idx}] must be a non-empty tuple of worker IDs"
+            )
+        for entry_idx, worker_id in enumerate(cycle):
+            _validate_non_bool_int_range(
+                worker_id,
+                f"{context}.deadlocks[{cycle_idx}][{entry_idx}]",
+                minimum=0,
+                maximum=MAX_WORKER_ID,
+            )
+
+
+def _validate_harness_diagnostics_fields(
+    stdout_tail: object,
+    stderr_tail: object,
+    exit_code: object,
+    context: str,
+) -> None:
+    if stdout_tail is not None and not isinstance(stdout_tail, str):
+        raise ValueError(
+            f"{context}.harness_stdout_tail must be str or None, got {type(stdout_tail).__name__}"
+        )
+    if stderr_tail is not None and not isinstance(stderr_tail, str):
+        raise ValueError(
+            f"{context}.harness_stderr_tail must be str or None, got {type(stderr_tail).__name__}"
+        )
+    if exit_code is not None:
+        _validate_non_bool_int_range(
+            exit_code,
+            f"{context}.harness_exit_code",
+            minimum=_MIN_I32,
+            maximum=_MAX_I32,
+        )
+
+
+def _validate_verify_invariants(
+    *,
+    outcome: str,
+    traces_replayed: int,
+    passed_count: int,
+    failed_count: int,
+    results: tuple[VerifyEntryResult, ...],
+    returncode: int,
+    context: str,
+) -> None:
+    if outcome not in _VALID_VERIFY_OUTCOMES:
+        raise ValueError(f"invalid {context}.outcome {outcome!r}")
+    _validate_non_bool_int_range(traces_replayed, f"{context}.traces_replayed", minimum=0)
+    _validate_non_bool_int_range(passed_count, f"{context}.passed_count", minimum=0)
+    _validate_non_bool_int_range(failed_count, f"{context}.failed_count", minimum=0)
+    if isinstance(returncode, bool) or not isinstance(returncode, int):
+        raise ValueError(f"{context}.returncode must be an int, got {returncode!r}")
+    if not isinstance(results, tuple) or not all(
+        isinstance(entry, VerifyEntryResult) for entry in results
+    ):
+        raise ValueError(f"{context}.results must be a tuple of VerifyEntryResult")
+
+    if traces_replayed != len(results):
+        raise ValueError(
+            f"{context}: traces_replayed ({traces_replayed}) does not match "
+            f"len(results) ({len(results)})"
+        )
+    if passed_count + failed_count != traces_replayed:
+        raise ValueError(
+            f"{context}: passed_count ({passed_count}) + failed_count ({failed_count}) "
+            f"does not equal traces_replayed ({traces_replayed})"
+        )
+
+    actual_passed = sum(1 for entry in results if entry.status == VerifyTraceStatus.PASSED)
+    actual_failed = len(results) - actual_passed
+    if passed_count != actual_passed or failed_count != actual_failed:
+        raise ValueError(
+            f"{context}: counts (passed={passed_count}, failed={failed_count}) do not match "
+            f"results (passed={actual_passed}, failed={actual_failed})"
+        )
+
+    if outcome == "passed" and failed_count != 0:
+        raise ValueError(
+            f"{context}: outcome 'passed' contradicts failed_count={failed_count}"
+        )
+    if outcome == "failed" and failed_count == 0:
+        raise ValueError(f"{context}: outcome 'failed' requires failed_count > 0")
+
+    has_runtime_or_divergence = any(
+        entry.status in (VerifyTraceStatus.DIVERGED, VerifyTraceStatus.ERROR)
+        for entry in results
+    )
+    if returncode == 0:
+        if outcome != "passed" or failed_count != 0 or has_runtime_or_divergence:
+            raise ValueError(
+                f"{context}: exit code 0 contradicts outcome {outcome!r} "
+                f"(failed_count={failed_count})"
+            )
+    elif returncode == 1:
+        if outcome != "failed" or failed_count == 0 or has_runtime_or_divergence:
+            raise ValueError(
+                f"{context}: exit code 1 contradicts outcome {outcome!r} "
+                f"(failed_count={failed_count}, "
+                f"runtime_or_divergence={has_runtime_or_divergence})"
+            )
+    elif returncode == 3:
+        if outcome != "failed" or failed_count == 0 or not has_runtime_or_divergence:
+            raise ValueError(
+                f"{context}: exit code 3 contradicts outcome {outcome!r} "
+                f"(failed_count={failed_count}, "
+                f"runtime_or_divergence={has_runtime_or_divergence})"
+            )
+    else:
+        raise ValueError(
+            f"{context}: unexpected exit code {returncode} for outcome {outcome!r}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyEntryResult:
+    """Typed per-trace result parsed from ``pgsim verify``."""
+
+    name: str
+    path: str
+    status: VerifyTraceStatus
+    duration_ms: int
+    reason: str | None
+    observed_site_count: int
+    faults_fired: tuple[ScheduledFault, ...]
+    deadlocks: tuple[tuple[int, ...], ...]
+    choices: tuple[ChoiceDecision, ...]
+    coverage_features: int
+    harness_stdout_tail: str | None = None
+    harness_stderr_tail: str | None = None
+    harness_exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(
+                f"VerifyEntryResult.name must be a non-empty, non-blank str, got {self.name!r}"
+            )
+        if not isinstance(self.path, str) or not self.path.strip():
+            raise ValueError(
+                f"VerifyEntryResult.path must be a non-empty, non-blank str, got {self.path!r}"
+            )
+        status = VerifyTraceStatus.coerce(self.status)
+        object.__setattr__(self, "status", status)
+        _validate_non_bool_int_range(self.duration_ms, "duration_ms", minimum=0)
+        _validate_non_bool_int_range(
+            self.observed_site_count, "observed_site_count", minimum=0
+        )
+        _validate_non_bool_int_range(
+            self.coverage_features, "coverage_features", minimum=0
+        )
+        if not isinstance(self.faults_fired, tuple) or not all(
+            isinstance(item, ScheduledFault) for item in self.faults_fired
+        ):
+            raise ValueError(
+                "VerifyEntryResult.faults_fired must be a tuple of ScheduledFault"
+            )
+        _validate_deadlock_cycles(self.deadlocks, "VerifyEntryResult")
+        if not isinstance(self.choices, tuple) or not all(
+            isinstance(item, ChoiceDecision) for item in self.choices
+        ):
+            raise ValueError(
+                "VerifyEntryResult.choices must be a tuple of ChoiceDecision"
+            )
+        _validate_harness_diagnostics_fields(
+            self.harness_stdout_tail,
+            self.harness_stderr_tail,
+            self.harness_exit_code,
+            "VerifyEntryResult",
+        )
+        if status == VerifyTraceStatus.PASSED:
+            if self.reason is not None:
+                raise ValueError(
+                    "VerifyEntryResult.reason must be None when status is 'passed'"
+                )
+            if (
+                self.harness_stdout_tail is not None
+                or self.harness_stderr_tail is not None
+                or self.harness_exit_code is not None
+            ):
+                raise ValueError(
+                    "VerifyEntryResult harness diagnostics must be None when status is 'passed'"
+                )
+        elif not isinstance(self.reason, str) or not self.reason:
+            raise ValueError(
+                f"VerifyEntryResult.reason must be a non-empty str when status is {status.value!r}"
+            )
+
+    @property
+    def ok(self) -> bool:
+        """Return ``True`` when this trace entry passed."""
+        return self.status == VerifyTraceStatus.PASSED
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    """Typed result parsed from ``pgsim verify <trace_dir> -- <cmd>``."""
+
+    ok: bool
+    outcome: str
+    duration_ms: int
+    traces_replayed: int
+    passed_count: int
+    failed_count: int
+    results: tuple[VerifyEntryResult, ...]
+    returncode: int
+    stderr: str
+    raw: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        _validate_non_bool_int_range(self.duration_ms, "duration_ms", minimum=0)
+        _validate_verify_invariants(
+            outcome=self.outcome,
+            traces_replayed=self.traces_replayed,
+            passed_count=self.passed_count,
+            failed_count=self.failed_count,
+            results=self.results,
+            returncode=self.returncode,
+            context="VerifyResult",
+        )
+        _validate_ok_flag(
+            ok=self.ok,
+            returncode=self.returncode,
+            expected=(self.returncode == 0 and self.outcome == "passed"),
+            context="VerifyResult",
+        )
+        if not isinstance(self.stderr, str):
+            raise ValueError(
+                f"VerifyResult.stderr must be a str, got {type(self.stderr).__name__}"
+            )
         object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))

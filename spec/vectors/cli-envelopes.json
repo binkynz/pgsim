@@ -294,6 +294,74 @@
       }
     },
     {
+      "name": "verify_passed",
+      "payload": {
+        "schema_version": 1,
+        "command": "verify",
+        "outcome": "passed",
+        "duration_ms": 64,
+        "data": {
+          "traces_replayed": 1,
+          "passed_count": 1,
+          "failed_count": 0,
+          "results": [
+            {
+              "name": "01-deadlock.trace",
+              "path": "traces/01-deadlock.trace",
+              "status": "passed",
+              "duration_ms": 60,
+              "observed_site_count": 4,
+              "faults_fired": [],
+              "deadlocks": [],
+              "choices": [],
+              "coverage_features": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "verify_failed",
+      "payload": {
+        "schema_version": 1,
+        "command": "verify",
+        "outcome": "failed",
+        "duration_ms": 95,
+        "data": {
+          "traces_replayed": 2,
+          "passed_count": 1,
+          "failed_count": 1,
+          "results": [
+            {
+              "name": "01-ok.trace",
+              "path": "traces/01-ok.trace",
+              "status": "passed",
+              "duration_ms": 40,
+              "observed_site_count": 2,
+              "faults_fired": [],
+              "deadlocks": [],
+              "choices": [],
+              "coverage_features": 4
+            },
+            {
+              "name": "02-bad.trace",
+              "path": "traces/02-bad.trace",
+              "status": "failed",
+              "duration_ms": 50,
+              "reason": "exit status exit status: 1: invariant violated",
+              "observed_site_count": 3,
+              "faults_fired": [],
+              "deadlocks": [[1, 2]],
+              "choices": [],
+              "coverage_features": 7,
+              "harness_stderr_tail": "invariant violated\n",
+              "harness_exit_code": 1
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "sweep_all_passed",
       "payload": {
         "schema_version": 1,

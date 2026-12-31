@@ -1,16 +1,15 @@
 //! `pgsim fuzz` subcommand running wire-coverage-guided evolutionary search via an external
 //! harness command.
 
-use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
+use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
     core::{fault, ids, policy},
     fuzz,
 };
-use pgsim_proxy::config as proxy_config;
 
-use crate::{args, error, harness, output, trace_io};
+use crate::{args, error, harness, output};
 
 /// Arguments for `pgsim fuzz`.
 #[derive(Debug, Args)]
@@ -87,21 +86,29 @@ impl FuzzCmd {
         let runs_attempted = session.runs_started();
         let fuzz_outcome = session.finish(result)?;
         let harness_diag = session.take_failure_diagnostics();
-        let shrunk = Self::maybe_auto_shrink(
-            auto_shrink,
-            &session,
-            &fuzz_outcome,
-            fault_policy,
-            trace_out.as_deref(),
-        )
-        .await?;
+        let (shrunk, saved_trace) = match &fuzz_outcome {
+            fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
+                let auto_shrink = auto_shrink.then_some(super::shrink::AutoShrinkConfig {
+                    yield_budget: input.yield_budget,
+                    fault_policy,
+                });
+                super::shrink::finalize_failing_run(
+                    &session,
+                    &outcome.broker.trace,
+                    auto_shrink,
+                    trace_out.as_deref(),
+                    &upstream,
+                )
+                .await?
+            }
+            _ => (None, None),
+        };
 
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            (trace_out.as_deref(), &upstream),
             (&fuzz_outcome, runs_attempted),
-            (harness_diag, shrunk),
+            (harness_diag, shrunk, saved_trace),
         )
     }
 
@@ -130,48 +137,16 @@ impl FuzzCmd {
             .with_schedule(schedule_cfg)
     }
 
-    async fn maybe_auto_shrink(
-        auto_shrink: bool,
-        session: &harness::HarnessSession,
-        fuzz_outcome: &fuzz::FuzzOutcome,
-        fault_policy: fault::FaultPolicy,
-        trace_out: Option<&Path>,
-    ) -> Result<Option<output::ShrunkSummaryJson>, error::CliError> {
-        if !auto_shrink {
-            return Ok(None);
-        }
-
-        match fuzz_outcome {
-            fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
-                let recorded = &outcome.broker.trace;
-                let _initial_path = trace_io::write_optional_atomic(trace_out, recorded)?;
-                let summary = super::shrink::run_auto_shrink(
-                    session,
-                    recorded,
-                    input.yield_budget,
-                    fault_policy,
-                    trace_out,
-                )
-                .await?;
-
-                Ok(Some(summary))
-            }
-            _ => Ok(None),
-        }
-    }
-
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        (trace_out, upstream): (Option<&Path>, &proxy_config::UpstreamEndpoint),
         (fuzz_outcome, runs_attempted): (&fuzz::FuzzOutcome, usize),
-        (harness, shrunk): (
+        (harness, shrunk, saved_trace): (
             output::HarnessDiagnosticsJson,
             Option<output::ShrunkSummaryJson>,
+            Option<output::SavedTraceJson>,
         ),
     ) -> Result<ExitCode, error::CliError> {
-        let write_initial = shrunk.is_none();
-
         match fuzz_outcome {
             fuzz::FuzzOutcome::AllPassed {
                 runs_executed,
@@ -179,15 +154,13 @@ impl FuzzCmd {
                 coverage_features,
                 ..
             } => {
+                let mut summary = output::RunSummaryJson::default();
+                summary.metrics.coverage_features = *coverage_features;
                 let data = output::FuzzAllPassedData {
                     runs_executed: *runs_executed,
                     runs_attempted,
                     corpus_size: *corpus_size,
-                    coverage_features: *coverage_features,
-                    observed_site_count: 0,
-                    faults_fired: Vec::new(),
-                    deadlocks: Vec::new(),
-                    choices: Vec::new(),
+                    summary,
                 };
                 let envelope = output::CommandEnvelope::new("fuzz", "all_passed", elapsed, data);
 
@@ -203,27 +176,17 @@ impl FuzzCmd {
                 coverage_features,
                 ..
             } => {
-                let written = if write_initial {
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
-                } else {
-                    trace_out.map(|p| p.display().to_string())
-                };
-                let saved = output::SavedTraceJson::from_optional(written, upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let mut summary = output::RunSummaryJson::from_broker(&outcome.broker);
+                summary.metrics.coverage_features = *coverage_features;
                 let data = output::FuzzFailureFoundData {
                     runs_executed: run_index.saturating_add(1),
                     runs_attempted,
-                    coverage_features: *coverage_features,
                     run_index: *run_index,
                     reason: reason.clone(),
                     input: Box::new(input.clone()),
-                    observed_site_count: outcome.broker.observed_sites.len(),
-                    faults_fired: outcome.broker.faults_fired.clone(),
-                    deadlocks: outcome.broker.deadlocks.clone(),
-                    choices: outcome.broker.choices.clone(),
+                    summary,
                     harness,
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                     shrunk,
                 };
                 let envelope = output::CommandEnvelope::new("fuzz", "failure_found", elapsed, data);

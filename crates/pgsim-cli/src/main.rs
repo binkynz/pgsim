@@ -26,8 +26,10 @@ Examples:
   pgsim explore --reset-sql \"TRUNCATE accounts;\" --trace-out fail.trace -- ./harness
   pgsim inspect fail.trace
   pgsim inspect --timeline fail.trace
+  pgsim inspect --markdown fail.trace
   pgsim shrink fail.trace --reset-sql \"TRUNCATE accounts;\" --trace-out min.trace -- ./harness
   pgsim replay min.trace --reset-sql \"TRUNCATE accounts;\" -- ./harness
+  pgsim verify ./traces --reset-sql \"TRUNCATE accounts;\" -- ./harness
 
 Exit codes:
   0    Success, identical traces (`diff`), or healthy server (`doctor`)
@@ -57,7 +59,9 @@ enum Command {
     Proxy(cmd::proxy::ProxyCmd),
     /// Replay a saved `.trace` v1 file deterministically.
     Replay(cmd::replay::ReplayCmd),
-    /// Validate and print a `.trace` v1 file as JSON (or a timeline with `--timeline`).
+    /// Replay every `.trace` v1 file in a directory in deterministic filename order.
+    Verify(cmd::verify::VerifyCmd),
+    /// Validate and print a `.trace` v1 file as JSON, timeline text, or Markdown summary.
     Inspect(cmd::inspect::InspectCmd),
     /// Compare two `.trace` v1 files structurally and report the first divergence.
     Diff(cmd::diff::DiffCmd),
@@ -78,6 +82,7 @@ impl Command {
             Self::Doctor(_) => "doctor",
             Self::Proxy(_) => "proxy",
             Self::Replay(_) => "replay",
+            Self::Verify(_) => "verify",
             Self::Inspect(_) => "inspect",
             Self::Diff(_) => "diff",
             Self::Sweep(_) => "sweep",
@@ -90,7 +95,7 @@ impl Command {
     fn is_streaming(&self) -> bool {
         match self {
             Self::Proxy(_) => true,
-            Self::Replay(cmd) => !cmd.is_oneshot(),
+            Self::Replay(cmd) => !cmd.explicit_command && cmd.command.is_empty(),
             _ => false,
         }
     }
@@ -212,8 +217,12 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Doctor(cmd) => cmd.run(formatting).await,
         Command::Proxy(cmd) => cmd.run().await,
-        Command::Replay(cmd) => cmd.run(formatting).await,
-        Command::Inspect(cmd) => cmd.run(formatting),
+        Command::Replay(cmd) => match cmd.into_parsed() {
+            Ok(parsed) => parsed.run(formatting).await,
+            Err(err) => Err(err),
+        },
+        Command::Verify(cmd) => cmd.run(formatting).await,
+        Command::Inspect(cmd) => cmd.into_parsed().run(formatting),
         Command::Diff(cmd) => cmd.run(formatting),
         Command::Sweep(cmd) => cmd.run(formatting).await,
         Command::Shrink(cmd) => cmd.run(formatting).await,

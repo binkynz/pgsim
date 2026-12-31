@@ -980,8 +980,11 @@ with ControlRpcClient.from_addr(os.environ['PGSIM_RPC_ADDR'], timeout=10) as rpc
         assert_eq!(pass_env.schema_version, output::CLI_SCHEMA_VERSION);
         assert_eq!(pass_env.command, "replay");
         assert_eq!(pass_env.outcome, "passed");
-        assert_eq!(pass_env.data.choices.len(), 1);
-        assert_eq!(pass_env.data.choices[0].value(), choice::ChoiceValue(2));
+        assert_eq!(pass_env.data.summary.choices.len(), 1);
+        assert_eq!(
+            pass_env.data.summary.choices[0].value(),
+            choice::ChoiceValue(2)
+        );
 
         let setup_rows: i64 = db
             .connect()
@@ -1052,8 +1055,8 @@ sys.exit(1)
                 .as_deref()
                 .is_some_and(|s| s.contains("reproduced bug"))
         );
-        assert!(fail_env.data.trace_out.is_some());
-        let next = fail_env.data.next_commands.unwrap();
+        let saved = fail_env.data.saved_trace.unwrap();
+        let next = saved.next_commands.unwrap();
         assert!(next.replay.ends_with(" -- <cmd>"), "next: {next:?}");
         let saved_raw = fs::read_to_string(fail_out_trace.path()).unwrap();
         assert!(trace::Trace::from_json(&saved_raw).is_ok());
@@ -1138,7 +1141,7 @@ with ControlRpcClient.from_addr(os.environ['PGSIM_RPC_ADDR'], timeout=10) as rpc
             serde_json::from_str(&fallback_out.stdout).unwrap();
         assert_eq!(fallback_env.command, "replay");
         assert_eq!(fallback_env.outcome, "passed");
-        assert_eq!(fallback_env.data.choices.len(), 2);
+        assert_eq!(fallback_env.data.summary.choices.len(), 2);
     })
     .await
     .unwrap();

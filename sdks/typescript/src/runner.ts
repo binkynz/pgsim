@@ -14,6 +14,7 @@ import {
   buildReplayArgs,
   buildShrinkArgs,
   buildSweepArgs,
+  buildVerifyArgs,
 } from "./runner-args.ts";
 import {
   parseExploreResult,
@@ -21,6 +22,7 @@ import {
   parseReplayResult,
   parseShrinkResult,
   parseSweepResult,
+  parseVerifyResult,
 } from "./runner-decode.ts";
 import type { ExecResult } from "./runner-decode.ts";
 import type {
@@ -35,6 +37,8 @@ import type {
   ShrinkResult,
   SweepOptions,
   SweepResult,
+  VerifyOptions,
+  VerifyResult,
 } from "./runner-types.ts";
 import type { NonEmptyCommand } from "./types.ts";
 
@@ -72,11 +76,20 @@ export type {
   SweepOutcome,
   SweepResult,
   TriggeredFault,
+  VerifyEntryResult,
+  VerifyFailedEntryResult,
+  VerifyFailedResult,
+  VerifyOptions,
+  VerifyOutcome,
+  VerifyPassedEntryResult,
+  VerifyPassedResult,
+  VerifyResult,
+  VerifyTraceStatus,
 } from "./runner-types.ts";
 
 /**
  * Default timeout applied to CLI runner invocations (`explore`, `sweep`, `fuzz`, `shrink`,
- * `replay`) when `options.timeoutMs` is omitted, matching the Python SDK default (120s).
+ * `replay`, `verify`) when `options.timeoutMs` is omitted, matching the Python SDK default (120s).
  */
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 const MAX_CLI_STDERR_TAIL_BYTES = 8 * 1024;
@@ -84,7 +97,7 @@ const MAX_CLI_STDERR_TAIL_BYTES = 8 * 1024;
 function runCli(
   binary: string,
   args: readonly string[],
-  options: CommonRunnerOptions,
+  options: Pick<CommonRunnerOptions, "cwd" | "env" | "timeoutMs">,
 ): Promise<ExecResult> {
   return new Promise<ExecResult>((resolve, reject) => {
     const isPosix = process.platform !== "win32";
@@ -309,4 +322,24 @@ export async function replay(
   const exec = await runCli(binary, args, options);
 
   return parseReplayResult(exec);
+}
+
+/**
+ * Run `pgsim verify <trace_dir> -- <cmd>` against a directory of `.trace` v1 files.
+ *
+ * Resolves with `ok: false` (`outcome: "failed"`) when the CLI exits non-zero with a valid
+ * JSON verify failure envelope (exit code `1` for invariant failures, or `3` when one or
+ * more traces hit strict divergence or runtime errors). Rejects on invalid options, spawn
+ * errors, timeouts, CLI error envelopes, or invalid JSON output.
+ */
+export async function verify(
+  traceDir: string,
+  command: NonEmptyCommand | readonly string[],
+  options: VerifyOptions = {},
+): Promise<VerifyResult> {
+  const args = buildVerifyArgs(traceDir, command, options);
+  const binary = resolveBinary(options.binary);
+  const exec = await runCli(binary, args, options);
+
+  return parseVerifyResult(exec);
 }

@@ -1,7 +1,7 @@
 //! `pgsim sweep` subcommand running baseline + exhaustive single-fault sweeps via an external
 //! harness command.
 
-use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
+use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
@@ -10,7 +10,7 @@ use pgsim::{
 };
 use pgsim_proxy::config as proxy_config;
 
-use crate::{args, error, harness, output, trace_io};
+use crate::{args, error, harness, output};
 
 /// Arguments for `pgsim sweep`.
 #[derive(Debug, Args)]
@@ -125,40 +125,36 @@ impl SweepCmd {
 
         let sweep_outcome = session.finish(result)?;
         let failure_diag = session.take_failure_diagnostics();
-        let shrunk = if self.auto_shrink {
-            let failing_trace = match &sweep_outcome {
-                sweep::SweepOutcome::BaselineFailed { outcome, .. }
-                | sweep::SweepOutcome::FailureFound { outcome, .. } => Some(&outcome.broker.trace),
-                _ => None,
-            };
-
-            match failing_trace {
-                Some(recorded) => {
-                    let _initial_path =
-                        trace_io::write_optional_atomic(trace_out.as_deref(), recorded)?;
-                    let summary = super::shrink::run_auto_shrink(
-                        &session,
-                        recorded,
-                        pct_args.config.yield_budget,
-                        fault_policy,
-                        trace_out.as_deref(),
-                    )
-                    .await?;
-                    Some(summary)
-                }
-                None => None,
+        let failing_trace = match &sweep_outcome {
+            sweep::SweepOutcome::BaselineFailed { outcome, .. }
+            | sweep::SweepOutcome::FailureFound { outcome, .. } => Some(&outcome.broker.trace),
+            _ => None,
+        };
+        let (shrunk, saved_trace) = match failing_trace {
+            Some(recorded) => {
+                let auto_shrink = self.auto_shrink.then_some(super::shrink::AutoShrinkConfig {
+                    yield_budget: pct_args.config.yield_budget,
+                    fault_policy,
+                });
+                super::shrink::finalize_failing_run(
+                    &session,
+                    recorded,
+                    auto_shrink,
+                    trace_out.as_deref(),
+                    &upstream,
+                )
+                .await?
             }
-        } else {
-            None
+            None => (None, None),
         };
 
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            (trace_out.as_deref(), &upstream),
             &sweep_outcome,
             failure_diag,
             shrunk,
+            saved_trace,
         )
     }
 
@@ -216,13 +212,11 @@ impl SweepCmd {
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        (trace_out, upstream): (Option<&Path>, &pgsim_proxy::config::UpstreamEndpoint),
         sweep_outcome: &sweep::SweepOutcome,
         harness: output::HarnessDiagnosticsJson,
         shrunk: Option<output::ShrunkSummaryJson>,
+        saved_trace: Option<output::SavedTraceJson>,
     ) -> Result<ExitCode, error::CliError> {
-        let write_initial = shrunk.is_none();
-
         match sweep_outcome {
             sweep::SweepOutcome::AllPassed {
                 baseline,
@@ -230,10 +224,8 @@ impl SweepCmd {
             } => {
                 let data = output::SweepAllPassedData {
                     faults_tested: *faults_tested,
-                    observed_site_count: baseline.broker.observed_sites.len(),
+                    metrics: output::RunMetricsJson::from_broker(&baseline.broker),
                     faults_fired: baseline.broker.faults_fired.clone(),
-                    deadlocks: baseline.broker.deadlocks.clone(),
-                    coverage_features: baseline.broker.coverage.len(),
                 };
                 let envelope = output::CommandEnvelope::new("sweep", "all_passed", elapsed, data);
 
@@ -244,23 +236,13 @@ impl SweepCmd {
             sweep::SweepOutcome::BaselineFailed {
                 outcome, reason, ..
             } => {
-                let written = if write_initial {
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
-                } else {
-                    trace_out.map(|p| p.display().to_string())
-                };
-                let saved = output::SavedTraceJson::from_optional(written, upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
                 let data = output::SweepBaselineFailedData {
                     faults_tested: 0,
                     reason: reason.clone(),
-                    observed_site_count: outcome.broker.observed_sites.len(),
+                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
                     faults_fired: outcome.broker.faults_fired.clone(),
-                    deadlocks: outcome.broker.deadlocks.clone(),
-                    coverage_features: outcome.broker.coverage.len(),
                     harness,
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                     shrunk,
                 };
                 let envelope =
@@ -277,13 +259,6 @@ impl SweepCmd {
                 faults_tested,
                 ..
             } => {
-                let written = if write_initial {
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
-                } else {
-                    trace_out.map(|p| p.display().to_string())
-                };
-                let saved = output::SavedTraceJson::from_optional(written, upstream);
-                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
                 let data = output::SweepFailureFoundData {
                     faults_tested: *faults_tested,
                     reason: reason.clone(),
@@ -292,13 +267,10 @@ impl SweepCmd {
                         fault,
                         &outcome.broker.observed_sites,
                     )),
-                    observed_site_count: outcome.broker.observed_sites.len(),
+                    metrics: output::RunMetricsJson::from_broker(&outcome.broker),
                     faults_fired: outcome.broker.faults_fired.clone(),
-                    deadlocks: outcome.broker.deadlocks.clone(),
-                    coverage_features: outcome.broker.coverage.len(),
                     harness,
-                    trace_out,
-                    next_commands,
+                    saved_trace,
                     shrunk,
                 };
                 let envelope =

@@ -33,6 +33,10 @@ name = "choice_and_fuzz"
 path = "choice_and_fuzz.rs"
 
 [[example]]
+name = "deadlock_order"
+path = "deadlock_order.rs"
+
+[[example]]
 name = "lost_update"
 path = "lost_update.rs"
 
