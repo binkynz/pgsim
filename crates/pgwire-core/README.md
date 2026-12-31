@@ -1,16 +1,11 @@
 # pgwire-core
 
-Sans-IO PostgreSQL v3.0/v3.2 wire-protocol envelope codec and typestate session tracker.
+Sans-IO PostgreSQL v3.0/v3.2 wire-protocol codec and session state tracker.
 
-`pgsim` uses `pgwire-core` to detect query boundaries, mixed simple/extended pipelines, server-authoritative transaction states, and commit sites directly from wire traffic—without performing I/O or decoding application payloads.
+`pgsim` needs to know where queries start and finish, whether a connection is inside a transaction, and when a `COMMIT` completes—all from raw bytes on the wire. `pgwire-core` parses message envelopes and tracks session state cleanly so the proxy can intercept traffic without doing I/O or decoding every application row value.
 
 ## Guarantees & Boundaries
 
-- `#![forbid(unsafe_code)]`, zero-copy borrowed views, and validated newtypes for lengths and protocol bounds.
-- Zero async, network, wall-clock, or OS-RNG dependencies (enforced by `ci/dag.sh` and `clippy.toml`).
-- Typestate session progression (`Handshake -> Authenticating -> Session`) supporting mixed simple and extended pipelining.
-- Envelope framing and session metadata only: no full `DataRow` value decoding, and TLS or `SCRAM-SHA-256-PLUS` MITM is out of scope.
-
-## Modules
-
-`backend`, `cancel`, `command_tag`, `error`, `frame`, `frontend`, `handshake`, `limits`, `session`, `sqlstate`, `version`, and `wire`.
+- **Pure and safe:** `#![forbid(unsafe_code)]`, zero-copy borrowed views, and no async, network, clock, or OS-RNG dependencies.
+- **Protocol-accurate state:** Walks `Handshake -> Authenticating -> Session`, including mixed simple and extended query pipelining and server-reported transaction status.
+- **Envelope-only by design:** Focuses on framing and session boundaries; it does not decode full `DataRow` payloads or perform TLS termination itself (TLS lives in `pgsim-proxy`).

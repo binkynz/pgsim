@@ -1,19 +1,18 @@
 # pgsim-core
 
-Sans-IO deterministic scheduling, exploration, fault injection, tracing, and shrinking engine for `pgsim`.
+Sans-IO simulation engine for `pgsim`.
 
-Given the same seed, observed lock footprints, and worker registrations, `pgsim-core` produces identical scheduling decisions and fault plans across hosts and runs.
+This crate is the deterministic brain behind every `pgsim` run. Given the same seed, worker registrations, and observed lock activity, it makes the exact same scheduling, fault, clock, and shrinking decisions on every machine.
 
 ## Guarantees
 
-- `#![forbid(unsafe_code)]` with zero async, network, wall-clock, or OS-RNG dependencies (`ci/dag.sh`, `clippy.toml`).
-- Deterministic state built exclusively from explicit `Seed` values and ordered collections (`BTreeMap` / `BTreeSet`).
+- **Strictly deterministic:** `#![forbid(unsafe_code)]` with zero async, network, clock, or OS-RNG dependencies.
+- **Seed-driven state:** Uses explicit seeds and ordered collections (`BTreeMap` / `BTreeSet`) so replays never drift across runs.
 
-## Capabilities
+## What It Handles
 
-- **Coordination (`coordinator`, `lock_graph`):** Step scheduling, wait-for cycle detection, cascade wakeup drains, and teardown barriers.
-- **Policies (`policy`, `choice`, `observer`):** PCT bounded preemptions (`PctOptions`), lock-driven DPOR (`DporExplorer` with `AccessFootprint` covering relation and advisory lock footprints, and `diverged_branches()`), bounded `any()` choice trees (`ChoiceTree`, `ChoiceTape`), and wire-coverage-guided evolutionary search (`CoverageCollector`, `CoverageExplorer`, `FuzzFaults`).
-- **Faults (`fault`):** Non-empty `FaultSet` bitset, declarative `FaultRule`, `SiteFilter`, `SweepLimit` (`Exhaustive`, `Sample`), `SamplingStrategy` (`Uniform`, `Prefix`), `SweepFilter`, and fault kinds (`AmbiguousCommit`, `40001`, `40P01`, `55P03`, `57014`, `25006`, `Disconnect`). `SqlFingerprint` lives on `FaultSite`.
-- **Traces & shrinking (`trace`, `shrink`):** Redacted `.trace` v1 codec (`format_version = 1`), `TraceSummary` / `Trace::summary`, deterministic `Trace::render_timeline` / `Trace::render_timeline_preview`, structural `Trace::diff`, and 4-stage `ddmin` (`ScenarioShrinker`: `faults -> preemptions -> choices -> workers`). `ShrinkScheduleMode::StickyFromFirstWorker` replays `bounded_exhaustive`/DPOR traces deterministically (recorded as `mode: "scripted"`), while `CoveragePct` uses the trace's PCT seed (`mode: "pct"`).
+- **Scheduling & exploration:** Coordinates step ordering, detects wait-for deadlocks, and powers bounded-preemption scheduling (PCT), lock-driven DPOR (including relation locks, advisory locks, and external effect labels), `any()` choice trees, and coverage-guided fuzzing.
+- **Faults & virtual time:** Models SQL error injection, ambiguous commits, disconnects, outbound external-effect faults, and a deterministic virtual SQL clock.
+- **Traces & shrinking:** Reads and writes redacted `.trace` v1 files (no credentials or raw SQL parameters), renders text and Markdown timelines, computes structural diffs, and minimizes failing runs with 4-stage delta debugging (`faults -> preemptions -> choices -> workers`).
 
-Core extension traits: `policy::Policy`, `fault::FaultInjector`, and `observer::Observer`.
+See [`spec/README.md`](../../spec/README.md) for the `.trace` v1 JSON Schema and conformance vectors.

@@ -1,34 +1,35 @@
 # pgsim
 
-Deterministic simulation testing and bounded model checking for applications backed by **real PostgreSQL**—not a mock or in-memory substitute.
+Deterministic simulation testing for applications backed by **real PostgreSQL**—not a mock or in-memory substitute.
 
-`pgsim` sits on the PostgreSQL wire protocol between your test workers and PostgreSQL. It controls the exact interleaving of concurrent queries, injects realistic database and network faults, shrinks failing executions to minimal reproducers, and replays failures deterministically from redacted trace files.
+```text
+Your App / Tests  <──>  pgsim Proxy  <──>  Real PostgreSQL
+                        (schedule,
+                         faults,
+                         trace)
+```
 
-> **Status:** `0.1.0-dev` (pre-release development). APIs, CLI schemas, and `.trace` formats may change before `0.1.0`.
+`pgsim` sits on the PostgreSQL wire protocol between your concurrent workers and a real database server. Because it sees every query boundary and lock wait as it happens, it can pause workers to force rare interleavings, inject realistic database and network failures, shrink a failing run to a tiny reproducer, and replay that exact bug from a redacted trace file.
+
+> **Status:** `0.1.0-dev` (pre-release). Public APIs, CLI output schemas, and trace formats may change before `0.1.0`.
 
 ## What Bugs It Catches
 
-- **Concurrency anomalies** — lost updates, write skew, and lock-ordering deadlocks via lock-driven dynamic partial-order reduction (DPOR) and bounded-preemption scheduling (PCT).
-- **Ambiguous commits** — TCP `RST` delivered immediately after `COMMIT` succeeds on the server, catching non-idempotent retry bugs.
-- **Database and failover faults** — serialization failures (`40001`), deadlocks (`40P01`), lock timeouts (`55P03`), statement timeouts (`57014`), read-only failover (`25006`), and abrupt disconnects.
-- **Nondeterministic workload paths** — bounded `any()` choice trees and wire-coverage-guided evolutionary fuzzing.
-- **Time-dependent bugs** — deterministic virtual SQL clock (`ClockPolicy::Virtual` / `--clock-initial-us` / `--clock-step-us`) catching lease-expiry and TTL races with zero `sleep()` calls. (`NOW()` and `clock_timestamp()` virtualize via `search_path`; SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` in PostgreSQL's grammar.)
-- **Cross-service side-effect bugs** — `worker.external_step(...)` and `ExternalFaultPlan` / `--external-fault` modeling external APIs (e.g., Stripe, webhooks) with DPOR effect dependence and `timeout`, `unavailable`, and `ambiguous_outcome` injection.
+- **Concurrency races:** Lost updates, write skew, and lock-ordering deadlocks discovered by systematically exploring lock-dependent schedules.
+- **Ambiguous commits:** Connection resets delivered right after `COMMIT` succeeds on the server, exposing duplicate writes on retry.
+- **Database and failover errors:** Serialization failures (`40001`), deadlocks (`40P01`), lock/statement timeouts (`55P03`, `57014`), read-only failovers (`25006`), and abrupt disconnects.
+- **Branching workload inputs:** Bounded choice trees and coverage-guided fuzzing over schedules, inputs, and faults.
+- **Time and TTL bugs:** A deterministic virtual SQL clock lets you test lease expiries and timeouts with zero `sleep()` calls. (Covers `NOW()` and `clock_timestamp()`; PostgreSQL's `CURRENT_TIMESTAMP` still reads wall clock.)
+- **External side-effect failures:** Model outbound calls (payments, webhooks, queues) alongside SQL steps to inject timeouts, outages, and ambiguous outcomes.
 
-## The 6-Step Developer Loop
+## How the Workflow Fits Together
 
-```text
-Catch ──► Shrink ──► Save ──► Replay ──► Fix ──► Re-verify
-```
+1. **Catch:** Run `explore`, `sweep`, or `fuzz` against real PostgreSQL using your normal driver (`tokio-postgres`, `sqlx`, `psycopg`, `pg`, or `pgx`).
+2. **Shrink:** Automatically drop unnecessary faults, preemptions, choices, and workers until you have the smallest failing case.
+3. **Save & Replay:** Save a redacted `.trace` file (no passwords, auth payloads, or raw query parameters) and replay the exact failure on run #1 without re-searching.
+4. **Fix & Verify:** Fix your application, then replay the trace (and keep it in CI with `pgsim verify`) to make sure the bug stays gone.
 
-1. **Catch:** Run `explore()`, `sweep()`, or `fuzz()` against real PostgreSQL with your standard driver (`tokio-postgres`, `sqlx`, `psycopg`, `pg`, `pgx`).
-2. **Shrink:** Minimize the failing execution via 4-stage `ddmin` (`faults -> preemptions -> choices -> workers`) with `.auto_shrink()` / `--auto-shrink`.
-3. **Save:** Write a redacted `.trace` v1 file (omitting raw SQL, auth payloads, and parameter values) with `.save_trace(path)` / `--trace-out`.
-4. **Replay:** Reproduce the exact failure on run #1 without searching via `scenario.replay(&trace)` or `pgsim replay`.
-5. **Fix:** Add row locking, `SERIALIZABLE` retry, idempotency keys, or error recovery in your application.
-6. **Re-verify:** Replay the saved trace against the fixed code (`ReplayDivergence::Fallback` when query shapes change) to confirm the saved counterexample no longer reproduces (follow with `explore()`/`sweep()`/`fuzz()` to re-check other schedules).
-
-Run the full loop live:
+Run the whole loop live:
 
 ```sh
 cargo run -p pgsim-examples --example catch_shrink_replay
@@ -76,54 +77,36 @@ async fn check_transfers(database_url: &str) -> pgsim::BoxResult<()> {
 }
 ```
 
-Run the workspace tests (4-tier discovery: `PGSIM_TEST_DATABASE_URL` / `DATABASE_URL` -> local `pg-up` -> native `initdb` -> Docker with `--features testcontainers`):
+Run the workspace test suite (automatically finds `DATABASE_URL`, a local `pg-up` server, native `initdb`, or Docker with `--features testcontainers`):
 
 ```sh
 cargo test --workspace --all-features
 ```
 
-## CLI Subcommands
+## CLI & Language SDKs
 
-All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`), except `inspect --timeline` and `inspect --markdown`, which emit plain text on success (and JSON envelopes on error; `--pretty`/`--compact` apply only to JSON output), and streaming `proxy` / sidecar `replay` (without `-- <cmd>`), which emit NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`; `--setup-sql` runs once before `--reset-sql`; proxy-launching commands also accept `--attribution explicit|dynamic_session|auto_assign` and feature-gated TLS flags (`--upstream-tls`, `--upstream-ca-cert`, `--client-tls-cert`, `--client-tls-key`; `doctor` accepts upstream TLS flags).
-
-| Command | Purpose |
-| --- | --- |
-| `explore` | Explore bounded `any()` choice trees and lock-driven DPOR schedules (`--auto-shrink`, `--divergence fail_fast\|skip_and_continue`). |
-| `sweep` | Run a clean baseline followed by single-fault sweeps (`--auto-shrink`). |
-| `fuzz` | Run wire-coverage-guided evolutionary fuzzing over schedules, choices, and faults (`--auto-shrink`). |
-| `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
-| `replay` | Replay a saved `.trace` v1 file deterministically (one-shot `-- <cmd>` or streaming sidecar; `--divergence strict\|fallback`). |
-| `verify` | Replay every `.trace` v1 file in a directory in deterministic filename order (`--fail-fast`, `--divergence strict\|fallback`). |
-| `proxy` | Run the simulation proxy and Control RPC sidecar directly. |
-| `inspect` | Validate and print a redacted `.trace` v1 file under `data` (or `--timeline` / `--markdown` text). |
-| `diff` | Structurally compare two `.trace` v1 files and report the first divergence. |
-| `doctor` | Check PostgreSQL settings and `pg_stat_activity` visibility. |
-
-See [crates/pgsim-cli/README.md](crates/pgsim-cli/README.md) for flags, fault syntax, and exit codes.
-
-## SDKs & Examples
-
-- **Rust:** [crates/pgsim/README.md](crates/pgsim/README.md) (`Scenario`, `FaultRule`, `CheckContext`, `ShrinkOutcome`, `prelude`)
-- **Python:** [sdks/python/README.md](sdks/python/README.md) (sync + `asyncio`, zero dependencies, optional `psycopg`)
-- **TypeScript:** [sdks/typescript/README.md](sdks/typescript/README.md) (ESM + `.d.ts`, zero dependencies, optional `pg`)
-- **Go:** [sdks/go/README.md](sdks/go/README.md) (Go 1.22+, zero dependencies, `pgx`-compatible)
-- **Examples:** [examples/README.md](examples/README.md) (Rust showcase examples in `examples/rust/` + polyglot suites in `examples/{python,typescript,go}/`)
+| Interface | Guide | Notes |
+| --- | --- | --- |
+| CLI | [crates/pgsim-cli/README.md](crates/pgsim-cli/README.md) | Standalone binary for any language or CI pipeline |
+| Rust | [crates/pgsim/README.md](crates/pgsim/README.md) | Define a `Scenario` once, run every testing mode |
+| Python | [sdks/python/README.md](sdks/python/README.md) | Zero-dep sync + `asyncio`, optional `psycopg` |
+| TypeScript | [sdks/typescript/README.md](sdks/typescript/README.md) | Zero-dep ESM + `.d.ts`, optional `pg` |
+| Go | [sdks/go/README.md](sdks/go/README.md) | Zero-dep Go 1.22+, `pgx`-compatible |
+| Examples | [examples/README.md](examples/README.md) | 9 Rust showcase examples and 5 polyglot scenarios |
 
 ## Workspace Crates
 
-| Crate | Role |
+| Crate | Purpose |
 | --- | --- |
-| [`pgwire-core`](crates/pgwire-core/README.md) | Sans-IO PostgreSQL v3.0/v3.2 envelope codec and typestate session tracker. |
-| [`pgsim-core`](crates/pgsim-core/README.md) | Sans-IO scheduler, `ChoiceTree`, DPOR, coverage, fault plans, `ddmin` shrinker, `.trace` v1 codec. |
-| [`pgsim-proxy`](crates/pgsim-proxy/README.md) | Tokio wire proxy, `SO_LINGER` RST, lock-wait observer, Control RPC, teardown barrier. |
-| [`pgsim`](crates/pgsim/README.md) | Public Rust SDK (`Scenario`, runners, `prelude`, re-exports). |
-| [`pgsim-cli`](crates/pgsim-cli/README.md) | Standalone `pgsim` CLI binary for Rust and polyglot test suites. |
-| [`pgsim-testdb`](crates/pgsim-testdb/README.md) | Zero-zombie ephemeral PostgreSQL harness (optional `testcontainers` feature). |
+| [`pgwire-core`](crates/pgwire-core/README.md) | Sans-IO PostgreSQL wire-protocol framing and session state tracking. |
+| [`pgsim-core`](crates/pgsim-core/README.md) | Sans-IO simulation engine: scheduling, faults, virtual clock, tracing, and shrinking. |
+| [`pgsim-proxy`](crates/pgsim-proxy/README.md) | Tokio proxy bridging real drivers and real PostgreSQL with lock observation and teardown. |
+| [`pgsim`](crates/pgsim/README.md) | Public Rust SDK wrapping the proxy and simulation engine. |
+| [`pgsim-cli`](crates/pgsim-cli/README.md) | Standalone `pgsim` binary with structured JSON/NDJSON output. |
+| [`pgsim-testdb`](crates/pgsim-testdb/README.md) | Zero-zombie ephemeral PostgreSQL fixture for integration tests. |
 
-Dependency DAG: `pgwire-core -> pgsim-core -> pgsim-proxy -> pgsim -> pgsim-cli` (`pgsim-testdb` for tests).
+## Verification & Specs
 
-## Verification & Project Docs
-
-- Kani bounded proofs (`verification/kani`), Stateright state-space models (`verification/stateright`), and a PostgreSQL 16–18 CI matrix.
-- Generated JSON Schemas and conformance vectors live in [spec/README.md](spec/README.md) ([spec/protocol.md](spec/protocol.md)).
+- Core protocol and scheduler invariants are checked with Kani (`verification/kani`), Stateright (`verification/stateright`), and a PostgreSQL 16–18 CI matrix.
+- Wire contracts, JSON Schemas, and golden test vectors live in [spec/README.md](spec/README.md) ([spec/protocol.md](spec/protocol.md)).
 - See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [AGENTS.md](AGENTS.md).

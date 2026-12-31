@@ -1,19 +1,15 @@
 # pgsim-proxy
 
-Tokio I/O shell connecting worker database clients to a real PostgreSQL instance under `pgsim-core` control.
+Tokio proxy connecting standard PostgreSQL drivers to a real PostgreSQL server under `pgsim-core` control.
 
-`pgsim-proxy` turns raw TCP connections from standard PostgreSQL drivers into deterministic, observable simulation steps without modifying the database server or client libraries.
+`pgsim-proxy` sits between your test workers and PostgreSQL, turning ordinary wire traffic into observable, schedulable simulation steps—no patched database or custom driver required.
 
-## What It Provides
+## What It Does
 
-- **Wire framing & metadata:** Managed `ProxyRuntime` with FIFO unit tracking for mixed simple/extended pipelining, redacted `SqlFingerprint` caching, and dynamic per-transaction SQL isolation and savepoint tracking.
-- **Fault execution:** `SO_LINGER(0)` TCP `RST` emission via `socket2` (including post-`CommandComplete` ambiguous commits) and SQLSTATE error injection on `Query`/`Execute` boundaries.
-- **Real lock observation:** `pg_blocking_pids()` lock-wait polling and single-query `pg_locks` (`step_locks`) relation/advisory snapshots feeding DPOR.
-- **Control & lifecycle:** NDJSON Control RPC v1 server/client (idle connections wait indefinitely for the first byte, then apply a 30s `DEFAULT_RPC_IO_TIMEOUT` line-completion deadline plus 30s write/client timeouts and 2-byte `\r\n` allowance), forced-prefix arrival grace timers (`prefix_arrival_timeout`), and synchronous `pg_terminate_backend` + `pg_stat_activity` teardown barriers.
-- **Credential redaction:** `Debug`, error, and diagnostic URL formatting redacts `UserInfo` and `password`/`sslpassword` query parameters (including malformed URLs); harness env vars (`PGSIM_UPSTREAM_URL`, `PGSIM_PROXY_URL`) retain credentials verbatim so clients can connect to PostgreSQL.
+- **Bridges real traffic:** Tracks simple and extended query pipelines, per-transaction isolation levels, savepoints, and redacted SQL fingerprints without altering application queries.
+- **Injects real faults:** Sends server-side SQL errors on query boundaries and real TCP `RST` packets (including immediately after `COMMIT` succeeds) to expose retry and failover bugs.
+- **Observes real locks:** Polls `pg_blocking_pids()` and `pg_locks` so DPOR can explore interleavings that actually contend on the same tables or advisory locks.
+- **Supports modern setups:** Handles dynamic connection-pool attribution, virtual SQL clock routing, feature-gated upstream/client TLS (`tls` feature), and an NDJSON Control RPC server for polyglot SDKs.
+- **Cleans up & protects secrets:** Terminates lingering backends on teardown and redacts passwords from debug output, errors, and logs (connection env vars keep credentials verbatim so drivers can connect).
 
-Prefer `max_connections(1)` per logical `WorkerId` where feasible, since `SimBroker` serializes database steps per worker.
-
-## Public Modules
-
-`config`, `error`, `transport`, `pg_control`, `rpc`, `broker`, and `runtime` (connection driver and TCP listener are crate-internal).
+> **Tip:** Prefer one connection per logical `WorkerId` where feasible, since the broker serializes database steps per worker.
