@@ -102,6 +102,7 @@ where
 
             let target_kind = state::ArrivalWaitKind::Prefix { worker: expected };
             let awaiting_arrival = !self.connections.has_waiters(expected)
+                && !self.connections.is_done_pending(expected)
                 && matches!(
                     self.engines.coordinator.worker_state(expected),
                     None | Some(coordinator::WorkerState::Parked)

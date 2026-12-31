@@ -60,7 +60,7 @@ if not res.ok:
         reset_sql="TRUNCATE items;",
         trace_out="/tmp/minimal.trace",
     )
-    assert sh.ok and sh.reproduced
+    assert sh.ok
     rp = replay(
         "/tmp/minimal.trace",
         ["python3", "-B", "app.py"],

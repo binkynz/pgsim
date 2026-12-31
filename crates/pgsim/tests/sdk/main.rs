@@ -5,6 +5,7 @@
 mod archetypes;
 mod coverage;
 mod explore;
+mod protocol_stress;
 mod scenario;
 mod scenarios;
 mod simulation;

@@ -54,7 +54,6 @@ pub fn adv_fp(
 }
 
 /// Applies field mutations to a base JSON value and returns its serialized representation.
-#[allow(dead_code)]
 pub fn json_with_patch(base: &Value, patch: impl FnOnce(&mut Value)) -> String {
     let mut cloned = base.clone();
     patch(&mut cloned);
@@ -62,7 +61,6 @@ pub fn json_with_patch(base: &Value, patch: impl FnOnce(&mut Value)) -> String {
 }
 
 /// Shared interface for abstract concurrent workloads checked by both BFS and DPOR drivers.
-#[allow(dead_code)]
 pub trait AbstractWorkload {
     type State: Clone;
     type Snapshot: Ord;
@@ -81,7 +79,6 @@ pub trait AbstractWorkload {
 }
 
 /// Whether DPOR receives per-step access footprints live or only at end-of-run trace build.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessReporting {
     Live,
@@ -89,7 +86,6 @@ pub enum AccessReporting {
 }
 
 /// Runs exhaustive BFS (optionally preemption-bounded) over an [`AbstractWorkload`].
-#[allow(dead_code)]
 pub fn run_bfs_workload<W: AbstractWorkload>(
     workload: &W,
     max_preemptions: Option<ids::PreemptionBound>,
@@ -136,7 +132,6 @@ pub fn run_bfs_workload<W: AbstractWorkload>(
 }
 
 /// Result summary returned by [`run_dpor_workload`].
-#[allow(dead_code)]
 pub struct DporRunSummary<S> {
     pub finals: BTreeSet<S>,
     pub completed_orders: Vec<Vec<ids::WorkerId>>,
@@ -145,7 +140,6 @@ pub struct DporRunSummary<S> {
 }
 
 /// Runs DPOR exploration over an [`AbstractWorkload`] with configurable access reporting.
-#[allow(dead_code)]
 pub fn run_dpor_workload<W: AbstractWorkload>(
     workload: &W,
     config: policy::dpor::DporConfig,

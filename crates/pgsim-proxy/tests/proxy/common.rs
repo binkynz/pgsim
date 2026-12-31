@@ -1,7 +1,5 @@
 //! Shared integration-test helpers for `pgsim-proxy`.
 
-#![allow(dead_code)]
-
 use std::{
     net::SocketAddr,
     sync::{

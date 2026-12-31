@@ -4,10 +4,12 @@ use std::str::FromStr;
 
 use pgsim::{
     core::{fault, ids, observer},
-    sim,
+    explore, scenario, sim, sweep, trace_io,
     wire::{backend, sqlstate},
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+
+use super::wait_helpers;
 
 async fn connect_sqlx_pool_with_cache(
     conn_url: &str,
@@ -547,6 +549,159 @@ async fn sqlx_statement_cache_on_reuses_prepared_statements_and_recovers_from_fa
                 .contains(&observer::CoverageFeature::SqlError {
                     sqlstate: sqlstate::SqlState::DEADLOCK_DETECTED,
                 })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sqlx_scenario_api_setup_sweep_shrink_explore_and_replay() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let base_url = db.database_url().to_owned();
+        let trace_guard = wait_helpers::TempTraceGuard::unique("pgsim-sqlx-scenario");
+        let trace_path = trace_guard.path().to_path_buf();
+
+        let sc = scenario::Scenario::connect(&base_url)
+            .unwrap()
+            .seed(81_u64)
+            .fault_policy(fault::FaultPolicy::permissive())
+            .setup_sql(
+                "CREATE TABLE IF NOT EXISTS sqlx_sc_items (id int PRIMARY KEY, v int NOT NULL);",
+            )
+            .reset_sql("TRUNCATE TABLE sqlx_sc_items;")
+            .worker_at(1_u32, {
+                let url = base_url.clone();
+                move |worker| {
+                    let conn_url = worker.connection_url(&url).unwrap();
+                    async move {
+                        let pool = connect_sqlx_pool(&conn_url, 1).await;
+                        let res = sqlx::query("INSERT INTO sqlx_sc_items (id, v) VALUES ($1, $2)")
+                            .bind(1_i32)
+                            .bind(10_i32)
+                            .execute(&pool)
+                            .await;
+                        pool.close().await;
+                        worker.done().await?;
+
+                        res.map(|_| ()).map_err(|e| {
+                            let code = e
+                                .as_database_error()
+                                .and_then(|d| d.code())
+                                .map(|c| c.into_owned());
+                            match code {
+                                Some(code) => {
+                                    pgsim::error::WorkerError::from(format!("[{code}] {e}"))
+                                }
+                                None => pgsim::error::WorkerError::from(e.to_string()),
+                            }
+                        })
+                    }
+                }
+            })
+            .unwrap()
+            .worker_at(2_u32, {
+                let url = base_url.clone();
+                move |worker| {
+                    let conn_url = worker.connection_url(&url).unwrap();
+                    async move {
+                        let pool = connect_sqlx_pool(&conn_url, 1).await;
+                        let res = sqlx::query("INSERT INTO sqlx_sc_items (id, v) VALUES ($1, $2)")
+                            .bind(2_i32)
+                            .bind(20_i32)
+                            .execute(&pool)
+                            .await;
+                        pool.close().await;
+                        worker.done().await?;
+
+                        res.map(|_| ()).map_err(|e| {
+                            let code = e
+                                .as_database_error()
+                                .and_then(|d| d.code())
+                                .map(|c| c.into_owned());
+                            match code {
+                                Some(code) => {
+                                    pgsim::error::WorkerError::from(format!("[{code}] {e}"))
+                                }
+                                None => pgsim::error::WorkerError::from(e.to_string()),
+                            }
+                        })
+                    }
+                }
+            })
+            .unwrap();
+
+        // 1. Explore passes cleanly with both workers inserting disjoint rows.
+        let explored = sc
+            .explore()
+            .max_dpor_runs(std::num::NonZeroUsize::new(8).unwrap())
+            .check(|ctx| async move {
+                let pool = connect_sqlx_pool(&ctx.upstream_url(), 1).await;
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlx_sc_items")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                pool.close().await;
+
+                ctx.ensure_eq(count, 2, "both disjoint sqlx inserts must persist")
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(explored, explore::ExploreOutcome::AllPassed { .. }),
+            "expected AllPassed from sqlx Scenario::explore, got {explored:?}"
+        );
+
+        // 2. Sweep catches injected SerializationFailure, auto-shrinks, saves trace, and replays.
+        let swept = sc
+            .sweep()
+            .faults(fault::FaultKind::SerializationFailure)
+            .auto_shrink()
+            .save_trace(&trace_path)
+            .allow_worker_errors()
+            .check(|ctx| async move {
+                if ctx.outcome().all_workers_ok() {
+                    return Ok(());
+                }
+
+                let expected_sqlstate = sqlstate::SqlState::SERIALIZATION_FAILURE.as_str();
+                let saw_fault = ctx
+                    .outcome()
+                    .broker
+                    .faults_fired
+                    .iter()
+                    .any(|f| f.kind == fault::FaultKind::SerializationFailure);
+                let saw_40001 = ctx.outcome().worker_results.values().any(|res| match res {
+                    sim::WorkerResult::Failed(err) => err.contains(expected_sqlstate),
+                    _ => false,
+                });
+
+                assert!(
+                    saw_fault && saw_40001,
+                    "expected SerializationFailure fault and SQLSTATE {expected_sqlstate}, \
+                     got faults={:?}, results={:?}",
+                    ctx.outcome().broker.faults_fired,
+                    ctx.outcome().worker_results
+                );
+
+                ctx.fail("sqlx worker hit injected 40001")
+            })
+            .await
+            .unwrap();
+        assert!(matches!(swept, sweep::SweepOutcome::FailureFound { .. }));
+        let shrunk = swept.shrunk().expect("auto_shrink should produce outcome");
+        assert!(shrunk.reproduced());
+        assert!(trace_path.exists());
+
+        let disk_trace = trace_io::load_trace(&trace_path).unwrap();
+
+        let replayed = sc.replay(&disk_trace).allow_worker_errors().await.unwrap();
+        assert!(!replayed.all_workers_ok());
+        assert!(replayed.broker.deadlocks.is_empty());
+        assert_eq!(replayed.broker.faults_fired.len(), 1);
+        assert_eq!(
+            replayed.broker.faults_fired[0].kind,
+            fault::FaultKind::SerializationFailure
         );
     })
     .await

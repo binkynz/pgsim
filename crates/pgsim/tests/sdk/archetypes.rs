@@ -193,7 +193,9 @@ where
                                 started_w2.notified().await;
 
                                 let res = op_w2(ids::WorkerId(2), c2).await;
-                                let _ = h.done().await;
+                                h.done()
+                                    .await
+                                    .map_err(|e| format!("worker 2 done RPC failed: {e}"))?;
 
                                 res
                             }

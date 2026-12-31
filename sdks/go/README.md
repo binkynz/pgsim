@@ -105,7 +105,7 @@ err = harness.Run(ctx,
 )
 ```
 
-All runners decode the v1 nested JSON envelope (`{"schema_version": 1, "command": ..., "outcome": ..., "duration_ms": ..., "data": {...}}`), normalized fields (`coverage_features`, `site_index`, `domain_len`), and `Outcome` as the single source of truth. On Unix, CLI subprocesses run in their own process group (`Setpgid: true`) so context cancellation sends `SIGTERM` to `-pid` and waits with `WaitDelay` to clean up child harnesses. Error URLs redact credentials via `redactURLCredentials` (including `UserInfo`, `password`/`sslpassword` query parameters, libpq DSNs, and malformed URLs).
+All runners decode the v1 nested JSON envelope (`{"schema_version": 1, "command": ..., "outcome": ..., "duration_ms": ..., "data": {...}}`), normalized fields (`coverage_features`, `site_index`, `domain_len`), and `Outcome` as the single source of truth. On Unix, CLI subprocesses run in their own process group (`Setpgid: true`) so context cancellation sends `SIGTERM` to `-pid` and waits with `WaitDelay` to clean up child harnesses. Error URLs redact credentials, including `UserInfo`, `password`/`sslpassword` query parameters, libpq DSNs, and malformed URLs.
 
 ## Tests
 

@@ -104,8 +104,9 @@ jobs:
       - run: cargo test --manifest-path verification/kani/Cargo.toml
       - run: cargo test --manifest-path verification/stateright/Cargo.toml
 
-  # Runs a fast subset of bounded Kani harnesses on push to main to stay within timeout-minutes: 20.
-  # The full 20-harness Kani suite runs in nightly.yml.
+  # Runs a fast subset of non-BTree bounded Kani harnesses on push to main (within timeout-minutes: 20).
+  # Harnesses exercising symbolic BTreeMap/BTreeSet navigation (AccessFootprint, Sticky) and heavier
+  # proofs run in nightly.yml.
   kani:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -119,10 +120,7 @@ jobs:
             --harness pgsim::choice::verify_choice_domain_and_value_bounds
             --harness pgsim::choice::verify_choice_tape_respects_domain_bounds
             --harness pgsim::dpor::verify_pg_lock_conflict_symmetry_and_pure_read_commutativity
-            --harness pgsim::dpor::verify_access_footprint_symmetry_monotonicity_and_opaque
-            --harness pgsim::dpor::verify_advisory_lock_conflict_symmetry_and_canonical_footprint
             --harness pgsim::fault_set::verify_fault_set_bitmask_algebra_and_iter
-            --harness pgsim::shrink_policy::verify_sticky_policy_pick_priority_and_membership
             --harness pgwire::cancel::verify_cancel_key_invariants
             --harness pgwire::cancel::verify_cancel_key_v3_2_upper_boundary
             --harness pgwire::frame::verify_raw_frame_decode_bounds

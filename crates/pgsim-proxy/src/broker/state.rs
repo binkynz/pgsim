@@ -301,6 +301,20 @@ where
             policy::ExpectedStep::Strict { next } => next,
             _ => None,
         };
+        let target_worker = match timed_out_kind {
+            Some(ArrivalWaitKind::Prefix { worker }) => Some(worker),
+            Some(ArrivalWaitKind::StepQuiescence) => None,
+            None => fallback_prefix,
+        };
+        let worker_state = target_worker.and_then(|w| self.engines.coordinator.worker_state(w));
+
+        tracing::warn!(
+            current_step = %current_step,
+            timed_out_kind = ?timed_out_kind,
+            worker_state = ?worker_state,
+            "arrival wait timer expired"
+        );
+
         if let Some(state) = self.health.arrival_wait_mut() {
             state.record_timeout(current_step, timed_out_kind, fallback_prefix);
         }

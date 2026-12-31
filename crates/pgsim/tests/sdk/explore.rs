@@ -191,7 +191,7 @@ async fn dpor_prunes_disjoint_table_transactions_on_real_postgres() {
                                 let w_url = url.clone();
                                 move |worker| async move {
                                     wait_helpers::DporGateFixture::new("dpor_gate", started)
-                                        .run_w1(
+                                        .run_w1_with_cleanup(
                                             worker,
                                             w_url,
                                             Some(
@@ -199,6 +199,7 @@ async fn dpor_prunes_disjoint_table_transactions_on_real_postgres() {
                                                  UPDATE dpor_gate SET v = 1 WHERE id = 1;"
                                                     .to_owned(),
                                             ),
+                                            wait_helpers::GateCleanup::CommitAfterTx,
                                             |c1b| async move {
                                                 c1b.simple_query(
                                                     "BEGIN; UPDATE dpor_a SET v = 1 WHERE id = 1;",

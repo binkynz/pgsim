@@ -7,6 +7,12 @@ use crate::{ids, policy, trace};
 /// Minimum character width reserved for the event-kind column in rendered timelines.
 const EVENT_KIND_WIDTH: usize = 10;
 
+/// Estimated byte size of the two-line timeline header for output buffer pre-allocation.
+const ESTIMATED_HEADER_BYTES: usize = 160;
+
+/// Estimated byte size of a single rendered timeline event line for output buffer pre-allocation.
+const ESTIMATED_EVENT_BYTES: usize = 64;
+
 /// Hint appended to truncated timeline previews directing users to the full CLI timeline.
 const TRUNCATED_HINT: &str = "run `pgsim inspect --timeline <trace>` for full output";
 
@@ -140,7 +146,10 @@ impl trace::Trace {
     ) -> String {
         let summary = self.summary();
         let events = self.events();
-        let mut out = String::new();
+        let shown = events.len().min(max_events);
+        let estimated_bytes =
+            ESTIMATED_HEADER_BYTES.saturating_add(shown.saturating_mul(ESTIMATED_EVENT_BYTES));
+        let mut out = String::with_capacity(estimated_bytes);
 
         write_header(&mut out, self, &summary);
 
@@ -150,7 +159,6 @@ impl trace::Trace {
             return out;
         }
 
-        let shown = events.len().min(max_events);
         let step_width = compute_step_width(&events[..shown]);
         let worker_width = compute_worker_width(self.workers(), &events[..shown]);
 
@@ -211,16 +219,11 @@ fn write_event(
     step_width: usize,
     worker_width: usize,
 ) {
-    let step_label = event_step(event).to_string();
-    let worker_label = event_worker(event).map_or_else(|| "-".to_owned(), |w| w.to_string());
+    write_event_prefix(out, event, step_width, worker_width);
 
     match event {
         trace::TraceEvent::Step { meta, .. } => {
-            let _ = write!(
-                out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} {:<EVENT_KIND_WIDTH$}",
-                "step"
-            );
+            let _ = write!(out, "{:<EVENT_KIND_WIDTH$}", "step");
 
             if let Some(metadata) = meta {
                 write_step_metadata(out, metadata);
@@ -229,11 +232,7 @@ fn write_event(
             let _ = writeln!(out);
         }
         trace::TraceEvent::Checkpoint { label, .. } => {
-            let _ = write!(
-                out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} {:<EVENT_KIND_WIDTH$} label=\"",
-                "checkpoint"
-            );
+            let _ = write!(out, "{:<EVENT_KIND_WIDTH$} label=\"", "checkpoint");
             write_escaped_label(out, label.as_str());
             let _ = writeln!(out, "\"");
         }
@@ -242,39 +241,61 @@ fn write_event(
         } => {
             let _ = writeln!(
                 out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} {:<EVENT_KIND_WIDTH$} site={site_index} kind={kind}",
+                "{:<EVENT_KIND_WIDTH$} site={site_index} kind={kind}",
                 "fault"
             );
         }
         trace::TraceEvent::WakeupObserved { .. } => {
-            let _ = writeln!(
-                out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} wakeup"
-            );
+            let _ = writeln!(out, "wakeup");
         }
         trace::TraceEvent::DeadlockObserved { cycle, .. } => {
-            let _ = writeln!(
-                out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} {:<EVENT_KIND_WIDTH$} cycle={cycle}",
-                "deadlock"
-            );
+            let _ = writeln!(out, "{:<EVENT_KIND_WIDTH$} cycle={cycle}", "deadlock");
         }
         trace::TraceEvent::TeardownCompleted { .. } => {
-            let _ = writeln!(
-                out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} teardown"
-            );
+            let _ = writeln!(out, "teardown");
         }
         trace::TraceEvent::ChoiceMade { decision, .. } => {
             let _ = writeln!(
                 out,
-                "step={step_label:<step_width$} {worker_label:<worker_width$} {:<EVENT_KIND_WIDTH$} #{} value={}/{}",
+                "{:<EVENT_KIND_WIDTH$} #{} value={}/{}",
                 "choice",
                 decision.index(),
                 decision.value(),
                 decision.domain(),
             );
         }
+    }
+}
+
+/// Writes the left-aligned `step=<n> <worker> ` prefix without allocating intermediate strings.
+fn write_event_prefix(
+    out: &mut String,
+    event: &trace::TraceEvent,
+    step_width: usize,
+    worker_width: usize,
+) {
+    let step = event_step(event).get();
+    let step_digits = decimal_digits(step);
+    let _ = write!(out, "step={step}");
+    write_spaces(out, step_width.saturating_sub(step_digits) + 1);
+
+    let worker_len = match event_worker(event) {
+        Some(worker) => {
+            let _ = write!(out, "{worker}");
+            1 + decimal_digits(u64::from(worker.0))
+        }
+        None => {
+            out.push('-');
+            1
+        }
+    };
+    write_spaces(out, worker_width.saturating_sub(worker_len) + 1);
+}
+
+/// Appends `count` ASCII space characters to `out`.
+fn write_spaces(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push(' ');
     }
 }
 

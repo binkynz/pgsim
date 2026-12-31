@@ -1,6 +1,11 @@
 //! Shared polling helpers, gate choreography, and site lookup for real-PostgreSQL SDK tests.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use pgsim::{core::ids, worker};
 use tokio::sync::Notify;
@@ -60,6 +65,41 @@ pub async fn wait_for_queued_workers(handle: &worker::WorkerHandle, required: &[
     }
 }
 
+/// RAII guard that removes a temporary `.trace` file on creation and when dropped.
+pub struct TempTraceGuard {
+    path: PathBuf,
+}
+
+impl TempTraceGuard {
+    /// Creates a unique temp `.trace` guard under `std::env::temp_dir()` and removes any stale file.
+    pub fn unique(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}.trace", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        Self { path }
+    }
+
+    /// Returns the managed trace file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTraceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Controls how [`DporGateFixture`] closes the auxiliary gate connection after `tx_task` finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateCleanup {
+    /// Drop the gate connection without issuing an extra uncoordinated `COMMIT` step.
+    DropConnection,
+    /// Explicitly `COMMIT` the gate connection after `tx_task` finishes (for per-PID lock tests).
+    CommitAfterTx,
+}
+
 /// Coordinates a gate row lock so worker 1's real transaction and worker 2 queue together at step 1.
 pub struct DporGateFixture {
     gate_table: &'static str,
@@ -79,6 +119,24 @@ impl DporGateFixture {
         handle: worker::WorkerHandle,
         base_url: String,
         hold_sql: Option<String>,
+        op: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(tokio_postgres::Client) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.run_w1_with_cleanup(handle, base_url, hold_sql, GateCleanup::DropConnection, op)
+            .await
+    }
+
+    /// Runs worker 1 behind a gate row lock, using `cleanup` to control whether the auxiliary gate
+    /// connection is dropped directly or explicitly committed after `op` completes.
+    pub async fn run_w1_with_cleanup<F, Fut>(
+        &self,
+        handle: worker::WorkerHandle,
+        base_url: String,
+        hold_sql: Option<String>,
+        cleanup: GateCleanup,
         op: F,
     ) -> Result<(), String>
     where
@@ -120,9 +178,16 @@ impl DporGateFixture {
 
         let res = tx_task.await.unwrap();
         let c1_gate = hold.await.unwrap();
-        let _ = c1_gate.simple_query("COMMIT;").await;
-        let _ = handle.done().await;
-
-        res
+        match cleanup {
+            GateCleanup::DropConnection => drop(c1_gate),
+            GateCleanup::CommitAfterTx => {
+                let _ = c1_gate.simple_query("COMMIT;").await;
+            }
+        }
+        let done_res = handle.done().await;
+        match done_res {
+            Ok(()) => res,
+            Err(err) => Err(format!("worker 1 done RPC failed: {err}")),
+        }
     }
 }

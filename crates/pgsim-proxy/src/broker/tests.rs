@@ -1442,6 +1442,45 @@ async fn should_wait_for_arrival_fails_fast_on_exhausted_strict_script() {
     ));
 }
 
+#[tokio::test]
+async fn should_wait_for_arrival_skips_strict_prefix_when_expected_worker_is_done_pending() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.prefix_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    proxy_cfg.step_arrival_timeout = TEST_QUIESCENCE_LONG_TIMEOUT;
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Scripted);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::scripted::Scripted::new(vec![w1, w2]),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+
+    let _c1 = state.test_attach(w1, Some(cancel::BackendPid(1201)));
+    let c2 = state.test_attach(w2, None);
+    state.test_mark_done(w1).unwrap();
+
+    let (tx2, mut rx2) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c2,
+        worker: w2,
+        pid: None,
+        reply: tx2,
+    }));
+
+    assert!(
+        state.arrival_deadline().is_none(),
+        "done_pending expected strict worker must not arm prefix arrival deadline"
+    );
+    let err = rx2.try_recv().unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        error::ProxyError::Core(core_error::CoreError::ScheduleDiverged { expected: Some(w) })
+            if w == w1
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn broker_run_drains_ready_request_step_before_elapsed_arrival_timeout() {
     let control = Arc::new(test_support::StubControl::new());
