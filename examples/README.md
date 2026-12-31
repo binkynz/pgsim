@@ -15,6 +15,7 @@ Standalone Rust examples (`pgsim-examples`) run directly against an isolated eph
 | `catch_shrink_replay` | `cargo run -p pgsim-examples --example catch_shrink_replay` | Full 6-step loop: catch + auto-shrink (drops noise worker) + save -> inspect -> replay bug -> replay fix |
 | `choice_and_fuzz` | `cargo run -p pgsim-examples --example choice_and_fuzz` | `worker.any_choice(...)` bounded exploration + `.fuzz()` with `FuzzFaults::up_to_per_run` |
 | `deadlock_order` | `cargo run -p pgsim-examples --example deadlock_order` | `explore()` catching `A->B` vs `B->A` lock-ordering deadlock, auto-shrinking, printing Markdown summary, & re-verifying ordered-lock fix via `replay_dir()` |
+| `lease_expiry` | `cargo run -p pgsim-examples --example lease_expiry` | `ClockPolicy::Virtual` + `worker.advance_clock(...)` catching a lease-expiry race with zero `sleep()` calls & verifying fencing-token fix via replay |
 
 ## Polyglot Harness Scenarios (`examples/{python,typescript,go}/`)
 

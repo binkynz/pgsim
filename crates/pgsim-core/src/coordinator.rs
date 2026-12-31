@@ -630,6 +630,12 @@ impl<P, O> Coordinator<P, O> {
         observation: &lock_graph::BlockerObservation,
         action: WorkerAction,
     ) -> Result<(), error::CoreError> {
+        if observation.blockers.contains(observation.waiter) {
+            return Err(error::CoreError::SelfBlockingEdge {
+                worker: observation.waiter,
+            });
+        }
+
         for &blocker in &observation.blockers {
             let blocker_state = self.expect_state(blocker)?;
 

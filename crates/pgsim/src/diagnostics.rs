@@ -272,7 +272,8 @@ mod tests {
                 kind: fault::FaultKind::AmbiguousCommit,
             }],
             Vec::new(),
-        );
+        )
+        .unwrap();
         let report = if status.is_reproduced() {
             core_shrink::ScenarioShrinker::run(candidate, |cand| {
                 if cand.workers().contains(&w1) && !cand.faults().is_empty() {

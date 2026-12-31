@@ -12,6 +12,7 @@ Deterministic simulation testing and bounded model checking for applications bac
 - **Ambiguous commits** — TCP `RST` delivered immediately after `COMMIT` succeeds on the server, catching non-idempotent retry bugs.
 - **Database and failover faults** — serialization failures (`40001`), deadlocks (`40P01`), lock timeouts (`55P03`), statement timeouts (`57014`), read-only failover (`25006`), and abrupt disconnects.
 - **Nondeterministic workload paths** — bounded `any()` choice trees and wire-coverage-guided evolutionary fuzzing.
+- **Time-dependent bugs** — deterministic virtual SQL clock (`ClockPolicy::Virtual` / `--clock-initial-us` / `--clock-step-us`) catching lease-expiry and TTL races with zero `sleep()` calls. (`NOW()` and `clock_timestamp()` virtualize via `search_path`; SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` in PostgreSQL's grammar.)
 
 ## The 6-Step Developer Loop
 

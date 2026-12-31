@@ -37,6 +37,8 @@ from pgsim import (  # noqa: E402
     ExploreResult,
     FuzzResult,
     Harness,
+    MAX_SIM_TIMESTAMP_MICROS,
+    MIN_SIM_TIMESTAMP_MICROS,
     NextCommands,
     PgsimError,
     PreemptionPoint,
@@ -52,6 +54,7 @@ from pgsim import (  # noqa: E402
     SidecarStateError,
     SweepResult,
     TriggeredFault,
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     VerifyEntryResult,
     VerifyResult,
     VerifyTraceStatus,
@@ -66,12 +69,15 @@ from pgsim import (  # noqa: E402
 )
 from pgsim.protocol import (  # noqa: E402
     ActiveWorkers,
+    AdvanceClockRequest,
     AttributionModeInput,
     CheckpointLabel,
     CheckpointRequest,
     ChoiceDomain,
     ChoiceResponse,
     ChooseRequest,
+    ClockNowRequest,
+    ClockResponse,
     CompletedEvent,
     DEFAULT_MAX_LINE_BYTES,
     DEFAULT_RPC_TIMEOUT_SECONDS,
@@ -91,7 +97,9 @@ from pgsim.protocol import (  # noqa: E402
     IsolationLevel,
     ListenAddress,
     MAX_CHECKPOINT_LABEL_BYTES,
+    MAX_SIM_TIMESTAMP_MICROS as PROTOCOL_MAX_SIM_TIMESTAMP_MICROS,
     MAX_WORKER_ID,
+    MIN_SIM_TIMESTAMP_MICROS as PROTOCOL_MIN_SIM_TIMESTAMP_MICROS,
     NonEmptyCommand,
     OkResponse,
     PROTOCOL_VERSION,
@@ -111,10 +119,12 @@ from pgsim.protocol import (  # noqa: E402
     StatusRequest,
     StatusResponse,
     UnparkedRequest,
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL as PROTOCOL_VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     WorkerId,
     decode_response_line,
     encode_request_line,
     expect_choice,
+    expect_clock,
     expect_hello,
     expect_ok,
     expect_status,
@@ -2968,9 +2978,12 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         import pgsim
         import pgsim.protocol as protocol_mod
 
-        self.assertEqual(len(pgsim.__all__), 39)
+        self.assertEqual(len(pgsim.__all__), 42)
         self.assertIn("AttributionMode", pgsim.__all__)
         self.assertIs(pgsim.AttributionMode, AttributionMode)
+        self.assertIn("MIN_SIM_TIMESTAMP_MICROS", pgsim.__all__)
+        self.assertIn("MAX_SIM_TIMESTAMP_MICROS", pgsim.__all__)
+        self.assertIn("VIRTUAL_CLOCK_SEARCH_PATH_SQL", pgsim.__all__)
         self.assertIn("ExploreDivergence", pgsim.__all__)
         self.assertNotIn("encode_request_line", pgsim.__all__)
         self.assertNotIn("WorkerId", pgsim.__all__)
@@ -5176,6 +5189,471 @@ class Wave2AttributionTests(unittest.TestCase):
             async_worker.bind_session_sql(),
             "SELECT set_config('application_name', 'pgsim:42', false)",
         )
+
+
+class Wave3VirtualClockTests(unittest.TestCase):
+    def test_clock_constants_and_exports(self) -> None:
+        self.assertEqual(MIN_SIM_TIMESTAMP_MICROS, 0)
+        self.assertEqual(MAX_SIM_TIMESTAMP_MICROS, 253_402_300_799_999_999)
+        self.assertEqual(
+            VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+            'SET search_path = pgsim_clock, "$user", public, pg_catalog;',
+        )
+        self.assertEqual(PROTOCOL_MIN_SIM_TIMESTAMP_MICROS, MIN_SIM_TIMESTAMP_MICROS)
+        self.assertEqual(PROTOCOL_MAX_SIM_TIMESTAMP_MICROS, MAX_SIM_TIMESTAMP_MICROS)
+        self.assertEqual(
+            PROTOCOL_VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+            VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+        )
+
+    def test_clock_rpc_framing_decoding_and_validation(self) -> None:
+        max_u64 = (1 << 64) - 1
+
+        self.assertEqual(encode_request_line(ClockNowRequest()), b'{"op":"clock_now"}\n')
+        self.assertEqual(
+            encode_request_line(AdvanceClockRequest(delta_us=0)),
+            b'{"op":"advance_clock","delta_us":0}\n',
+        )
+        self.assertEqual(
+            encode_request_line(AdvanceClockRequest(delta_us=max_u64)),
+            f'{{"op":"advance_clock","delta_us":{max_u64}}}\n'.encode("utf-8"),
+        )
+        self.assertEqual(
+            encode_request_line(AdvanceClockRequest(delta_us=500, worker=WorkerId(3))),
+            b'{"op":"advance_clock","worker":3,"delta_us":500}\n',
+        )
+
+        for bad_delta in (-1, max_u64 + 1, True, False, 1.5, "10", None):
+            with self.subTest(bad_delta=bad_delta):
+                with self.assertRaises(ValueError):
+                    AdvanceClockRequest(delta_us=bad_delta)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            AdvanceClockRequest(delta_us=10, worker=3)  # type: ignore[arg-type]
+
+        for valid_ts in (MIN_SIM_TIMESTAMP_MICROS, 1_700_000_000_000_000, MAX_SIM_TIMESTAMP_MICROS):
+            with self.subTest(valid_ts=valid_ts):
+                resp = decode_response_line(
+                    f'{{"status":"clock","now_us":{valid_ts}}}\n'.encode("utf-8"),
+                    DEFAULT_MAX_LINE_BYTES,
+                )
+                self.assertEqual(resp, ClockResponse(now_us=valid_ts))
+                self.assertEqual(expect_clock(resp), valid_ts)
+
+        for bad_ts in (-1, MAX_SIM_TIMESTAMP_MICROS + 1, True, False, 1.5, "0", None):
+            with self.subTest(bad_ts=bad_ts):
+                with self.assertRaises(ValueError):
+                    ClockResponse(now_us=bad_ts)  # type: ignore[arg-type]
+                with self.assertRaises(ControlRpcError):
+                    decode_response_line(
+                        json.dumps({"status": "clock", "now_us": bad_ts}).encode("utf-8") + b"\n",
+                        DEFAULT_MAX_LINE_BYTES,
+                    )
+
+        for bad_payload in (
+            {"status": "clock"},
+            {"status": "clock", "now_us": 0, "extra": 1},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                with self.assertRaises(ControlRpcError):
+                    decode_response_line(
+                        json.dumps(bad_payload).encode("utf-8") + b"\n",
+                        DEFAULT_MAX_LINE_BYTES,
+                    )
+
+        with self.assertRaises(ControlRpcError) as err_ctx:
+            expect_clock(ErrorResponse(message="virtual clock disabled"))
+        self.assertEqual(err_ctx.exception.status_code, "error")
+
+        with self.assertRaises(ControlRpcError) as mismatch_ctx:
+            expect_clock(OkResponse())
+        self.assertEqual(mismatch_ctx.exception.status_code, "unexpected_status")
+
+    def test_rpc_client_and_worker_clock_methods_sync_and_async(self) -> None:
+        clock_state = {"now_us": 1_700_000_000_000_000}
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            op = req.get("op")
+            if op == "clock_now":
+                return {"status": "clock", "now_us": clock_state["now_us"]}
+            if op == "advance_clock":
+                delta_us = req["delta_us"]
+                clock_state["now_us"] += delta_us
+                return {"status": "clock", "now_us": clock_state["now_us"]}
+            if op == "register":
+                return {"status": "ok"}
+            return {"status": "error", "message": f"unexpected op: {op}"}
+
+        with _MockRpcServer(handler) as server:
+            with ControlRpcClient.from_addr(server.addr) as rpc:
+                self.assertEqual(rpc.clock_now(), 1_700_000_000_000_000)
+                self.assertEqual(rpc.advance_clock(0), 1_700_000_000_000_000)
+                self.assertEqual(rpc.advance_clock(250), 1_700_000_000_000_250)
+                self.assertEqual(
+                    rpc.advance_clock(750, worker_id=2),
+                    1_700_000_000_001_000,
+                )
+
+                worker = Worker(5, rpc)
+                worker.register()
+                self.assertEqual(
+                    worker.virtual_clock_search_path_sql(),
+                    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+                )
+                self.assertEqual(worker.clock_now(), 1_700_000_000_001_000)
+                self.assertEqual(worker.advance_clock(5_000), 1_700_000_000_006_000)
+
+            async def _exercise_async() -> None:
+                async with await AsyncControlRpcClient.from_addr(server.addr) as arpc:
+                    self.assertEqual(await arpc.clock_now(), 1_700_000_000_006_000)
+                    self.assertEqual(await arpc.advance_clock(0), 1_700_000_000_006_000)
+                    self.assertEqual(
+                        await arpc.advance_clock(400, worker_id=WorkerId(9)),
+                        1_700_000_000_006_400,
+                    )
+
+                    aworker = AsyncWorker(8, arpc)
+                    await aworker.register()
+                    self.assertEqual(
+                        aworker.virtual_clock_search_path_sql(),
+                        VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+                    )
+                    self.assertEqual(await aworker.clock_now(), 1_700_000_000_006_400)
+                    self.assertEqual(
+                        await aworker.advance_clock(600),
+                        1_700_000_000_007_000,
+                    )
+
+            asyncio.run(_exercise_async())
+
+        advance_reqs = [r for r in server.requests if r.get("op") == "advance_clock"]
+        self.assertEqual(
+            advance_reqs,
+            [
+                {"op": "advance_clock", "delta_us": 0},
+                {"op": "advance_clock", "delta_us": 250},
+                {"op": "advance_clock", "worker": 2, "delta_us": 750},
+                {"op": "advance_clock", "worker": 5, "delta_us": 5_000},
+                {"op": "advance_clock", "delta_us": 0},
+                {"op": "advance_clock", "worker": 9, "delta_us": 400},
+                {"op": "advance_clock", "worker": 8, "delta_us": 600},
+            ],
+        )
+
+    def test_sidecar_config_and_wrappers_emit_and_validate_clock_flags(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        max_u64 = (1 << 64) - 1
+
+        default_cfg = SidecarConfig.create(upstream, binary="/usr/bin/pgsim")
+        self.assertIsNone(default_cfg.clock_initial_us)
+        self.assertIsNone(default_cfg.clock_step_us)
+        self.assertNotIn("--clock-initial-us", default_cfg.build_command())
+        self.assertNotIn("--clock-step-us", default_cfg.build_command())
+
+        zero_cfg = SidecarConfig.create(
+            upstream,
+            binary="/usr/bin/pgsim",
+            clock_initial_us=0,
+            clock_step_us=0,
+        )
+        zero_cmd = zero_cfg.build_command()
+        self.assertEqual(zero_cmd[zero_cmd.index("--clock-initial-us") + 1], "0")
+        self.assertEqual(zero_cmd[zero_cmd.index("--clock-step-us") + 1], "0")
+
+        max_cfg = SidecarConfig.create(
+            upstream,
+            binary="/usr/bin/pgsim",
+            replay_trace="/tmp/in.trace",
+            clock_initial_us=MAX_SIM_TIMESTAMP_MICROS,
+            clock_step_us=max_u64,
+        )
+        max_cmd = max_cfg.build_command()
+        self.assertEqual(
+            max_cmd[max_cmd.index("--clock-initial-us") + 1],
+            str(MAX_SIM_TIMESTAMP_MICROS),
+        )
+        self.assertEqual(
+            max_cmd[max_cmd.index("--clock-step-us") + 1],
+            str(max_u64),
+        )
+
+        replay_sidecar = ProxySidecar.replay(
+            "/tmp/in.trace",
+            upstream=upstream,
+            binary="/usr/bin/pgsim",
+            clock_initial_us=0,
+            clock_step_us=1_000,
+        )
+        rcmd = replay_sidecar.config.build_command()
+        self.assertEqual(rcmd[rcmd.index("--clock-initial-us") + 1], "0")
+        self.assertEqual(rcmd[rcmd.index("--clock-step-us") + 1], "1000")
+
+        for bad_initial in (-1, MAX_SIM_TIMESTAMP_MICROS + 1, True, False, 1.0, "0"):
+            with self.subTest(bad_initial=bad_initial):
+                with self.assertRaises(ValueError):
+                    SidecarConfig.create(
+                        upstream,
+                        binary="/usr/bin/pgsim",
+                        clock_initial_us=bad_initial,  # type: ignore[arg-type]
+                    )
+
+        for bad_step in (-1, max_u64 + 1, True, False, 1.0, "0"):
+            with self.subTest(bad_step=bad_step):
+                with self.assertRaises(ValueError):
+                    SidecarConfig.create(
+                        upstream,
+                        binary="/usr/bin/pgsim",
+                        clock_step_us=bad_step,  # type: ignore[arg-type]
+                    )
+
+        # AsyncProxySidecar.start & .replay forward clock kwargs into SidecarConfig.
+        captured_configs: list[SidecarConfig] = []
+
+        async def _fake_from_config(cls: Any, config: SidecarConfig) -> str:
+            captured_configs.append(config)
+            return "started"
+
+        with patch.object(
+            AsyncProxySidecar, "from_config", classmethod(_fake_from_config)
+        ):
+            asyncio.run(
+                AsyncProxySidecar.start(
+                    upstream,
+                    binary="/usr/bin/pgsim",
+                    clock_initial_us=0,
+                    clock_step_us=500,
+                )
+            )
+            asyncio.run(
+                AsyncProxySidecar.replay(
+                    "/tmp/in.trace",
+                    upstream=upstream,
+                    binary="/usr/bin/pgsim",
+                    clock_initial_us=100,
+                    clock_step_us=0,
+                )
+            )
+        self.assertEqual(captured_configs[0].clock_initial_us, 0)
+        self.assertEqual(captured_configs[0].clock_step_us, 500)
+        self.assertEqual(captured_configs[1].clock_initial_us, 100)
+        self.assertEqual(captured_configs[1].clock_step_us, 0)
+
+        # pytest_helpers forward clock kwargs and advertise VerifyOptions keys.
+        self.assertIn("clock_initial_us", pytest_helpers.VerifyOptions.__annotations__)
+        self.assertIn("clock_step_us", pytest_helpers.VerifyOptions.__annotations__)
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeSidecar:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                captured_kwargs.append(kwargs)
+
+            def __enter__(self) -> _FakeSidecar:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        with patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar):
+            with pytest_helpers.pgsim_sidecar(
+                upstream,
+                clock_initial_us=0,
+                clock_step_us=0,
+            ):
+                pass
+        self.assertEqual(captured_kwargs[-1]["clock_initial_us"], 0)
+        self.assertEqual(captured_kwargs[-1]["clock_step_us"], 0)
+
+        fake_pytest = types.ModuleType("pytest")
+
+        def _fake_fixture(*, scope: str = "function") -> Callable[[Any], Any]:
+            def _wrap(fn: Any) -> Any:
+                return fn
+
+            return _wrap
+
+        fake_pytest.fixture = _fake_fixture  # type: ignore[attr-defined]
+        with (
+            patch.object(pytest_helpers, "ProxySidecar", _FakeSidecar),
+            patch.object(
+                pytest_helpers.importlib, "import_module", return_value=fake_pytest
+            ),
+        ):
+            fixture_fn = pytest_helpers.make_sidecar_fixture(
+                upstream,
+                clock_initial_us=0,
+                clock_step_us=42,
+            )
+            gen = fixture_fn()
+            next(gen)
+            with self.assertRaises(StopIteration):
+                next(gen)
+        self.assertEqual(captured_kwargs[-1]["clock_initial_us"], 0)
+        self.assertEqual(captured_kwargs[-1]["clock_step_us"], 42)
+
+    def test_all_runners_emit_and_validate_clock_flags(self) -> None:
+        upstream = "postgres://postgres@127.0.0.1:5432/db"
+        max_u64 = (1 << 64) - 1
+        envelopes: dict[str, dict[str, Any]] = {
+            "explore": {
+                "schema_version": 1,
+                "command": "explore",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "choices": [],
+                    "observed_site_count": 0,
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "sweep": {
+                "schema_version": 1,
+                "command": "sweep",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "faults_tested": 0,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "coverage_features": 0,
+                },
+            },
+            "fuzz": {
+                "schema_version": 1,
+                "command": "fuzz",
+                "outcome": "all_passed",
+                "duration_ms": 1,
+                "data": {
+                    "runs_executed": 1,
+                    "runs_attempted": 1,
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "shrink": {
+                "schema_version": 1,
+                "command": "shrink",
+                "outcome": "reproduced",
+                "duration_ms": 1,
+                "data": {
+                    "initial_size": 1,
+                    "final_size": 1,
+                    "evaluations": 1,
+                    "workers": [],
+                    "faults": [],
+                    "preemptions": [],
+                    "choices": [],
+                },
+            },
+            "replay": {
+                "schema_version": 1,
+                "command": "replay",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "observed_site_count": 0,
+                    "faults_fired": [],
+                    "deadlocks": [],
+                    "choices": [],
+                    "coverage_features": 0,
+                },
+            },
+            "verify": {
+                "schema_version": 1,
+                "command": "verify",
+                "outcome": "passed",
+                "duration_ms": 1,
+                "data": {
+                    "traces_replayed": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "results": [],
+                },
+            },
+        }
+
+        calls: list[tuple[str, Callable[..., Any]]] = [
+            ("explore", lambda **kw: explore(["app"], upstream=upstream, **kw)),
+            ("sweep", lambda **kw: sweep(["app"], upstream=upstream, **kw)),
+            ("fuzz", lambda **kw: fuzz(["app"], upstream=upstream, **kw)),
+            (
+                "shrink",
+                lambda **kw: shrink("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "replay",
+                lambda **kw: replay("/tmp/x.trace", ["app"], upstream=upstream, **kw),
+            ),
+            (
+                "verify",
+                lambda **kw: verify("/tmp/traces", ["app"], upstream=upstream, **kw),
+            ),
+        ]
+
+        for name, invoke in calls:
+            recorded: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, dict[str, Any], str]:
+                recorded.append(list(cmd))
+                return 0, envelopes[name], ""
+
+            with self.subTest(runner=name):
+                with patch("pgsim.runner._run_cli_json", side_effect=_fake_run):
+                    res_none = invoke(binary="/usr/bin/pgsim")
+                    self.assertTrue(res_none.ok)
+                    self.assertNotIn("--clock-initial-us", recorded[-1])
+                    self.assertNotIn("--clock-step-us", recorded[-1])
+
+                    # Explicit 0 must be emitted (must not be dropped by truthiness).
+                    res_zero = invoke(
+                        binary="/usr/bin/pgsim",
+                        clock_initial_us=0,
+                        clock_step_us=0,
+                    )
+                    self.assertTrue(res_zero.ok)
+                    self.assertEqual(
+                        recorded[-1][recorded[-1].index("--clock-initial-us") + 1],
+                        "0",
+                    )
+                    self.assertEqual(
+                        recorded[-1][recorded[-1].index("--clock-step-us") + 1],
+                        "0",
+                    )
+
+                    res_max = invoke(
+                        binary="/usr/bin/pgsim",
+                        clock_initial_us=MAX_SIM_TIMESTAMP_MICROS,
+                        clock_step_us=max_u64,
+                    )
+                    self.assertTrue(res_max.ok)
+                    self.assertEqual(
+                        recorded[-1][recorded[-1].index("--clock-initial-us") + 1],
+                        str(MAX_SIM_TIMESTAMP_MICROS),
+                    )
+                    self.assertEqual(
+                        recorded[-1][recorded[-1].index("--clock-step-us") + 1],
+                        str(max_u64),
+                    )
+
+                    before = len(recorded)
+                    for bad_val in (True, False, 1.5, "0"):
+                        with self.assertRaises(TypeError):
+                            invoke(binary="/usr/bin/pgsim", clock_initial_us=bad_val)
+                        with self.assertRaises(TypeError):
+                            invoke(binary="/usr/bin/pgsim", clock_step_us=bad_val)
+                    for bad_init in (-1, MAX_SIM_TIMESTAMP_MICROS + 1):
+                        with self.assertRaises(ValueError):
+                            invoke(binary="/usr/bin/pgsim", clock_initial_us=bad_init)
+                    for bad_step in (-1, max_u64 + 1):
+                        with self.assertRaises(ValueError):
+                            invoke(binary="/usr/bin/pgsim", clock_step_us=bad_step)
+                    self.assertEqual(len(recorded), before)
 
 
 if __name__ == "__main__":

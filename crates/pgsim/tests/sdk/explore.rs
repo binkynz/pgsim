@@ -729,7 +729,7 @@ fn first_advisory_worker_order(
 fn has_advisory_lock(
     fp: &dpor::dependence::AccessFootprint,
     expected_key: dpor::dependence::AdvisoryLockKey,
-    expected_mode: dpor::dependence::PgLockMode,
+    expected_mode: dpor::dependence::AdvisoryLockMode,
 ) -> bool {
     fp.advisory().is_some_and(|advisory| {
         advisory
@@ -744,19 +744,15 @@ struct AdvisoryCase {
     w1_sql: &'static str,
     w2_sql: &'static str,
     w1_key: dpor::dependence::AdvisoryLockKey,
-    w1_mode: dpor::dependence::PgLockMode,
+    w1_mode: dpor::dependence::AdvisoryLockMode,
     w2_key: dpor::dependence::AdvisoryLockKey,
-    w2_mode: dpor::dependence::PgLockMode,
+    w2_mode: dpor::dependence::AdvisoryLockMode,
     expect_conflicts: bool,
 }
 
 #[tokio::test]
 async fn dpor_advisory_lock_matrix_on_real_postgres() {
-    let key = |objid: u32| dpor::dependence::AdvisoryLockKey {
-        classid: 0,
-        objid,
-        objsubid: 1,
-    };
+    let key = |objid: u32| dpor::dependence::AdvisoryLockKey::BigInt(i64::from(objid));
     let cases = [
         AdvisoryCase {
             name: "disjoint_exclusive",
@@ -764,9 +760,9 @@ async fn dpor_advisory_lock_matrix_on_real_postgres() {
             w1_sql: "SELECT pg_advisory_xact_lock(1);",
             w2_sql: "SELECT pg_advisory_xact_lock(2);",
             w1_key: key(1),
-            w1_mode: dpor::dependence::PgLockMode::Exclusive,
+            w1_mode: dpor::dependence::AdvisoryLockMode::Exclusive,
             w2_key: key(2),
-            w2_mode: dpor::dependence::PgLockMode::Exclusive,
+            w2_mode: dpor::dependence::AdvisoryLockMode::Exclusive,
             expect_conflicts: false,
         },
         AdvisoryCase {
@@ -775,9 +771,9 @@ async fn dpor_advisory_lock_matrix_on_real_postgres() {
             w1_sql: "SELECT pg_advisory_xact_lock(1);",
             w2_sql: "SELECT pg_advisory_xact_lock(1);",
             w1_key: key(1),
-            w1_mode: dpor::dependence::PgLockMode::Exclusive,
+            w1_mode: dpor::dependence::AdvisoryLockMode::Exclusive,
             w2_key: key(1),
-            w2_mode: dpor::dependence::PgLockMode::Exclusive,
+            w2_mode: dpor::dependence::AdvisoryLockMode::Exclusive,
             expect_conflicts: true,
         },
         AdvisoryCase {
@@ -786,9 +782,9 @@ async fn dpor_advisory_lock_matrix_on_real_postgres() {
             w1_sql: "SELECT pg_advisory_xact_lock_shared(7);",
             w2_sql: "SELECT pg_advisory_xact_lock_shared(7);",
             w1_key: key(7),
-            w1_mode: dpor::dependence::PgLockMode::Share,
+            w1_mode: dpor::dependence::AdvisoryLockMode::Share,
             w2_key: key(7),
-            w2_mode: dpor::dependence::PgLockMode::Share,
+            w2_mode: dpor::dependence::AdvisoryLockMode::Share,
             expect_conflicts: false,
         },
         AdvisoryCase {
@@ -797,9 +793,9 @@ async fn dpor_advisory_lock_matrix_on_real_postgres() {
             w1_sql: "SELECT pg_advisory_xact_lock_shared(7);",
             w2_sql: "SELECT pg_advisory_xact_lock(7);",
             w1_key: key(7),
-            w1_mode: dpor::dependence::PgLockMode::Share,
+            w1_mode: dpor::dependence::AdvisoryLockMode::Share,
             w2_key: key(7),
-            w2_mode: dpor::dependence::PgLockMode::Exclusive,
+            w2_mode: dpor::dependence::AdvisoryLockMode::Exclusive,
             expect_conflicts: true,
         },
     ];

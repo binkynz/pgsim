@@ -2,7 +2,7 @@
 
 use std::{fmt, net::SocketAddr, ops::Range};
 
-use pgsim_core::{choice, error as core_error, ids, trace};
+use pgsim_core::{choice, clock, error as core_error, ids, trace};
 use pgsim_proxy::{broker, config as proxy_config};
 
 use crate::error;
@@ -16,6 +16,7 @@ pub struct WorkerHandle {
     upstream: proxy_config::UpstreamEndpoint,
     url: String,
     broker: broker::BrokerHandle,
+    clock: clock::ClockPolicy,
 }
 
 impl fmt::Debug for WorkerHandle {
@@ -26,6 +27,7 @@ impl fmt::Debug for WorkerHandle {
             .field("proxy_addr", &self.proxy_addr)
             .field("upstream", &self.upstream.redacted_url())
             .field("broker", &self.broker)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -36,6 +38,7 @@ impl WorkerHandle {
         upstream: proxy_config::UpstreamEndpoint,
         proxy_addr: SocketAddr,
         broker: broker::BrokerHandle,
+        clock: clock::ClockPolicy,
     ) -> Self {
         let application_name = id.application_name();
         let url = upstream
@@ -49,6 +52,7 @@ impl WorkerHandle {
             upstream,
             url,
             broker,
+            clock,
         }
     }
 
@@ -125,6 +129,12 @@ impl WorkerHandle {
             let _ = connection.await;
         });
 
+        if matches!(self.clock, clock::ClockPolicy::Virtual(_)) {
+            client
+                .batch_execute(proxy_config::VIRTUAL_CLOCK_SEARCH_PATH_SQL)
+                .await?;
+        }
+
         Ok(client)
     }
 
@@ -198,6 +208,38 @@ impl WorkerHandle {
         self.broker.mark_done(self.id).await?;
 
         Ok(())
+    }
+
+    /// Reads the current virtual clock timestamp from the simulation broker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed or virtual clock mode is disabled.
+    pub async fn clock_now(&self) -> Result<clock::SimTimestamp, error::SimError> {
+        Ok(self.broker.clock_now().await?)
+    }
+
+    /// Advances the virtual clock by `delta` and waits until PostgreSQL reflects the new time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::SimError::Proxy`] if the broker closed, virtual clock mode is disabled,
+    /// or advancing overflows [`clock::MAX_SIM_TIMESTAMP_MICROS`].
+    pub async fn advance_clock(
+        &self,
+        delta: clock::ClockDelta,
+    ) -> Result<clock::SimTimestamp, error::SimError> {
+        Ok(self.broker.advance_clock(Some(self.id), delta).await?)
+    }
+
+    /// Returns the `SET search_path` statement routing `NOW()` and `clock_timestamp()` to
+    /// `pgsim_clock`.
+    ///
+    /// Useful for external database drivers connecting via [`Self::url`] instead of
+    /// [`Self::connect`]. Note that SQL-standard `CURRENT_TIMESTAMP` bypasses `search_path`.
+    #[must_use]
+    pub const fn virtual_clock_search_path_sql(&self) -> &'static str {
+        proxy_config::VIRTUAL_CLOCK_SEARCH_PATH_SQL
     }
 
     /// Draws a deterministic choice value within `domain` from the broker's choice oracle.

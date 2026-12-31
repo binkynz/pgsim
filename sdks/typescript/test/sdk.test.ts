@@ -10,9 +10,12 @@ import {
   ControlRpcError,
   DEFAULT_CLI_TIMEOUT_MS,
   Harness,
+  MAX_SIM_TIMESTAMP_MICROS,
+  MIN_SIM_TIMESTAMP_MICROS,
   ParseError,
   ProxySidecar,
   SidecarError,
+  VIRTUAL_CLOCK_SEARCH_PATH_SQL,
   Worker,
   explore,
   fuzz,
@@ -68,7 +71,10 @@ import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   LineFrameDecoder,
   MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_SIM_TIMESTAMP_MICROS as MAX_SIM_TIMESTAMP_MICROS_PROTOCOL,
+  MIN_SIM_TIMESTAMP_MICROS as MIN_SIM_TIMESTAMP_MICROS_PROTOCOL,
   PROTOCOL_VERSION,
+  VIRTUAL_CLOCK_SEARCH_PATH_SQL as VIRTUAL_CLOCK_SEARCH_PATH_SQL_PROTOCOL,
   buildSidecarArgs,
   choiceRange,
   encodeRpcRequestLine,
@@ -80,6 +86,7 @@ import {
   parseAttributionMode as parseAttributionModeProtocol,
   parseCheckpointLabel,
   parseChoiceDomain,
+  parseClockDelta,
   parseExploreDivergence,
   parseFaultKind,
   parseFaultPolicy,
@@ -94,6 +101,7 @@ import {
   parseRpcResponse,
   parseSamplingStrategy,
   parseSidecarEvent,
+  parseSimTimestamp,
   parseSiteKind,
   parseSqlFingerprint,
   parseStepIndex,
@@ -113,6 +121,7 @@ import type {
 } from "../src/index.ts";
 import type {
   AttributionMode as ProtocolAttributionMode,
+  ClockResponse,
   RpcRequest,
 } from "../src/protocol-exports.ts";
 
@@ -132,6 +141,7 @@ type WireResponse =
       readonly workers: Readonly<Record<string, string>>;
       readonly step: number;
     }
+  | { readonly status: "clock"; readonly now_us: number | bigint }
   | { readonly status: "error"; readonly message: string }
   | Record<string, unknown>;
 
@@ -4068,6 +4078,384 @@ test("parseAttributionMode, sidecar/runner --attribution emission, and protocol 
       () => runner.build("invalid_mode" as AttributionMode),
       (err: unknown) => err instanceof ParseError && err.field === "attribution",
       `${runner.name} should reject invalid attribution`,
+    );
+  }
+});
+
+test("virtual clock constants, validators, and exact bigint bounds", () => {
+  assert.equal(MIN_SIM_TIMESTAMP_MICROS, 0n);
+  assert.equal(MAX_SIM_TIMESTAMP_MICROS, 253_402_300_799_999_999n);
+  assert.equal(
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+    'SET search_path = pgsim_clock, "$user", public, pg_catalog;',
+  );
+  assert.equal(MIN_SIM_TIMESTAMP_MICROS_PROTOCOL, MIN_SIM_TIMESTAMP_MICROS);
+  assert.equal(MAX_SIM_TIMESTAMP_MICROS_PROTOCOL, MAX_SIM_TIMESTAMP_MICROS);
+  assert.equal(VIRTUAL_CLOCK_SEARCH_PATH_SQL_PROTOCOL, VIRTUAL_CLOCK_SEARCH_PATH_SQL);
+
+  // parseSimTimestamp accepts safe numbers and bigints within 0..=MAX_SIM_TIMESTAMP_MICROS.
+  assert.equal(parseSimTimestamp(0), 0n);
+  assert.equal(parseSimTimestamp(-0), 0n);
+  assert.equal(parseSimTimestamp(0n), 0n);
+  assert.equal(parseSimTimestamp(1_700_000_000_000_000), 1_700_000_000_000_000n);
+  assert.equal(parseSimTimestamp(Number.MAX_SAFE_INTEGER), BigInt(Number.MAX_SAFE_INTEGER));
+  assert.equal(parseSimTimestamp(MAX_SIM_TIMESTAMP_MICROS), 253_402_300_799_999_999n);
+
+  // Unsafe numbers are rejected instead of silently rounding microseconds.
+  for (const bad of [
+    -1,
+    -1n,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    Number(MAX_SIM_TIMESTAMP_MICROS),
+    MAX_SIM_TIMESTAMP_MICROS + 1n,
+    "0",
+    null,
+    undefined,
+    true,
+  ]) {
+    assert.throws(
+      () => parseSimTimestamp(bad, "clockInitialUs"),
+      (err: unknown) => err instanceof ParseError && err.field === "clockInitialUs",
+      `expected ParseError for timestamp ${String(bad)}`,
+    );
+  }
+
+  // parseClockDelta accepts non-negative safe integers and bigints in 0..=u64::MAX.
+  const maxU64 = 18_446_744_073_709_551_615n;
+  assert.equal(parseClockDelta(0), 0n);
+  assert.equal(parseClockDelta(-0), 0n);
+  assert.equal(parseClockDelta(0n), 0n);
+  assert.equal(parseClockDelta(5_000_000), 5_000_000n);
+  assert.equal(parseClockDelta(Number.MAX_SAFE_INTEGER), BigInt(Number.MAX_SAFE_INTEGER));
+  assert.equal(parseClockDelta(maxU64), maxU64);
+
+  for (const bad of [
+    -1,
+    -1n,
+    0.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    maxU64 + 1n,
+    "10",
+    null,
+    undefined,
+    false,
+  ]) {
+    assert.throws(
+      () => parseClockDelta(bad, "clockStepUs"),
+      (err: unknown) => err instanceof ParseError && err.field === "clockStepUs",
+      `expected ParseError for delta ${String(bad)}`,
+    );
+  }
+});
+
+test("virtual clock RPC codec preserves full precision beyond MAX_SAFE_INTEGER", () => {
+  const maxU64 = 18_446_744_073_709_551_615n;
+  const maxTs = MAX_SIM_TIMESTAMP_MICROS;
+  const justPastSafe = BigInt(Number.MAX_SAFE_INTEGER) + 2n; // 9007199254740993
+
+  // Request encoding
+  assert.equal(encodeRpcRequestLine({ op: "clock_now" }), '{"op":"clock_now"}\n');
+  assert.equal(
+    encodeRpcRequestLine({ op: "advance_clock", delta_us: 0 }),
+    '{"op":"advance_clock","delta_us":0}\n',
+  );
+  assert.equal(
+    encodeRpcRequestLine({ op: "advance_clock", worker: null, delta_us: 123n }),
+    '{"op":"advance_clock","delta_us":123}\n',
+  );
+  assert.equal(
+    encodeRpcRequestLine({
+      op: "advance_clock",
+      worker: parseWorkerId(7),
+      delta_us: maxU64,
+    }),
+    '{"op":"advance_clock","worker":7,"delta_us":18446744073709551615}\n',
+  );
+
+  // Request parsing
+  assert.deepEqual(parseRpcRequest({ op: "clock_now" }), { op: "clock_now" });
+  assert.deepEqual(parseRpcRequest({ op: "advance_clock", delta_us: 0 }), {
+    op: "advance_clock",
+    delta_us: 0n,
+  });
+  assert.deepEqual(parseRpcRequest({ op: "advance_clock", worker: 3, delta_us: maxU64 }), {
+    op: "advance_clock",
+    worker: parseWorkerId(3),
+    delta_us: maxU64,
+  });
+  assert.deepEqual(parseRpcRequest({ op: "advance_clock", worker: null, delta_us: 50n }), {
+    op: "advance_clock",
+    worker: null,
+    delta_us: 50n,
+  });
+
+  for (const badReq of [
+    { op: "clock_now", extra: 1 },
+    { op: "advance_clock" },
+    { op: "advance_clock", delta_us: -1 },
+    { op: "advance_clock", delta_us: Number.MAX_SAFE_INTEGER + 1 },
+    { op: "advance_clock", delta_us: maxU64 + 1n },
+    { op: "advance_clock", delta_us: "10" },
+    { op: "advance_clock", worker: "1", delta_us: 10 },
+    { op: "advance_clock", worker: 1, delta_us: 10, extra: true },
+  ]) {
+    assert.throws(() => parseRpcRequest(badReq), ParseError);
+  }
+  assert.throws(
+    () =>
+      encodeRpcRequestLine({
+        op: "advance_clock",
+        delta_us: Number.MAX_SAFE_INTEGER + 1,
+      }),
+    ParseError,
+  );
+
+  // Response parsing (exact raw JSON integers beyond MAX_SAFE_INTEGER)
+  const expectedOk: readonly [string, bigint][] = [
+    ['{"status":"clock","now_us":0}', 0n],
+    ['{"status":"clock","now_us":1700000000000000}', 1_700_000_000_000_000n],
+    [`{"status":"clock","now_us":${justPastSafe}}`, justPastSafe],
+    [`{"now_us":${maxTs - 1n},"status":"clock"}`, maxTs - 1n],
+    [`{ "status" : "clock" ,\n\t"now_us" : ${maxTs} }`, maxTs],
+    ['{"status":"clock","\\u006eow_us":42}', 42n],
+    [`{"status":"clock","now_us":1,"now_us":${maxTs - 1n}}`, maxTs - 1n],
+  ];
+  for (const [line, expected] of expectedOk) {
+    const parsed = parseRpcResponse(line) as ClockResponse;
+    assert.deepEqual(parsed, { status: "clock", nowUs: expected }, `failed for ${line}`);
+  }
+
+  // Error message mentioning now_us is unaffected.
+  assert.deepEqual(
+    parseRpcResponse('{"status":"error","message":"bad \\"now_us\\": 123"}'),
+    { status: "error", message: 'bad "now_us": 123' },
+  );
+
+  // Invalid clock responses are rejected with ControlRpcError(INVALID_RESPONSE).
+  for (const badLine of [
+    '{"status":"clock"}',
+    '{"status":"clock","now_us":-1}',
+    '{"status":"clock","now_us":-0}',
+    '{"status":"clock","now_us":01}',
+    '{"status":"clock","now_us":1.0}',
+    '{"status":"clock","now_us":1.5}',
+    '{"status":"clock","now_us":1e6}',
+    '{"status":"clock","now_us":1e400}',
+    `{"status":"clock","now_us":${maxTs + 1n}}`,
+    '{"status":"clock","now_us":"123"}',
+    '{"status":"clock","now_us":true}',
+    '{"status":"clock","now_us":null}',
+    '{"status":"clock","now_us":123,"extra":1}',
+  ]) {
+    assert.throws(
+      () => parseRpcResponse(badLine),
+      (err: unknown) => err instanceof ControlRpcError && err.code === "INVALID_RESPONSE",
+      `expected INVALID_RESPONSE for ${badLine}`,
+    );
+  }
+});
+
+test("ControlRpcClient and Worker support clockNow, advanceClock, and virtualClockSearchPathSql", async () => {
+  const maxU64 = 18_446_744_073_709_551_615n;
+  const rawLines: string[] = [];
+  let currentUs = MAX_SIM_TIMESTAMP_MICROS - 10n;
+  let respondUnexpected = false;
+
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    const decoder = new LineFrameDecoder(1024 * 1024);
+    socket.on("data", (chunk: Buffer) => {
+      for (const line of decoder.push(chunk)) {
+        if (line.trim().length === 0) {
+          continue;
+        }
+        rawLines.push(line);
+        const raw = JSON.parse(line) as { readonly op?: string };
+        if (respondUnexpected) {
+          socket.write('{"status":"ok"}\n');
+          continue;
+        }
+        if (raw.op === "clock_now") {
+          socket.write(`{"status":"clock","now_us":${currentUs}}\n`);
+        } else if (raw.op === "advance_clock") {
+          if (line.includes(`"delta_us":10`)) {
+            currentUs += 10n;
+          }
+          socket.write(`{"status":"clock","now_us":${currentUs}}\n`);
+        } else if (raw.op === "register" || raw.op === "shutdown") {
+          socket.write('{"status":"ok"}\n');
+          if (raw.op === "shutdown") {
+            socket.end();
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert(address !== null && typeof address === "object");
+
+  const rpc = await ControlRpcClient.connect("127.0.0.1", address.port);
+  try {
+    const worker = new Worker(2, rpc);
+    assert.equal(worker.virtualClockSearchPathSql(), VIRTUAL_CLOCK_SEARCH_PATH_SQL);
+
+    assert.equal(await rpc.clockNow(), MAX_SIM_TIMESTAMP_MICROS - 10n);
+    assert.equal(await rpc.advanceClock(0), MAX_SIM_TIMESTAMP_MICROS - 10n);
+    assert.equal(await worker.advanceClock(10), MAX_SIM_TIMESTAMP_MICROS);
+    assert.equal(await worker.clockNow(), MAX_SIM_TIMESTAMP_MICROS);
+    assert.equal(await rpc.advanceClock(maxU64, 5), MAX_SIM_TIMESTAMP_MICROS);
+
+    assert.deepEqual(rawLines, [
+      '{"op":"clock_now"}',
+      '{"op":"advance_clock","delta_us":0}',
+      '{"op":"advance_clock","worker":2,"delta_us":10}',
+      '{"op":"clock_now"}',
+      '{"op":"advance_clock","worker":5,"delta_us":18446744073709551615}',
+    ]);
+
+    await assert.rejects(
+      () => worker.advanceClock(Number.MAX_SAFE_INTEGER + 1),
+      (err: unknown) => err instanceof ParseError && err.field === "deltaUs",
+    );
+    await assert.rejects(
+      () => rpc.advanceClock(-1),
+      (err: unknown) => err instanceof ParseError && err.field === "deltaUs",
+    );
+
+    respondUnexpected = true;
+    await assert.rejects(
+      () => rpc.clockNow(),
+      (err: unknown) => err instanceof ControlRpcError && err.code === "UNEXPECTED_STATUS",
+    );
+    await assert.rejects(
+      () => worker.advanceClock(1),
+      (err: unknown) => err instanceof ControlRpcError && err.code === "UNEXPECTED_STATUS",
+    );
+  } finally {
+    rpc.close();
+    await new Promise<void>((resolve) => {
+      for (const s of sockets) {
+        s.destroy();
+      }
+      server.close(() => resolve());
+    });
+  }
+});
+
+test("clockInitialUs and clockStepUs flags work for 0, bigint max, and reject invalid values across sidecar and all 6 runners", () => {
+  const upstreamStr = "postgres://postgres@127.0.0.1:5432/db";
+  const upstreamEp = parsePostgresEndpoint(upstreamStr);
+  const maxU64 = 18_446_744_073_709_551_615n;
+
+  type ClockOpts = {
+    readonly clockInitialUs?: number | bigint;
+    readonly clockStepUs?: number | bigint;
+  };
+
+  const builders: readonly {
+    readonly name: string;
+    readonly build: (opts: ClockOpts) => readonly string[];
+  }[] = [
+    {
+      name: "sidecar:proxy",
+      build: (opts) => buildSidecarArgs({ kind: "proxy", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "sidecar:replay",
+      build: (opts) =>
+        buildSidecarArgs({ kind: "replay", tracePath: "t.trace", upstream: upstreamEp, ...opts }),
+    },
+    {
+      name: "explore",
+      build: (opts) => buildExploreArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "sweep",
+      build: (opts) => buildSweepArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "fuzz",
+      build: (opts) => buildFuzzArgs(["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "shrink",
+      build: (opts) =>
+        buildShrinkArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "replay",
+      build: (opts) =>
+        buildReplayArgs("t.trace", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+    {
+      name: "verify",
+      build: (opts) =>
+        buildVerifyArgs("./traces", ["node", "app.js"], { upstream: upstreamStr, ...opts }),
+    },
+  ];
+
+  for (const builder of builders) {
+    // Omitted by default.
+    const defaultArgs = builder.build({});
+    assert(!defaultArgs.includes("--clock-initial-us"), `${builder.name} omitted initial`);
+    assert(!defaultArgs.includes("--clock-step-us"), `${builder.name} omitted step`);
+
+    // 0 (number) must be emitted, not skipped as falsy.
+    const zeroArgs = builder.build({ clockInitialUs: 0, clockStepUs: 0 });
+    const zInitIdx = zeroArgs.indexOf("--clock-initial-us");
+    const zStepIdx = zeroArgs.indexOf("--clock-step-us");
+    assert(zInitIdx >= 0, `${builder.name} should emit --clock-initial-us 0`);
+    assert.equal(zeroArgs[zInitIdx + 1], "0");
+    assert(zStepIdx >= 0, `${builder.name} should emit --clock-step-us 0`);
+    assert.equal(zeroArgs[zStepIdx + 1], "0");
+
+    // Full-range bigint values must be emitted verbatim.
+    const maxArgs = builder.build({
+      clockInitialUs: MAX_SIM_TIMESTAMP_MICROS,
+      clockStepUs: maxU64,
+    });
+    assert.equal(maxArgs[maxArgs.indexOf("--clock-initial-us") + 1], "253402300799999999");
+    assert.equal(maxArgs[maxArgs.indexOf("--clock-step-us") + 1], "18446744073709551615");
+
+    // Invalid values rejected with ParseError.
+    assert.throws(
+      () => builder.build({ clockInitialUs: -1 }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockInitialUs",
+      `${builder.name} rejects negative clockInitialUs`,
+    );
+    assert.throws(
+      () => builder.build({ clockInitialUs: MAX_SIM_TIMESTAMP_MICROS + 1n }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockInitialUs",
+      `${builder.name} rejects overflow clockInitialUs`,
+    );
+    assert.throws(
+      () => builder.build({ clockInitialUs: Number(MAX_SIM_TIMESTAMP_MICROS) }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockInitialUs",
+      `${builder.name} rejects unsafe number clockInitialUs`,
+    );
+    assert.throws(
+      () => builder.build({ clockStepUs: -1 }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockStepUs",
+      `${builder.name} rejects negative clockStepUs`,
+    );
+    assert.throws(
+      () => builder.build({ clockStepUs: maxU64 + 1n }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockStepUs",
+      `${builder.name} rejects overflow clockStepUs`,
+    );
+    assert.throws(
+      () => builder.build({ clockStepUs: Number.MAX_SAFE_INTEGER + 1 }),
+      (err: unknown) => err instanceof ParseError && err.field === "clockStepUs",
+      `${builder.name} rejects unsafe number clockStepUs`,
     );
   }
 });

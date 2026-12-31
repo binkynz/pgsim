@@ -304,6 +304,7 @@ async fn evaluate_candidate(
         fault_injector: fault_plan,
         choice_oracle,
         lock_observation: ctx.lock_observation,
+        clock: ctx.session.clock(),
     };
 
     let result = match ctx.session.run_spec_raw(spec).await {
@@ -344,9 +345,11 @@ impl ShrinkCmd {
         let upstream = parsed.upstream.clone();
         let recorded = trace_io::read_and_parse(&self.trace_path)?;
         let fault_policy = self.fault_policy.to_fault_policy();
+        let clock = parsed.clock.resolve_or_inherit(recorded.clock())?;
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
             .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution);
+            .with_attribution(parsed.attribution)
+            .with_clock(clock);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

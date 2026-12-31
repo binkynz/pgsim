@@ -35,6 +35,8 @@ class VerifyOptions(TypedDict, total=False):
     reset_sql: str | None
     fault_policy: FaultPolicyInput | None
     attribution: AttributionModeInput | None
+    clock_initial_us: int | None
+    clock_step_us: int | None
     divergence: DivergenceModeInput | None
     fail_fast: bool
     binary: str | None
@@ -80,6 +82,8 @@ def pgsim_sidecar(
     faults: Sequence[str] = (),
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -101,6 +105,8 @@ def pgsim_sidecar(
         faults=faults,
         fault_policy=fault_policy,
         attribution=attribution,
+        clock_initial_us=clock_initial_us,
+        clock_step_us=clock_step_us,
         setup_sql=setup_sql,
         reset_sql=reset_sql,
         trace_out=trace_out,
@@ -126,6 +132,8 @@ def make_sidecar_fixture(
     faults: Sequence[str] = (),
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -158,6 +166,8 @@ def make_sidecar_fixture(
             faults=faults,
             fault_policy=fault_policy,
             attribution=attribution,
+            clock_initial_us=clock_initial_us,
+            clock_step_us=clock_step_us,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=trace_out,

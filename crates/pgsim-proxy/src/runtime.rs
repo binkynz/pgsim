@@ -3,7 +3,7 @@
 
 use std::{fmt, future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
-use pgsim_core::{choice, coordinator, fault, ids, observer, policy};
+use pgsim_core::{choice, clock, coordinator, fault, ids, observer, policy};
 use tokio::{task::JoinHandle, time::timeout};
 
 use crate::{
@@ -323,6 +323,10 @@ where
         F: fault::FaultInjector + Send + 'static,
         C: pg_control::ControlBackend + 'static,
     {
+        if let clock::ClockPolicy::Virtual(cfg) = proxy_cfg.clock {
+            deps.control.sync_virtual_clock(cfg.initial).await?;
+        }
+
         let broker_cfg = broker::BrokerConfig::new(proxy_cfg.clone(), options.seed, options.mode);
         let (mut sim_broker, handle) =
             broker::SimBroker::new(broker_cfg, coord, fault_injector, deps.control);
@@ -405,7 +409,7 @@ where
                 let signal = *shutdown_rx.borrow();
                 self.handle.signal_shutdown();
                 self.proxy.task = TaskSlot::Completed(Self::map_listener_result(
-                    "proxy listener",
+                    error::ListenerKind::Proxy,
                     joined,
                     signal,
                 ));
@@ -421,7 +425,7 @@ where
                 self.handle.signal_shutdown();
                 if let Some(slot) = self.rpc.as_mut() {
                     slot.task = TaskSlot::Completed(Self::map_listener_result(
-                        "RPC listener",
+                        error::ListenerKind::Rpc,
                         joined,
                         signal,
                     ));
@@ -536,9 +540,12 @@ where
     async fn shutdown_inner(&mut self) -> Result<broker::BrokerRunOutput<P>, error::ProxyError> {
         self.handle.signal_shutdown();
 
-        let proxy_res = Self::finish_listener_slot(&mut self.proxy.task, "proxy listener").await;
+        let proxy_res =
+            Self::finish_listener_slot(&mut self.proxy.task, error::ListenerKind::Proxy).await;
         let rpc_res = match self.rpc.as_mut() {
-            Some(slot) => Self::finish_listener_slot(&mut slot.task, "RPC listener").await,
+            Some(slot) => {
+                Self::finish_listener_slot(&mut slot.task, error::ListenerKind::Rpc).await
+            }
             None => None,
         };
 
@@ -618,7 +625,7 @@ where
 
     async fn finish_listener_slot(
         slot: &mut TaskSlot<Result<(), error::ProxyError>>,
-        listener: &'static str,
+        listener: error::ListenerKind,
     ) -> Option<Result<(), error::ProxyError>> {
         match slot {
             TaskSlot::Running(handle) => {
@@ -649,7 +656,7 @@ where
     }
 
     fn map_listener_result(
-        listener: &'static str,
+        listener: error::ListenerKind,
         joined: Result<Result<(), error::ProxyError>, tokio::task::JoinError>,
         signal: broker::ShutdownSignal,
     ) -> Result<(), error::ProxyError> {

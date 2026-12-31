@@ -440,8 +440,8 @@ async fn sweep_kills_hanging_child_when_proxy_runtime_stops() {
         let env: output::ErrorEnvelopeJson = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "error");
         assert!(
-            env.error.message.contains("still running"),
-            "expected child kill/reap diagnostic in JSON error:\n{:?}",
+            env.error.message.contains("exited before shutdown"),
+            "expected early listener exit diagnostic in JSON error:\n{:?}",
             env.error
         );
     })

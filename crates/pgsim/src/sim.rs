@@ -10,7 +10,7 @@ use std::{
 };
 
 use pgsim_core::{
-    choice, coordinator, fault, ids, observer,
+    choice, clock, coordinator, fault, ids, observer,
     policy::{self, pct},
     trace,
 };
@@ -403,6 +403,21 @@ impl<P, F> SimBuilder<P, F> {
     #[must_use]
     pub const fn isolation_level(mut self, level: fault::IsolationLevel) -> Self {
         self.config.isolation_override = Some(level);
+        self.config.proxy.isolation_level = level;
+        self
+    }
+
+    /// Configures whether SQL time functions use wall-clock time or a deterministic virtual clock.
+    #[must_use]
+    pub const fn clock(mut self, policy: clock::ClockPolicy) -> Self {
+        self.config.proxy.clock = policy;
+        self
+    }
+
+    /// Enables a deterministic virtual SQL clock configured by `config`.
+    #[must_use]
+    pub const fn virtual_clock(mut self, config: clock::VirtualClockConfig) -> Self {
+        self.config.proxy.clock = clock::ClockPolicy::Virtual(config);
         self
     }
 
@@ -506,6 +521,7 @@ where
             self.workers,
             self.config.proxy.upstream,
             self.config.isolation_override,
+            self.config.proxy.clock,
         )
         .await
     }
@@ -515,6 +531,7 @@ where
         workers: Vec<(ids::WorkerId, WorkerFactory)>,
         upstream: proxy_config::UpstreamEndpoint,
         isolation_override: Option<fault::IsolationLevel>,
+        clock_policy: clock::ClockPolicy,
     ) -> SimRunOutput<P> {
         let proxy_addr = running.proxy_addr();
         let handle = running.handle().clone();
@@ -522,46 +539,18 @@ where
         let effective_isolation = isolation_override.unwrap_or(doctor.detected_isolation);
 
         let worker_ids: Vec<ids::WorkerId> = workers.iter().map(|(id, _)| *id).collect();
-        for id in worker_ids {
-            if let Err(err) = handle.register_worker(id).await {
-                return match running.abort_and_join_output().await {
-                    Some(out) => SimRunOutput::failed_with_policy(err.into(), out.policy),
-                    None => SimRunOutput::failed_before_start(err.into()),
-                };
-            }
+        if let Err(err) = Self::register_workers(&handle, &worker_ids).await {
+            return match running.abort_and_join_output().await {
+                Some(out) => SimRunOutput::failed_with_policy(err, out.policy),
+                None => SimRunOutput::failed_before_start(err),
+            };
         }
 
         let (mut worker_tasks, task_workers) =
-            Self::spawn_workers(workers, &upstream, proxy_addr, &handle);
+            Self::spawn_workers(workers, &upstream, proxy_addr, &handle, clock_policy);
         let worker_results = match Self::await_workers(&mut worker_tasks, &task_workers).await {
             Ok(results) => results,
-            Err(err) => {
-                worker_tasks.abort_all();
-                while worker_tasks.join_next().await.is_some() {}
-
-                let aborted = running.abort_and_join_output().await;
-                let (broker_err, recovered_policy) = match aborted {
-                    Some(out) => (out.outcome.err(), Some(out.policy)),
-                    None => (None, None),
-                };
-
-                let selected_err = match broker_err {
-                    Some(broker_err) => {
-                        let sim_err = error::SimError::from(broker_err);
-                        if sim_err.is_early_stop() {
-                            sim_err
-                        } else {
-                            err
-                        }
-                    }
-                    None => err,
-                };
-
-                return match recovered_policy {
-                    Some(policy) => SimRunOutput::failed_with_policy(selected_err, policy),
-                    None => SimRunOutput::failed_before_start(selected_err),
-                };
-            }
+            Err(err) => return Self::abort_and_select_error(worker_tasks, running, err).await,
         };
 
         match running.shutdown_with_policy().await {
@@ -577,6 +566,44 @@ where
             },
             Err(err) => SimRunOutput::failed_before_start(err.into()),
         }
+    }
+
+    async fn register_workers(
+        handle: &pgsim_proxy::broker::BrokerHandle,
+        worker_ids: &[ids::WorkerId],
+    ) -> Result<(), error::SimError> {
+        for &id in worker_ids {
+            handle.register_worker(id).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn abort_and_select_error(
+        mut worker_tasks: JoinSet<WorkerTaskOutput>,
+        running: runtime::ProxyRuntime<P>,
+        worker_err: error::SimError,
+    ) -> SimRunOutput<P> {
+        worker_tasks.abort_all();
+        while worker_tasks.join_next().await.is_some() {}
+
+        let Some(out) = running.abort_and_join_output().await else {
+            return SimRunOutput::failed_before_start(worker_err);
+        };
+
+        let selected_err = match out.outcome.err() {
+            Some(broker_err) => {
+                let sim_err = error::SimError::from(broker_err);
+                if sim_err.is_early_stop() {
+                    sim_err
+                } else {
+                    worker_err
+                }
+            }
+            None => worker_err,
+        };
+
+        SimRunOutput::failed_with_policy(selected_err, out.policy)
     }
 
     fn validate_workers(workers: &[(ids::WorkerId, WorkerFactory)]) -> Result<(), error::SimError> {
@@ -599,6 +626,7 @@ where
         upstream: &proxy_config::UpstreamEndpoint,
         proxy_addr: SocketAddr,
         handle: &broker::BrokerHandle,
+        clock_policy: clock::ClockPolicy,
     ) -> (
         JoinSet<WorkerTaskOutput>,
         BTreeMap<tokio::task::Id, ids::WorkerId>,
@@ -607,8 +635,13 @@ where
         let mut task_workers = BTreeMap::new();
 
         for (id, factory) in workers {
-            let worker_handle =
-                worker::WorkerHandle::new(id, upstream.clone(), proxy_addr, handle.clone());
+            let worker_handle = worker::WorkerHandle::new(
+                id,
+                upstream.clone(),
+                proxy_addr,
+                handle.clone(),
+                clock_policy,
+            );
             let done_broker = handle.clone();
 
             let abort_handle = worker_tasks.spawn(async move {
@@ -714,9 +747,9 @@ mod tests {
     #[test]
     fn sim_run_output_maps_core_and_top_level_divergence_variants() {
         let dpor_div = SimRunOutput::<policy::dpor::DporPolicy>::failed_before_start(
-            error::SimError::ScheduleDiverged {
+            error::SimError::Core(pgsim_core::error::CoreError::ScheduleDiverged {
                 expected: Some(ids::WorkerId(2)),
-            },
+            }),
         );
         assert!(matches!(
             dpor_div.into_dpor_outcome(),

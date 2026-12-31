@@ -19,11 +19,7 @@ pub fn adv_key(
     objid: u32,
     objsubid: i16,
 ) -> policy::dpor::dependence::AdvisoryLockKey {
-    policy::dpor::dependence::AdvisoryLockKey {
-        classid,
-        objid,
-        objsubid,
-    }
+    policy::dpor::dependence::AdvisoryLockKey::from_pg_locks(classid, objid, objsubid).unwrap()
 }
 
 pub fn rel_fp(
@@ -41,7 +37,7 @@ pub fn rel_fp(
 
 pub fn adv_fp(
     key: policy::dpor::dependence::AdvisoryLockKey,
-    mode: policy::dpor::dependence::PgLockMode,
+    mode: policy::dpor::dependence::AdvisoryLockMode,
 ) -> policy::dpor::dependence::AccessFootprint {
     policy::dpor::dependence::AccessFootprint::from_relation_and_advisory_locks(
         std::iter::empty(),

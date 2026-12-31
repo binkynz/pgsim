@@ -164,7 +164,7 @@ impl fmt::Display for ChoiceValue {
 
 /// Validated `(domain, value)` pair guaranteeing `value.get() < domain.len()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawChoiceDraw")]
+#[serde(try_from = "RawChoiceDraw", into = "ChoiceDrawWire")]
 pub struct ChoiceDraw {
     domain: ChoiceDomain,
     value: ChoiceValue,
@@ -173,24 +173,52 @@ pub struct ChoiceDraw {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawChoiceDraw {
+    #[serde(rename = "domain_len", alias = "domain")]
     domain: ChoiceDomain,
     value: ChoiceValue,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ChoiceDrawWire {
+    #[serde(rename = "domain_len")]
+    domain: ChoiceDomain,
+    value: ChoiceValue,
+}
+
+impl From<ChoiceDraw> for ChoiceDrawWire {
+    fn from(draw: ChoiceDraw) -> Self {
+        Self {
+            domain: draw.domain,
+            value: draw.value,
+        }
+    }
+}
+
 impl ChoiceDraw {
+    /// Returns `Some((value, domain_len))` when `value` falls outside `0..domain.len()`.
+    const fn check_out_of_bounds(
+        domain: ChoiceDomain,
+        value: ChoiceValue,
+    ) -> Option<(usize, usize)> {
+        if value.get() < domain.len() {
+            None
+        } else {
+            Some((value.get(), domain.len()))
+        }
+    }
+
     /// Constructs a validated `(domain, value)` pair enforcing `value.get() < domain.len()`.
     ///
     /// # Errors
     ///
     /// Returns [`error::CoreError::ChoiceOutOfBounds`] if `value.get() >= domain.len()`.
     pub const fn new(domain: ChoiceDomain, value: ChoiceValue) -> Result<Self, error::CoreError> {
-        if value.get() < domain.len() {
-            Ok(Self { domain, value })
-        } else {
-            Err(error::CoreError::ChoiceOutOfBounds {
-                value: value.get(),
-                domain_len: domain.len(),
-            })
+        match Self::check_out_of_bounds(domain, value) {
+            None => Ok(Self { domain, value }),
+            Some((value, domain_len)) => {
+                Err(error::CoreError::ChoiceOutOfBounds { value, domain_len })
+            }
         }
     }
 
@@ -259,17 +287,15 @@ impl ChoiceDecision {
         domain: ChoiceDomain,
         value: ChoiceValue,
     ) -> Result<Self, error::CoreError> {
-        if value.get() < domain.len() {
-            Ok(Self {
+        match ChoiceDraw::check_out_of_bounds(domain, value) {
+            None => Ok(Self {
                 index,
                 worker,
                 draw: ChoiceDraw { domain, value },
-            })
-        } else {
-            Err(error::CoreError::ChoiceOutOfBounds {
-                value: value.get(),
-                domain_len: domain.len(),
-            })
+            }),
+            Some((value, domain_len)) => {
+                Err(error::CoreError::ChoiceOutOfBounds { value, domain_len })
+            }
         }
     }
 
@@ -507,6 +533,12 @@ impl ChoiceTape {
         Ok(Self::from_validated(prefix, divergence_depth))
     }
 
+    /// Creates a tape replaying `prefix` from the root (`divergence_depth == 0`).
+    #[must_use]
+    pub fn from_prefix(prefix: Vec<ChoiceValue>) -> Self {
+        Self::from_validated(prefix, 0)
+    }
+
     fn from_validated(prefix: Vec<ChoiceValue>, divergence_depth: usize) -> Self {
         debug_assert!(divergence_depth <= prefix.len());
 
@@ -633,22 +665,13 @@ impl ChoiceOracle for ScriptedChoices {
     }
 }
 
-#[derive(Debug, Clone)]
-enum FallbackState {
-    Replaying {
-        scripted: ScriptedChoices,
-        fallback: SeededChoices,
-    },
-    FallenBack(SeededChoices),
-    Transitioning,
-}
-
 /// Choice oracle that replays recorded decisions strictly until the first
 /// [`error::CoreError::ChoiceDiverged`] (including script exhaustion) and then drops the
 /// scripted oracle and delegates that draw and all subsequent draws to [`SeededChoices`].
 #[derive(Debug, Clone)]
 pub struct FallbackChoices {
-    state: FallbackState,
+    scripted: Option<ScriptedChoices>,
+    fallback: SeededChoices,
 }
 
 impl FallbackChoices {
@@ -657,10 +680,8 @@ impl FallbackChoices {
     #[must_use]
     pub fn new(decisions: Vec<ChoiceDecision>, seed: ids::Seed) -> Self {
         Self {
-            state: FallbackState::Replaying {
-                scripted: ScriptedChoices::new(decisions),
-                fallback: SeededChoices::new(seed),
-            },
+            scripted: Some(ScriptedChoices::new(decisions)),
+            fallback: SeededChoices::new(seed),
         }
     }
 }
@@ -671,29 +692,17 @@ impl ChoiceOracle for FallbackChoices {
         worker: ids::WorkerId,
         domain: ChoiceDomain,
     ) -> Result<ChoiceValue, error::CoreError> {
-        match &mut self.state {
-            FallbackState::FallenBack(fallback) => fallback.choose(worker, domain),
-            FallbackState::Replaying { scripted, .. } => match scripted.choose(worker, domain) {
-                Ok(value) => Ok(value),
+        if let Some(scripted) = &mut self.scripted {
+            match scripted.choose(worker, domain) {
+                Ok(value) => return Ok(value),
                 Err(error::CoreError::ChoiceDiverged { .. }) => {
-                    let FallbackState::Replaying { mut fallback, .. } =
-                        std::mem::replace(&mut self.state, FallbackState::Transitioning)
-                    else {
-                        return Err(error::CoreError::ChoiceDiverged {
-                            index: ChoiceIndex::ZERO,
-                        });
-                    };
-                    let choice = fallback.choose(worker, domain);
-                    self.state = FallbackState::FallenBack(fallback);
-
-                    choice
+                    self.scripted = None;
                 }
-                Err(err) => Err(err),
-            },
-            FallbackState::Transitioning => Err(error::CoreError::ChoiceDiverged {
-                index: ChoiceIndex::ZERO,
-            }),
+                Err(err) => return Err(err),
+            }
         }
+
+        self.fallback.choose(worker, domain)
     }
 }
 

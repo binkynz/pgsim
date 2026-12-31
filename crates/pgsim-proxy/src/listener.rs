@@ -74,7 +74,7 @@ impl ProxyServer {
                     }
                 }
                 Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                    Self::record_conn_outcome(joined, &mut fatal_error);
+                    Self::record_conn_outcome(joined, &mut fatal_error, &self.broker);
                 }
                 accepted = self.listener.accept() => {
                     let (stream, _peer) = accepted?;
@@ -93,7 +93,7 @@ impl ProxyServer {
         let grace_period = self.config.timings.teardown_timeout;
         let drained = timeout(grace_period, async {
             while let Some(joined) = connections.join_next().await {
-                Self::record_conn_outcome(joined, &mut fatal_error);
+                Self::record_conn_outcome(joined, &mut fatal_error, &self.broker);
             }
         })
         .await;
@@ -105,7 +105,7 @@ impl ProxyServer {
             );
             connections.abort_all();
             while let Some(joined) = connections.join_next().await {
-                Self::record_conn_outcome(joined, &mut fatal_error);
+                Self::record_conn_outcome(joined, &mut fatal_error, &self.broker);
             }
         }
 
@@ -119,6 +119,7 @@ impl ProxyServer {
     fn record_conn_outcome(
         joined: Result<Result<(), error::ProxyError>, tokio::task::JoinError>,
         fatal_error: &mut Option<error::ProxyError>,
+        broker: &broker::BrokerHandle,
     ) {
         match joined {
             Ok(Ok(())) => {}
@@ -128,6 +129,7 @@ impl ProxyServer {
                     tracing::error!(%err, "fatal teardown error on proxied connection");
                     if fatal_error.is_none() {
                         *fatal_error = Some(err);
+                        broker.signal_shutdown();
                     }
                 } else {
                     tracing::debug!(%err, "proxied connection exited with error");
@@ -137,6 +139,7 @@ impl ProxyServer {
                 tracing::error!(%join_err, "proxied connection task panicked");
                 if fatal_error.is_none() {
                     *fatal_error = Some(error::ProxyError::TaskJoin(join_err));
+                    broker.signal_shutdown();
                 }
             }
             Err(_) => {}

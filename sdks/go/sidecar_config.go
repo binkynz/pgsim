@@ -23,6 +23,8 @@ type commonSidecarConfig struct {
 	rpcListen       listenAddr
 	faultPolicy     FaultPolicy
 	attribution     AttributionMode
+	clockInitialUs  *int64
+	clockStepUs     *uint64
 	setupSQL        string
 	resetSQL        string
 	traceOut        string
@@ -237,6 +239,29 @@ func WithAttribution(mode AttributionMode) CommonOption {
 	})
 }
 
+// WithClockInitialUs sets --clock-initial-us in microseconds since the Unix epoch.
+// Must fall in [MinSimTimestampMicros, MaxSimTimestampMicros]; 0 is a distinct valid value.
+func WithClockInitialUs(us int64) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		if err := validateSimTimestampMicros(us); err != nil {
+			return err
+		}
+		v := us
+		c.clockInitialUs = &v
+		return nil
+	})
+}
+
+// WithClockStepUs sets --clock-step-us for automatic virtual clock advancement per completed step.
+// 0 is a distinct valid value enabling virtual clock mode with manual advancement only.
+func WithClockStepUs(us uint64) CommonOption {
+	return commonOptionFunc(func(c *commonSidecarConfig) error {
+		v := us
+		c.clockStepUs = &v
+		return nil
+	})
+}
+
 // WithSeed sets the deterministic PCT seed for proxy mode.
 func WithSeed(seed uint64) ProxyOption {
 	return proxyOptionFunc(func(m *proxyModeConfig) error {
@@ -340,6 +365,12 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 	}
 	if common.attribution != "" {
 		args = append(args, "--attribution", common.attribution.String())
+	}
+	if common.clockInitialUs != nil {
+		args = append(args, "--clock-initial-us", strconv.FormatInt(*common.clockInitialUs, 10))
+	}
+	if common.clockStepUs != nil {
+		args = append(args, "--clock-step-us", strconv.FormatUint(*common.clockStepUs, 10))
 	}
 	if common.setupSQL != "" {
 		args = append(args, "--setup-sql", common.setupSQL)

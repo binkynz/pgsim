@@ -19,6 +19,24 @@ export type { HostPort, HostPortInput, ListenAddress, PostgresEndpoint } from ".
 export const APP_NAME_PREFIX = "pgsim:";
 export const MAX_CHECKPOINT_LABEL_BYTES = 128;
 export const MAX_WORKER_ID = 0xffff_ffff;
+/**
+ * Minimum representable virtual UTC timestamp (`1970-01-01T00:00:00.000000Z`).
+ */
+export const MIN_SIM_TIMESTAMP_MICROS = 0n;
+/**
+ * Maximum representable virtual UTC timestamp (`9999-12-31T23:59:59.999999Z`).
+ *
+ * Stored as a `bigint` because `253_402_300_799_999_999` exceeds `Number.MAX_SAFE_INTEGER`.
+ */
+export const MAX_SIM_TIMESTAMP_MICROS = 253_402_300_799_999_999n;
+/**
+ * Session `search_path` override routing `NOW()` and `clock_timestamp()` to `pgsim_clock`.
+ *
+ * SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` in PostgreSQL's
+ * grammar and is unaffected.
+ */
+export const VIRTUAL_CLOCK_SEARCH_PATH_SQL =
+  'SET search_path = pgsim_clock, "$user", public, pg_catalog;';
 
 const ASCII_WHITESPACE_EDGE = /^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g;
 const SQL_FINGERPRINT_HEX = /^[0-9a-f]{16}$/;
@@ -285,6 +303,76 @@ export function parseStepIndex(raw: unknown): StepIndex {
   }
 
   return (raw === 0 ? 0 : raw) as StepIndex;
+}
+
+/**
+ * Parse and validate a virtual UTC timestamp in microseconds since the Unix epoch.
+ *
+ * Accepts a safe integer `number` or a `bigint`, returning a `bigint` in
+ * `MIN_SIM_TIMESTAMP_MICROS..=MAX_SIM_TIMESTAMP_MICROS` (`0n..=253_402_300_799_999_999n`).
+ * Rejects unsafe `number` values (outside `Number.MIN_SAFE_INTEGER..=Number.MAX_SAFE_INTEGER`)
+ * rather than silently losing microsecond precision.
+ */
+export function parseSimTimestamp(raw: unknown, field = "now_us"): bigint {
+  let value: bigint;
+  if (typeof raw === "bigint") {
+    value = raw;
+  } else if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw)) {
+      throw new ParseError(
+        `${field} must be a safe integer or bigint (got ${String(raw)})`,
+        field,
+      );
+    }
+    value = BigInt(raw === 0 ? 0 : raw);
+  } else {
+    throw new ParseError(
+      `${field} must be a safe integer or bigint, got ${typeof raw}`,
+      field,
+    );
+  }
+
+  if (value < MIN_SIM_TIMESTAMP_MICROS || value > MAX_SIM_TIMESTAMP_MICROS) {
+    throw new ParseError(
+      `${field} out of range: expected ${MIN_SIM_TIMESTAMP_MICROS}..=${MAX_SIM_TIMESTAMP_MICROS}, got ${value}`,
+      field,
+    );
+  }
+
+  return value;
+}
+
+/**
+ * Parse and validate a non-negative virtual clock delta in microseconds (`u64`).
+ *
+ * Accepts a non-negative safe integer `number` or a `bigint`, returning a `bigint` in
+ * `0n..=u64::MAX`. Rejects unsafe `number` values rather than silently losing microsecond
+ * precision.
+ */
+export function parseClockDelta(raw: unknown, field = "delta_us"): bigint {
+  let value: bigint;
+  if (typeof raw === "bigint") {
+    value = raw;
+  } else if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new ParseError(
+        `${field} must be a non-negative safe integer or bigint (got ${String(raw)})`,
+        field,
+      );
+    }
+    value = BigInt(raw === 0 ? 0 : raw);
+  } else {
+    throw new ParseError(
+      `${field} must be a non-negative safe integer or bigint, got ${typeof raw}`,
+      field,
+    );
+  }
+
+  if (value < 0n || value > MAX_U64) {
+    throw new ParseError(`${field} out of range: expected 0..=${MAX_U64}, got ${value}`, field);
+  }
+
+  return value;
 }
 
 /**

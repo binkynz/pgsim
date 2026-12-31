@@ -35,9 +35,9 @@ const MIN_MARKDOWN_FENCE_LEN: usize = 3;
 /// `fault_count` counts [`trace::TraceEvent::FaultInjected`] events observed in the trace;
 /// compare with [`trace::Trace::faults`] to inspect scheduled faults.
 ///
-/// The seven event-variant counts (`step_count`, `fault_count`, `checkpoint_count`,
-/// `wakeup_count`, `deadlock_count`, `choice_count`, and `teardown_count`) partition
-/// [`trace::Trace::events`] and sum to `trace.events().len()`.
+/// The eight event-variant counts (`step_count`, `fault_count`, `checkpoint_count`,
+/// `wakeup_count`, `deadlock_count`, `choice_count`, `teardown_count`, and
+/// `clock_advance_count`) partition [`trace::Trace::events`] and sum to `trace.events().len()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TraceSummary {
@@ -63,6 +63,8 @@ pub struct TraceSummary {
     pub choice_count: usize,
     /// Number of [`trace::TraceEvent::TeardownCompleted`] events recorded.
     pub teardown_count: usize,
+    /// Number of [`trace::TraceEvent::ClockAdvanced`] events recorded.
+    pub clock_advance_count: usize,
 }
 
 impl trace::Trace {
@@ -77,6 +79,7 @@ impl trace::Trace {
         let mut deadlock_count = 0usize;
         let mut choice_count = 0usize;
         let mut teardown_count = 0usize;
+        let mut clock_advance_count = 0usize;
         let mut prev_step_worker: Option<ids::WorkerId> = None;
 
         for event in self.events() {
@@ -110,6 +113,9 @@ impl trace::Trace {
                 trace::TraceEvent::TeardownCompleted { .. } => {
                     teardown_count = teardown_count.saturating_add(1);
                 }
+                trace::TraceEvent::ClockAdvanced { .. } => {
+                    clock_advance_count = clock_advance_count.saturating_add(1);
+                }
             }
         }
 
@@ -125,6 +131,7 @@ impl trace::Trace {
             deadlock_count,
             choice_count,
             teardown_count,
+            clock_advance_count,
         }
     }
 
@@ -238,7 +245,12 @@ impl trace::Trace {
         let _ = writeln!(out, "| wakeups | `{}` |", summary.wakeup_count);
         let _ = writeln!(out, "| deadlocks | `{}` |", summary.deadlock_count);
         let _ = writeln!(out, "| choices | `{}` |", summary.choice_count);
-        let _ = writeln!(out, "| teardowns | `{}` |\n", summary.teardown_count);
+        let _ = writeln!(out, "| teardowns | `{}` |", summary.teardown_count);
+        let _ = writeln!(
+            out,
+            "| clock_advances | `{}` |\n",
+            summary.clock_advance_count
+        );
 
         for _ in 0..fence_len {
             out.push('`');
@@ -350,11 +362,14 @@ fn write_header(out: &mut String, recorded: &trace::Trace, summary: &TraceSummar
     write_list(out, &summary.workers);
     let _ = write!(out, " | faults=");
     write_list(out, recorded.faults());
+    if let Some(cfg) = recorded.clock() {
+        let _ = write!(out, " | clock={} (+{}/step)", cfg.initial, cfg.step_advance);
+    }
     let _ = writeln!(out);
 
     let _ = writeln!(
         out,
-        "summary: steps={} | preemptions={} | faults={} | checkpoints={} | wakeups={} | deadlocks={} | choices={} | teardowns={}",
+        "summary: steps={} | preemptions={} | faults={} | checkpoints={} | wakeups={} | deadlocks={} | choices={} | teardowns={} | clock_advances={}",
         summary.step_count,
         summary.preemption_count,
         summary.fault_count,
@@ -363,6 +378,7 @@ fn write_header(out: &mut String, recorded: &trace::Trace, summary: &TraceSummar
         summary.deadlock_count,
         summary.choice_count,
         summary.teardown_count,
+        summary.clock_advance_count,
     );
 }
 
@@ -416,6 +432,15 @@ fn write_event(
                 decision.index(),
                 decision.value(),
                 decision.domain(),
+            );
+        }
+        trace::TraceEvent::ClockAdvanced {
+            delta_us, now_us, ..
+        } => {
+            let _ = writeln!(
+                out,
+                "{:<EVENT_KIND_WIDTH$} delta={delta_us} now={now_us}",
+                "clock"
             );
         }
     }
@@ -564,7 +589,8 @@ const fn event_step(event: &trace::TraceEvent) -> ids::StepIndex {
         | trace::TraceEvent::WakeupObserved { step, .. }
         | trace::TraceEvent::DeadlockObserved { step, .. }
         | trace::TraceEvent::TeardownCompleted { step, .. }
-        | trace::TraceEvent::ChoiceMade { step, .. } => *step,
+        | trace::TraceEvent::ChoiceMade { step, .. }
+        | trace::TraceEvent::ClockAdvanced { step, .. } => *step,
     }
 }
 
@@ -577,6 +603,7 @@ const fn event_worker(event: &trace::TraceEvent) -> Option<ids::WorkerId> {
         | trace::TraceEvent::WakeupObserved { worker, .. }
         | trace::TraceEvent::TeardownCompleted { worker, .. } => Some(*worker),
         trace::TraceEvent::ChoiceMade { decision, .. } => Some(decision.worker()),
+        trace::TraceEvent::ClockAdvanced { worker, .. } => *worker,
         trace::TraceEvent::DeadlockObserved { .. } => None,
     }
 }
@@ -611,12 +638,13 @@ mod tests {
         assert_eq!(summary.deadlock_count, 0);
         assert_eq!(summary.choice_count, 0);
         assert_eq!(summary.teardown_count, 0);
+        assert_eq!(summary.clock_advance_count, 0);
 
         let rendered = recorded.render_timeline();
         assert_eq!(
             rendered,
             "trace v1 | seed=0 | mode=pct | workers=[] | faults=[]\n\
-             summary: steps=0 | preemptions=0 | faults=0 | checkpoints=0 | wakeups=0 | deadlocks=0 | choices=0 | teardowns=0\n\
+             summary: steps=0 | preemptions=0 | faults=0 | checkpoints=0 | wakeups=0 | deadlocks=0 | choices=0 | teardowns=0 | clock_advances=0\n\
              (no events)\n"
         );
         assert_eq!(recorded.render_timeline_preview(0), rendered);
@@ -698,7 +726,11 @@ mod tests {
         )
         .unwrap();
         let cycle = lock_graph::WaitCycle::new(vec![w1, w2]).unwrap();
-        let self_cycle = lock_graph::WaitCycle::new(vec![w1]).unwrap();
+        let reverse_cycle = lock_graph::WaitCycle::new(vec![w2, w1]).unwrap();
+        assert_eq!(
+            lock_graph::WaitCycle::new(vec![w1]),
+            Err(crate::error::CoreError::SelfWaitCycle { worker: w1 })
+        );
         let decision = choice::ChoiceDecision::new(
             choice::ChoiceIndex(0),
             w1,
@@ -743,7 +775,7 @@ mod tests {
                 },
                 trace::TraceEvent::DeadlockObserved {
                     step: ids::StepIndex(6),
-                    cycle: self_cycle,
+                    cycle: reverse_cycle,
                 },
                 trace::TraceEvent::ChoiceMade {
                     step: ids::StepIndex(7),
@@ -793,7 +825,7 @@ mod tests {
         assert!(rendered.contains("site=0 kind=deadlock_detected"));
         assert!(rendered.contains("wakeup"));
         assert!(rendered.contains("cycle=w1 -> w12 -> w1"));
-        assert!(rendered.contains("cycle=w1 -> w1"));
+        assert!(rendered.contains("cycle=w12 -> w1 -> w12"));
         assert!(rendered.contains("#0 value=2/3"));
         assert!(rendered.contains("teardown"));
         assert!(rendered.ends_with('\n'));
@@ -911,6 +943,7 @@ mod tests {
         assert!(md_a.contains("| deadlocks | `0` |"));
         assert!(md_a.contains("| choices | `0` |"));
         assert!(md_a.contains("| teardowns | `0` |"));
+        assert!(md_a.contains("| clock_advances | `0` |"));
         assert!(md_a.contains(&format!("fp={fp}")));
         assert!(!md_a.contains("supersecretvalue"));
         assert!(!md_a.contains("SELECT * FROM users"));

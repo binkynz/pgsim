@@ -207,6 +207,7 @@ impl<'a> ScenarioSweep<'a> {
             fault_policy,
             pct_options,
             estimated_steps: ids::EstimatedSteps::DEFAULT,
+            clock: self.scenario.config.proxy.clock,
         };
         let (shrunk, saved_path) = super::finalize_failing_run(
             self.scenario,

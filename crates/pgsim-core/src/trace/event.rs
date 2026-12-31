@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{choice, error, fault, ids, lock_graph, trace};
+use crate::{choice, clock, error, fault, ids, lock_graph, trace};
 
 /// Structured event recorded during a simulation run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +68,17 @@ pub enum TraceEvent {
         /// `TraceEventWire::ChoiceMade` owns the `"domain_len"` wire encoding.
         decision: choice::ChoiceDecision,
     },
+    /// The deterministic virtual clock advanced.
+    ClockAdvanced {
+        /// Step index active when the clock advanced.
+        step: ids::StepIndex,
+        /// Worker requesting the advance, or `None` for automatic per-step advances.
+        worker: Option<ids::WorkerId>,
+        /// Microsecond increment applied to the virtual clock.
+        delta_us: clock::ClockDelta,
+        /// Resulting virtual clock timestamp after the advance.
+        now_us: clock::SimTimestamp,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +122,13 @@ enum TraceEventWire {
         domain: choice::ChoiceDomain,
         value: choice::ChoiceValue,
     },
+    ClockAdvanced {
+        step: ids::StepIndex,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<ids::WorkerId>,
+        delta_us: clock::ClockDelta,
+        now_us: clock::SimTimestamp,
+    },
 }
 
 impl From<TraceEvent> for TraceEventWire {
@@ -152,6 +170,17 @@ impl From<TraceEvent> for TraceEventWire {
                 worker: decision.worker(),
                 domain: decision.domain(),
                 value: decision.value(),
+            },
+            TraceEvent::ClockAdvanced {
+                step,
+                worker,
+                delta_us,
+                now_us,
+            } => Self::ClockAdvanced {
+                step,
+                worker,
+                delta_us,
+                now_us,
             },
         }
     }
@@ -207,6 +236,17 @@ impl TryFrom<TraceEventWire> for TraceEvent {
 
                 Ok(Self::ChoiceMade { step, decision })
             }
+            TraceEventWire::ClockAdvanced {
+                step,
+                worker,
+                delta_us,
+                now_us,
+            } => Ok(Self::ClockAdvanced {
+                step,
+                worker,
+                delta_us,
+                now_us,
+            }),
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::{borrow::Cow, net::SocketAddr, path::PathBuf, str::FromStr};
 
 use clap::{Args, ValueEnum};
-use pgsim::core::{fault, ids, policy::pct};
+use pgsim::core::{clock, fault, ids, policy::pct};
 use pgsim_proxy::config as proxy_config;
 
 use crate::{error, harness};
@@ -195,6 +195,58 @@ impl FaultKindArg {
     }
 }
 
+/// Shared `--clock-initial-us` and `--clock-step-us` CLI flags for SQL virtual clock control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Args)]
+pub(crate) struct ClockArgs {
+    /// Initial virtual UTC timestamp in microseconds since the Unix epoch.
+    ///
+    /// Setting either `--clock-initial-us` or `--clock-step-us` enables virtual clock mode.
+    #[arg(long)]
+    pub(crate) clock_initial_us: Option<i64>,
+    /// Automatic virtual clock increment in microseconds applied after every completed step.
+    ///
+    /// Setting either `--clock-initial-us` or `--clock-step-us` enables virtual clock mode.
+    #[arg(long)]
+    pub(crate) clock_step_us: Option<u64>,
+}
+
+impl ClockArgs {
+    /// Resolves CLI clock flags into a [`clock::ClockPolicy`].
+    ///
+    /// Returns [`clock::ClockPolicy::WallClock`] when neither flag is set.
+    pub(crate) fn resolve(self) -> Result<clock::ClockPolicy, error::CliError> {
+        self.resolve_or_inherit(None)
+    }
+
+    /// Resolves CLI clock flags, inheriting `inherited` when neither flag is set.
+    pub(crate) fn resolve_or_inherit(
+        self,
+        inherited: Option<clock::VirtualClockConfig>,
+    ) -> Result<clock::ClockPolicy, error::CliError> {
+        match (self.clock_initial_us, self.clock_step_us) {
+            (None, None) => {
+                Ok(inherited.map_or(clock::ClockPolicy::WallClock, clock::ClockPolicy::Virtual))
+            }
+            (initial_us, step_us) => {
+                let base = inherited.unwrap_or_default();
+                let initial = match initial_us {
+                    Some(micros) => clock::SimTimestamp::from_epoch_micros(micros)?,
+                    None => base.initial,
+                };
+                let step_advance = match step_us {
+                    Some(micros) => clock::ClockDelta::from_micros(micros),
+                    None => base.step_advance,
+                };
+
+                Ok(clock::ClockPolicy::Virtual(clock::VirtualClockConfig::new(
+                    initial,
+                    step_advance,
+                )))
+            }
+        }
+    }
+}
+
 /// Validated PCT scheduling parameters parsed from [`PctArgs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedPctArgs {
@@ -248,6 +300,8 @@ pub(crate) struct ParsedHarnessArgs {
     pub(crate) reset_sql: Option<String>,
     /// Connection-to-worker attribution mode passed to the simulation proxy.
     pub(crate) attribution: proxy_config::AttributionMode,
+    /// Optional virtual clock flags (`--clock-initial-us`, `--clock-step-us`).
+    pub(crate) clock: ClockArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     pub(crate) trace_out: Option<PathBuf>,
 }
@@ -277,6 +331,9 @@ pub(crate) struct ExternalHarnessArgs {
     /// How `pgsim-proxy` attributes accepted client connections to logical workers.
     #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
     pub(crate) attribution: AttributionModeArg,
+    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
+    #[command(flatten)]
+    pub(crate) clock: ClockArgs,
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
@@ -296,6 +353,7 @@ impl ExternalHarnessArgs {
             setup_sql: self.setup_sql,
             reset_sql: self.reset_sql,
             attribution: self.attribution.to_attribution_mode(),
+            clock: self.clock,
             trace_out: self.trace_out,
         })
     }
@@ -327,6 +385,9 @@ pub(crate) struct ServerListenArgs {
     /// How `pgsim-proxy` attributes accepted client connections to logical workers.
     #[arg(long, value_enum, default_value_t = AttributionModeArg::Explicit)]
     pub(crate) attribution: AttributionModeArg,
+    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
+    #[command(flatten)]
+    pub(crate) clock: ClockArgs,
     /// Optional output path for the redacted `.trace` v1 JSON file.
     ///
     /// Sidecar `proxy` / `replay` (without `-- <cmd>`) write `--trace-out` on completion.
@@ -341,6 +402,49 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[test]
+    fn clock_args_resolve_and_inherit() {
+        let none = ClockArgs {
+            clock_initial_us: None,
+            clock_step_us: None,
+        };
+        assert_eq!(none.resolve().unwrap(), clock::ClockPolicy::WallClock);
+
+        let inherited = clock::VirtualClockConfig::new(
+            clock::SimTimestamp::from_epoch_secs(500).unwrap(),
+            clock::ClockDelta::from_micros(42),
+        );
+        assert_eq!(
+            none.resolve_or_inherit(Some(inherited)).unwrap(),
+            clock::ClockPolicy::Virtual(inherited)
+        );
+
+        let step_only = ClockArgs {
+            clock_initial_us: None,
+            clock_step_us: Some(1_000),
+        };
+        assert_eq!(
+            step_only.resolve().unwrap(),
+            clock::ClockPolicy::Virtual(clock::VirtualClockConfig::new(
+                clock::SimTimestamp::DEFAULT,
+                clock::ClockDelta::from_micros(1_000),
+            ))
+        );
+        assert_eq!(
+            step_only.resolve_or_inherit(Some(inherited)).unwrap(),
+            clock::ClockPolicy::Virtual(clock::VirtualClockConfig::new(
+                inherited.initial,
+                clock::ClockDelta::from_micros(1_000),
+            ))
+        );
+
+        let bad_initial = ClockArgs {
+            clock_initial_us: Some(-1),
+            clock_step_us: None,
+        };
+        assert!(bad_initial.resolve().is_err());
+    }
 
     #[test]
     fn worker_id_arg_accepts_numeric_and_prefixed_ids() {

@@ -10,8 +10,10 @@ from types import TracebackType
 from typing import IO
 
 from ._protocol import (
+    AdvanceClockRequest,
     CheckpointRequest,
     ChooseRequest,
+    ClockNowRequest,
     DEFAULT_CLOSE_TIMEOUT_SECONDS,
     DEFAULT_MAX_LINE_BYTES,
     DEFAULT_RPC_TIMEOUT_SECONDS,
@@ -34,6 +36,7 @@ from ._protocol import (
     decode_response_line,
     encode_request_line,
     expect_choice,
+    expect_clock,
     expect_hello,
     expect_ok,
     expect_status,
@@ -276,6 +279,22 @@ class ControlRpcClient:
         """Query current worker states and completed-step counter."""
         return expect_status(self.send(StatusRequest()))
 
+    def clock_now(self) -> int:
+        """Query the current virtual UTC timestamp in microseconds since the Unix epoch."""
+        return expect_clock(self.send(ClockNowRequest()))
+
+    def advance_clock(
+        self,
+        delta_us: int,
+        *,
+        worker_id: WorkerId | int | None = None,
+    ) -> int:
+        """Advance the virtual clock by ``delta_us`` microseconds and return ``now_us``."""
+        wid = WorkerId.coerce(worker_id) if worker_id is not None else None
+        return expect_clock(
+            self.send(AdvanceClockRequest(delta_us=delta_us, worker=wid))
+        )
+
     def shutdown(self, *, timeout: float | None = None) -> None:
         """Request graceful proxy and Control RPC server shutdown."""
         expect_ok(self.send(ShutdownRequest(), timeout=timeout), "shutdown")
@@ -483,6 +502,22 @@ class AsyncControlRpcClient:
     async def status(self) -> StatusResponse:
         """Query current worker states and completed-step counter."""
         return expect_status(await self.send(StatusRequest()))
+
+    async def clock_now(self) -> int:
+        """Query the current virtual UTC timestamp in microseconds since the Unix epoch."""
+        return expect_clock(await self.send(ClockNowRequest()))
+
+    async def advance_clock(
+        self,
+        delta_us: int,
+        *,
+        worker_id: WorkerId | int | None = None,
+    ) -> int:
+        """Advance the virtual clock by ``delta_us`` microseconds and return ``now_us``."""
+        wid = WorkerId.coerce(worker_id) if worker_id is not None else None
+        return expect_clock(
+            await self.send(AdvanceClockRequest(delta_us=delta_us, worker=wid))
+        )
 
     async def shutdown(self, *, timeout: float | None = None) -> None:
         """Request graceful proxy and Control RPC server shutdown."""

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pgsim_core::{coordinator, fault, ids, lock_graph, observer, policy, trace};
+use pgsim_core::{clock, coordinator, fault, ids, lock_graph, observer, policy, trace};
 use pgwire_core::cancel;
 use tokio::sync::oneshot;
 
@@ -100,9 +100,24 @@ where
         }
 
         self.connections.clear_active_conn(conn);
-        let res = self.finalize_coordinator_step(worker, state, &completion);
-        let _ = reply.send(res);
-        self.pump_decisions(out);
+        match self.finalize_coordinator_step(worker, state, &completion) {
+            Ok(Some(now)) => {
+                if let Some(effect) = self
+                    .clock_sync
+                    .enqueue(now, broker::effects::SyncClockReply::StepComplete { reply })
+                {
+                    out.push(effect);
+                }
+            }
+            Ok(None) => {
+                let _ = reply.send(Ok(()));
+                self.pump_decisions(out);
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                self.pump_decisions(out);
+            }
+        }
     }
 
     pub(super) fn finish_step_locks(
@@ -112,13 +127,13 @@ where
         step: ids::StepIndex,
         completion: broker::StepCompletion,
         snapshot: policy::dpor::dependence::AccessFootprint,
-    ) -> Result<(), error::ProxyError> {
+    ) -> Result<Option<clock::SimTimestamp>, error::ProxyError> {
         let Some(state) = self.engines.coordinator.worker_state(worker) else {
-            return Ok(());
+            return Ok(None);
         };
 
         if !self.connections.is_capturing_step(conn, worker, step) {
-            return Ok(());
+            return Ok(None);
         }
 
         if !matches!(
@@ -128,7 +143,7 @@ where
                 | coordinator::WorkerState::Runnable
         ) {
             self.connections.clear_active_conn(conn);
-            return Ok(());
+            return Ok(None);
         }
 
         let prev_locks = self.connections.take_tx_locks(conn);
@@ -149,7 +164,7 @@ where
         worker: ids::WorkerId,
         state: coordinator::WorkerState,
         completion: &broker::StepCompletion,
-    ) -> Result<(), error::ProxyError> {
+    ) -> Result<Option<clock::SimTimestamp>, error::ProxyError> {
         let blocked_by = self.engines.coordinator.lock_graph().blockers_of(worker);
 
         if matches!(state, coordinator::WorkerState::Blocked) {
@@ -167,9 +182,24 @@ where
             .coordinator
             .complete_step_with_meta(worker, Some(meta))?;
 
+        let advanced = self.engines.clock.on_step_completed()?;
+        let sync_target = advanced.map(|(delta, now)| {
+            let step = self.engines.coordinator.current_step();
+            self.engines
+                .coordinator
+                .emit_event(&trace::TraceEvent::ClockAdvanced {
+                    step,
+                    worker: None,
+                    delta_us: delta,
+                    now_us: now,
+                });
+
+            now
+        });
+
         self.park_if_idle(worker);
 
-        Ok(())
+        Ok(sync_target)
     }
 
     pub(super) fn release_removed_step_state(
@@ -251,9 +281,9 @@ where
             let shared = Arc::new(err);
             let caller_err = error::ProxyError::clone_fatal(&shared);
 
-            // Transition to Draining and emit Stop so the broker stops accepting new work while
-            // letting sibling TerminateBackend tasks complete within teardown_timeout.
-            self.record_draining_fatal_arc(shared);
+            // Transition to ImmediateStop and emit Stop so the broker stops accepting new work
+            // while sibling TerminateBackend tasks wind down under teardown_timeout.
+            self.record_fatal_arc(shared);
             let _ = reply.send(Err(caller_err));
             out.push(broker::effects::BrokerEffect::Stop);
             return;

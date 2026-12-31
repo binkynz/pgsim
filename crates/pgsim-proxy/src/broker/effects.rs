@@ -9,11 +9,22 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{ids, policy::dpor::dependence};
+use pgsim_core::{clock, ids, policy::dpor::dependence};
 use pgwire_core::cancel;
 use tokio::{sync::oneshot, task::JoinSet};
 
 use crate::{error, pg_control};
+
+/// Reply target satisfied once [`BrokerEffect::SyncVirtualClock`] completes.
+pub(super) enum SyncClockReply {
+    Caller {
+        now: clock::SimTimestamp,
+        reply: oneshot::Sender<Result<clock::SimTimestamp, error::ProxyError>>,
+    },
+    StepComplete {
+        reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
+}
 
 /// Side-effect emitted synchronously by [`super::state::BrokerState`] for [`ControlExecutor`].
 pub(super) enum BrokerEffect {
@@ -45,6 +56,11 @@ pub(super) enum BrokerEffect {
         worker: ids::WorkerId,
         pid: cancel::BackendPid,
         reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
+    /// Update PostgreSQL `pgsim_clock.now()` / `clock_timestamp()` to `now`.
+    SyncVirtualClock {
+        now: clock::SimTimestamp,
+        reply: SyncClockReply,
     },
     /// Stop the broker event loop after current synchronous transitions complete.
     Stop,
@@ -85,6 +101,10 @@ pub(super) enum ControlEvent {
         worker: ids::WorkerId,
         result: Result<(), error::ProxyError>,
         reply: oneshot::Sender<Result<(), error::ProxyError>>,
+    },
+    VirtualClockSynced {
+        result: Result<(), error::ProxyError>,
+        reply: SyncClockReply,
     },
     TaskPanicked(tokio::task::JoinError),
 }
@@ -231,6 +251,15 @@ where
                     }
                 });
             }
+            BrokerEffect::SyncVirtualClock { now, reply } => {
+                let control = Arc::clone(&self.control);
+
+                self.tasks.spawn(async move {
+                    let result = control.sync_virtual_clock(now).await;
+
+                    ControlEvent::VirtualClockSynced { result, reply }
+                });
+            }
             BrokerEffect::Stop => {}
         }
     }
@@ -364,6 +393,13 @@ mod tests {
             &'a self,
             _sql: &'a str,
         ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn sync_virtual_clock(
+            &self,
+            _now: clock::SimTimestamp,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
             Box::pin(async { Ok(()) })
         }
     }

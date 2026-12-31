@@ -3,7 +3,7 @@
 
 use std::{fmt, future::Future, pin::Pin, time::Duration};
 
-use pgsim_core::{fault, policy::dpor::dependence};
+use pgsim_core::{clock, fault, policy::dpor::dependence};
 use pgwire_core::cancel;
 use tokio::time::{Instant, sleep};
 
@@ -122,6 +122,12 @@ pub trait ControlBackend: Send + Sync {
 
     /// Executes SQL reset statements on the autocommit control connection.
     fn reset_sql<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<(), error::ProxyError>>;
+
+    /// Installs or updates the `pgsim_clock` virtual time functions to return `now`.
+    fn sync_virtual_clock(
+        &self,
+        now: clock::SimTimestamp,
+    ) -> BoxFuture<'_, Result<(), error::ProxyError>>;
 }
 
 /// SQL `pg_locks.locktype` exclusion list shared across step-lock queries.
@@ -419,7 +425,7 @@ impl ControlPg {
                 "unknown pg_locks relation lock mode; refusing to drop lock silently"
             );
             return Err(error::ProxyError::InvalidLockMode {
-                kind: "relation",
+                kind: error::LockKind::Relation,
                 mode: mode_name.to_owned(),
             });
         };
@@ -466,30 +472,21 @@ impl ControlPg {
         }
 
         let mode_name: String = row.get(5);
-        let Some(mode @ (dependence::PgLockMode::Share | dependence::PgLockMode::Exclusive)) =
-            dependence::PgLockMode::from_pg_name(&mode_name)
-        else {
+        let Some(mode) = dependence::AdvisoryLockMode::from_pg_name(&mode_name) else {
             tracing::warn!(
                 pid = %pid,
                 mode = %mode_name,
                 "unexpected pg_locks advisory lock mode; refusing precise footprint"
             );
             return Err(error::ProxyError::InvalidLockMode {
-                kind: "advisory",
+                kind: error::LockKind::Advisory,
                 mode: mode_name,
             });
         };
+        let key = dependence::AdvisoryLockKey::from_pg_locks(classid, objid, objsubid)?;
         let grant = Self::parse_grant_state(row.get(6));
 
-        Ok(dependence::AdvisoryLock {
-            key: dependence::AdvisoryLockKey {
-                classid,
-                objid,
-                objsubid,
-            },
-            mode,
-            grant,
-        })
+        Ok(dependence::AdvisoryLock { key, mode, grant })
     }
 
     async fn terminate_and_wait_loop<Term, TermFut, Alive, AliveFut>(
@@ -558,6 +555,24 @@ impl ControlPg {
 
         Ok(())
     }
+
+    async fn run_sync_virtual_clock(
+        &self,
+        now: clock::SimTimestamp,
+    ) -> Result<(), error::ProxyError> {
+        let lit = now.to_pg_timestamptz_literal();
+        let sql = format!(
+            "CREATE SCHEMA IF NOT EXISTS pgsim_clock;\
+             CREATE OR REPLACE FUNCTION pgsim_clock.now() \
+             RETURNS TIMESTAMPTZ LANGUAGE SQL STABLE AS $$ SELECT TIMESTAMPTZ '{lit}' $$;\
+             CREATE OR REPLACE FUNCTION pgsim_clock.clock_timestamp() \
+             RETURNS TIMESTAMPTZ LANGUAGE SQL VOLATILE AS $$ SELECT TIMESTAMPTZ '{lit}' $$;"
+        );
+
+        self.client.batch_execute(&sql).await?;
+
+        Ok(())
+    }
 }
 
 impl ControlBackend for ControlPg {
@@ -590,6 +605,13 @@ impl ControlBackend for ControlPg {
 
     fn reset_sql<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<(), error::ProxyError>> {
         Box::pin(self.run_reset_sql(sql))
+    }
+
+    fn sync_virtual_clock(
+        &self,
+        now: clock::SimTimestamp,
+    ) -> BoxFuture<'_, Result<(), error::ProxyError>> {
+        Box::pin(self.run_sync_virtual_clock(now))
     }
 }
 

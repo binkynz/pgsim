@@ -1,6 +1,8 @@
 #[cfg(any(kani, test))]
 mod choice;
 #[cfg(any(kani, test))]
+mod clock;
+#[cfg(any(kani, test))]
 mod dpor;
 #[cfg(any(kani, test))]
 mod fault_set;

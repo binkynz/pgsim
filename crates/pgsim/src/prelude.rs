@@ -2,6 +2,7 @@
 
 pub use pgsim_core::{
     choice::ChoiceBounds,
+    clock::{ClockDelta, ClockPolicy, SimTimestamp, VirtualClockConfig},
     fault::{
         FaultKind, FaultPolicy, FaultRule, FaultSet, IsolationLevel, SiteFilter, SiteKind,
         SweepLimit,
@@ -10,7 +11,10 @@ pub use pgsim_core::{
     policy::{coverage::FuzzFaults, pct::PctOptions},
     trace::Trace,
 };
-pub use pgsim_proxy::config::{AttributionMode, AutoAssignConfig, DisconnectPolicy, ProxyTimings};
+pub use pgsim_proxy::config::{
+    AttributionMode, AutoAssignConfig, DisconnectPolicy, ProxyTimings,
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+};
 
 pub use crate::{
     check::{CheckContext, CheckError, CheckResult, WorkerErrors},

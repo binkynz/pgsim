@@ -78,9 +78,11 @@ impl ExploreCmd {
         let dpor_cfg = dpor::DporConfig::new(self.max_dpor_runs)
             .with_max_preemptions(self.max_preemptions.map(ids::PreemptionBound))
             .with_max_steps(self.max_steps);
+        let clock = parsed.clock.resolve()?;
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
             .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution);
+            .with_attribution(parsed.attribution)
+            .with_clock(clock);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

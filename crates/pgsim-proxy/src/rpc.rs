@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, net::SocketAddr, time::Duration};
 
-use pgsim_core::{choice, coordinator, ids, trace};
+use pgsim_core::{choice, clock, coordinator, ids, trace};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -30,7 +30,7 @@ const MAX_RPC_LINE_TERMINATOR_BYTES: usize = 2;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Capability flags advertised by [`RpcResponse::Hello`].
-const RPC_CAPABILITIES: [&str; 3] = ["checkpoint", "reset_sql", "replay"];
+const RPC_CAPABILITIES: [&str; 4] = ["checkpoint", "reset_sql", "replay", "clock"];
 
 /// Maximum accepted NDJSON request line length on [`ControlRpcServer`] in bytes.
 ///
@@ -91,6 +91,16 @@ pub enum RpcRequest {
     },
     /// Queries current worker states and the completed-step counter.
     Status,
+    /// Queries the current virtual clock timestamp.
+    ClockNow,
+    /// Advances the virtual clock by `delta_us` and synchronizes PostgreSQL.
+    AdvanceClock {
+        /// Optional worker requesting the advance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<ids::WorkerId>,
+        /// Microsecond increment applied to the virtual clock.
+        delta_us: clock::ClockDelta,
+    },
     /// Requests graceful proxy and RPC server shutdown.
     Shutdown,
 }
@@ -128,6 +138,12 @@ pub enum RpcResponse {
         workers: BTreeMap<ids::WorkerId, coordinator::WorkerState>,
         /// Zero-based completed-step counter.
         step: ids::StepIndex,
+    },
+    /// Current virtual timestamp returned in reply to [`RpcRequest::ClockNow`] or
+    /// [`RpcRequest::AdvanceClock`].
+    Clock {
+        /// Virtual UTC timestamp in microseconds since Unix epoch.
+        now_us: clock::SimTimestamp,
     },
     /// Request failed with a human-readable error message.
     Error {
@@ -220,29 +236,6 @@ impl fmt::Debug for ControlRpcServer {
     }
 }
 
-/// Distinguishes server request reads from client response reads in protocol error messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RpcLineKind {
-    Request,
-    Response,
-}
-
-impl RpcLineKind {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Request => "request",
-            Self::Response => "response",
-        }
-    }
-
-    const fn read_timeout_op(self) -> &'static str {
-        match self {
-            Self::Request => "request read",
-            Self::Response => "response read",
-        }
-    }
-}
-
 /// Outcome of reading a single bounded NDJSON line from an RPC socket.
 enum LineRead {
     Eof,
@@ -331,7 +324,7 @@ impl ControlRpcServer {
     async fn read_bounded_line_into(
         reader: &mut BufReader<OwnedReadHalf>,
         buf: &mut Vec<u8>,
-        kind: RpcLineKind,
+        kind: error::RpcLineKind,
         first_byte_timeout: Option<Duration>,
     ) -> Result<LineRead, error::ProxyError> {
         let max_wire = MAX_RPC_LINE_BYTES.saturating_add(MAX_RPC_LINE_TERMINATOR_BYTES);
@@ -413,7 +406,7 @@ impl ControlRpcServer {
                 next = Self::read_bounded_line_into(
                     &mut reader,
                     &mut line_buf,
-                    RpcLineKind::Request,
+                    error::RpcLineKind::Request,
                     None,
                 ) => next?,
             };
@@ -433,7 +426,7 @@ impl ControlRpcServer {
                 LineRead::TooLong => (
                     RpcResponse::Error {
                         message: error::RpcError::LineTooLong {
-                            kind: RpcLineKind::Request.label(),
+                            kind: error::RpcLineKind::Request,
                             limit: MAX_RPC_LINE_BYTES,
                         }
                         .to_string(),
@@ -443,7 +436,7 @@ impl ControlRpcServer {
                 LineRead::InvalidUtf8(source) => (
                     RpcResponse::Error {
                         message: error::RpcError::InvalidUtf8 {
-                            kind: RpcLineKind::Request.label(),
+                            kind: error::RpcLineKind::Request,
                             source,
                         }
                         .to_string(),
@@ -460,10 +453,14 @@ impl ControlRpcServer {
                 write_half.write_all(encoded.as_bytes()),
             )
             .await
-            .map_err(|_| error::RpcError::Timeout { op: "write" })??;
+            .map_err(|_| error::RpcError::Timeout {
+                op: error::RpcTimeoutOp::Write,
+            })??;
             timeout(DEFAULT_RPC_IO_TIMEOUT, write_half.flush())
                 .await
-                .map_err(|_| error::RpcError::Timeout { op: "flush" })??;
+                .map_err(|_| error::RpcError::Timeout {
+                    op: error::RpcTimeoutOp::Flush,
+                })??;
 
             if close_after || *shutdown_rx.borrow() == broker::ShutdownSignal::Stopping {
                 break;
@@ -518,6 +515,14 @@ impl ControlRpcServer {
                 workers: s.workers,
                 step: s.step,
             }),
+            RpcRequest::ClockNow => broker
+                .clock_now()
+                .await
+                .map(|now_us| RpcResponse::Clock { now_us }),
+            RpcRequest::AdvanceClock { worker, delta_us } => broker
+                .advance_clock(worker, delta_us)
+                .await
+                .map(|now_us| RpcResponse::Clock { now_us }),
             RpcRequest::Shutdown => {
                 broker.signal_shutdown();
                 Ok(RpcResponse::Ok)
@@ -585,16 +590,20 @@ impl ControlRpcClient {
                 conn.writer.write_all(encoded.as_bytes()),
             )
             .await
-            .map_err(|_| error::RpcError::Timeout { op: "write" })??;
+            .map_err(|_| error::RpcError::Timeout {
+                op: error::RpcTimeoutOp::Write,
+            })??;
             timeout(DEFAULT_RPC_IO_TIMEOUT, conn.writer.flush())
                 .await
-                .map_err(|_| error::RpcError::Timeout { op: "flush" })??;
+                .map_err(|_| error::RpcError::Timeout {
+                    op: error::RpcTimeoutOp::Flush,
+                })??;
 
             let mut buf = Vec::new();
             let line = match ControlRpcServer::read_bounded_line_into(
                 &mut conn.reader,
                 &mut buf,
-                RpcLineKind::Response,
+                error::RpcLineKind::Response,
                 Some(DEFAULT_RPC_IO_TIMEOUT),
             )
             .await?
@@ -605,14 +614,14 @@ impl ControlRpcClient {
                 LineRead::Line(line) => line,
                 LineRead::TooLong => {
                     return Err(error::RpcError::LineTooLong {
-                        kind: RpcLineKind::Response.label(),
+                        kind: error::RpcLineKind::Response,
                         limit: MAX_RPC_LINE_BYTES,
                     }
                     .into());
                 }
                 LineRead::InvalidUtf8(source) => {
                     return Err(error::RpcError::InvalidUtf8 {
-                        kind: RpcLineKind::Response.label(),
+                        kind: error::RpcLineKind::Response,
                         source,
                     }
                     .into());
@@ -728,6 +737,32 @@ impl ControlRpcClient {
         self.send(&RpcRequest::Status).await
     }
 
+    /// Sends [`RpcRequest::ClockNow`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport or server errors.
+    pub async fn clock_now(&mut self) -> Result<RpcResponse, error::ProxyError> {
+        self.send(&RpcRequest::ClockNow).await
+    }
+
+    /// Sends [`RpcRequest::AdvanceClock`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport or server errors.
+    pub async fn advance_clock(
+        &mut self,
+        worker: Option<ids::WorkerId>,
+        delta: clock::ClockDelta,
+    ) -> Result<RpcResponse, error::ProxyError> {
+        self.send(&RpcRequest::AdvanceClock {
+            worker,
+            delta_us: delta,
+        })
+        .await
+    }
+
     /// Sends [`RpcRequest::Shutdown`].
     ///
     /// # Errors
@@ -809,7 +844,7 @@ mod tests {
             _ = ControlRpcServer::read_bounded_line_into(
                 &mut reader,
                 &mut buf,
-                RpcLineKind::Request,
+                error::RpcLineKind::Request,
                 None,
             ) => false,
             () = async {
@@ -825,7 +860,7 @@ mod tests {
         let line = match ControlRpcServer::read_bounded_line_into(
             &mut reader,
             &mut buf,
-            RpcLineKind::Request,
+            error::RpcLineKind::Request,
             None,
         )
         .await
@@ -866,7 +901,7 @@ mod tests {
             matches!(
                 err,
                 error::ProxyError::Rpc(error::RpcError::LineTooLong {
-                    kind: "response",
+                    kind: error::RpcLineKind::Response,
                     limit: MAX_RPC_LINE_BYTES,
                 })
             ),

@@ -260,13 +260,9 @@ impl FaultInjector for FaultPlan {
         *state = PlanSlotState::Consumed;
 
         if matches!(
-            self.policy.permits(scheduled.kind, isolation),
+            self.policy.permits_at(scheduled.kind, site, isolation),
             fault::FaultPermission::Denied
         ) {
-            return FaultAction::PassThrough;
-        }
-
-        if !site.kind.allows(scheduled.kind) {
             return FaultAction::PassThrough;
         }
 
@@ -465,19 +461,18 @@ impl FaultInjector for RuleFaultInjector {
             let target = rule.target_occurrence();
             let next_count = matches.saturating_add(1);
 
-            if next_count < target {
-                *matches = next_count;
-                continue;
-            }
+            // Always advance matching rules so rule order never alters occurrence counts. When an
+            // earlier rule already fired on this site, defer firing this rule to the next match.
+            *matches = next_count;
 
-            if selected.is_some() {
+            if next_count < target || selected.is_some() {
                 continue;
             }
 
             *state = RuleSlotState::Fired;
 
             if matches!(
-                self.policy.permits(rule.kind, isolation),
+                self.policy.permits_at(rule.kind, site, isolation),
                 fault::FaultPermission::Allowed
             ) {
                 selected = Some(FaultAction::from_kind(rule.kind));

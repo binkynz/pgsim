@@ -192,7 +192,78 @@ pub struct RelationLock {
     pub grant: LockGrantState,
 }
 
-/// PostgreSQL advisory lock key triple extracted from `pg_locks`.
+/// PostgreSQL advisory lock mode (`ShareLock` or `ExclusiveLock`).
+///
+/// Only two `Share` advisory locks commute on the same [`AdvisoryLockKey`]; `Exclusive` conflicts
+/// with both `Share` and `Exclusive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AdvisoryLockMode {
+    /// `ShareLock` (`pg_advisory_lock_shared` / `pg_advisory_xact_lock_shared`).
+    Share,
+    /// `ExclusiveLock` (`pg_advisory_lock` / `pg_advisory_xact_lock`).
+    Exclusive,
+}
+
+impl AdvisoryLockMode {
+    /// Parses a `pg_locks.mode` string into an [`AdvisoryLockMode`].
+    #[must_use]
+    pub fn from_pg_name(name: &str) -> Option<Self> {
+        match name {
+            "ShareLock" => Some(Self::Share),
+            "ExclusiveLock" => Some(Self::Exclusive),
+            _ => None,
+        }
+    }
+
+    /// Returns the exact `pg_locks.mode` name for this advisory lock mode.
+    #[must_use]
+    pub const fn pg_name(self) -> &'static str {
+        match self {
+            Self::Share => "ShareLock",
+            Self::Exclusive => "ExclusiveLock",
+        }
+    }
+
+    /// Converts this advisory lock mode into the corresponding [`PgLockMode`].
+    #[must_use]
+    pub const fn as_pg_lock_mode(self) -> PgLockMode {
+        match self {
+            Self::Share => PgLockMode::Share,
+            Self::Exclusive => PgLockMode::Exclusive,
+        }
+    }
+
+    /// Returns whether `self` and `other` conflict on the same [`AdvisoryLockKey`].
+    #[must_use]
+    pub const fn conflicts(self, other: Self) -> bool {
+        !(matches!(self, Self::Share) && matches!(other, Self::Share))
+    }
+}
+
+impl From<AdvisoryLockMode> for PgLockMode {
+    fn from(mode: AdvisoryLockMode) -> Self {
+        mode.as_pg_lock_mode()
+    }
+}
+
+impl fmt::Display for AdvisoryLockMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.pg_name())
+    }
+}
+
+impl FromStr for AdvisoryLockMode {
+    type Err = error::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_pg_name(s)
+            .ok_or_else(|| error::CoreError::InvalidAdvisoryLockMode { raw: s.to_owned() })
+    }
+}
+
+/// PostgreSQL advisory lock key extracted from `pg_locks`.
 ///
 /// Matches PostgreSQL's `pg_locks` representation:
 /// - `pg_advisory_lock(key)` and `pg_advisory_xact_lock(key)` encode `objsubid = 1`,
@@ -200,28 +271,118 @@ pub struct RelationLock {
 /// - `pg_advisory_lock(k1, k2)` and `pg_advisory_xact_lock(k1, k2)` encode `objsubid = 2`,
 ///   `classid = k1 as u32`, and `objid = k2 as u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct AdvisoryLockKey {
-    /// High 32-bit key namespace (`pg_locks.classid::oid::int8`).
-    pub classid: u32,
-    /// Low 32-bit key identifier (`pg_locks.objid::oid::int8`).
-    pub objid: u32,
-    /// Key form (`pg_locks.objsubid`: `1` for 64-bit key, `2` for two 32-bit keys).
-    pub objsubid: i16,
+#[serde(try_from = "RawAdvisoryLockKey", into = "AdvisoryLockKeyWire")]
+#[non_exhaustive]
+pub enum AdvisoryLockKey {
+    /// Single 64-bit advisory lock key (`pg_locks.objsubid = 1`).
+    BigInt(i64),
+    /// Two 32-bit advisory lock keys (`pg_locks.objsubid = 2`).
+    Pair(i32, i32),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdvisoryLockKeyWire {
+    classid: u32,
+    objid: u32,
+    objsubid: i16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdvisoryLockKey {
+    classid: u32,
+    objid: u32,
+    objsubid: i16,
+}
+
+impl AdvisoryLockKey {
+    /// Constructs a validated [`AdvisoryLockKey`] from `pg_locks` columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::InvalidAdvisoryLockSubid`] when `objsubid` is neither `1` nor
+    /// `2`.
+    pub const fn from_pg_locks(
+        classid: u32,
+        objid: u32,
+        objsubid: i16,
+    ) -> Result<Self, error::CoreError> {
+        match objsubid {
+            1 => {
+                let raw = ((classid as u64) << 32) | (objid as u64);
+                Ok(Self::BigInt(raw.cast_signed()))
+            }
+            2 => Ok(Self::Pair(classid.cast_signed(), objid.cast_signed())),
+            _ => Err(error::CoreError::InvalidAdvisoryLockSubid { objsubid }),
+        }
+    }
+
+    /// Returns the high 32-bit key namespace (`pg_locks.classid`).
+    #[must_use]
+    pub const fn classid(self) -> u32 {
+        match self {
+            Self::BigInt(key) => (key.cast_unsigned() >> 32) as u32,
+            Self::Pair(k1, _) => k1.cast_unsigned(),
+        }
+    }
+
+    /// Returns the low 32-bit key identifier (`pg_locks.objid`).
+    #[must_use]
+    pub const fn objid(self) -> u32 {
+        match self {
+            Self::BigInt(key) => key.cast_unsigned() as u32,
+            Self::Pair(_, k2) => k2.cast_unsigned(),
+        }
+    }
+
+    /// Returns the `pg_locks.objsubid` tag (`1` for [`Self::BigInt`], `2` for [`Self::Pair`]).
+    #[must_use]
+    pub const fn objsubid(self) -> i16 {
+        match self {
+            Self::BigInt(_) => 1,
+            Self::Pair(_, _) => 2,
+        }
+    }
+}
+
+impl From<AdvisoryLockKey> for AdvisoryLockKeyWire {
+    fn from(key: AdvisoryLockKey) -> Self {
+        Self {
+            classid: key.classid(),
+            objid: key.objid(),
+            objsubid: key.objsubid(),
+        }
+    }
+}
+
+impl TryFrom<RawAdvisoryLockKey> for AdvisoryLockKey {
+    type Error = error::CoreError;
+
+    fn try_from(raw: RawAdvisoryLockKey) -> Result<Self, Self::Error> {
+        Self::from_pg_locks(raw.classid, raw.objid, raw.objsubid)
+    }
 }
 
 impl fmt::Display for AdvisoryLockKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "adv:{}:{}:{}", self.classid, self.objid, self.objsubid)
+        write!(
+            f,
+            "adv:{}:{}:{}",
+            self.classid(),
+            self.objid(),
+            self.objsubid()
+        )
     }
 }
 
 /// Advisory lock observation extracted from `pg_locks` or a model transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AdvisoryLock {
-    /// Advisory lock key triple from `pg_locks`.
+    /// Validated advisory lock key from `pg_locks`.
     pub key: AdvisoryLockKey,
-    /// Requested or held PostgreSQL lock mode (`ShareLock` or `ExclusiveLock`).
-    pub mode: PgLockMode,
+    /// Advisory lock mode (`Share` or `Exclusive`).
+    pub mode: AdvisoryLockMode,
     /// Whether the lock is granted or waiting.
     pub grant: LockGrantState,
 }
@@ -231,7 +392,7 @@ pub struct AdvisoryLock {
 enum AccessFootprintInner {
     Observed {
         relations: BTreeMap<RelationOid, BTreeSet<PgLockMode>>,
-        advisory: BTreeMap<AdvisoryLockKey, BTreeSet<PgLockMode>>,
+        advisory: BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>,
     },
     Opaque,
 }
@@ -247,7 +408,7 @@ enum RawAccessFootprint {
             skip_serializing_if = "BTreeMap::is_empty",
             with = "advisory_map_serde"
         )]
-        advisory: BTreeMap<AdvisoryLockKey, BTreeSet<PgLockMode>>,
+        advisory: BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>,
     },
     Opaque,
 }
@@ -367,7 +528,7 @@ impl AccessFootprint {
 
     /// Returns the observed advisory lock-mode map, or `None` when opaque.
     #[must_use]
-    pub const fn advisory(&self) -> Option<&BTreeMap<AdvisoryLockKey, BTreeSet<PgLockMode>>> {
+    pub const fn advisory(&self) -> Option<&BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>> {
         match &self.0 {
             AccessFootprintInner::Observed { advisory, .. } => Some(advisory),
             AccessFootprintInner::Opaque => None,
@@ -386,7 +547,7 @@ impl AccessFootprint {
     /// Records an advisory lock acquisition on `key` with `mode`.
     ///
     /// Has no effect if this footprint is already opaque.
-    pub fn record_advisory_lock(&mut self, key: AdvisoryLockKey, mode: PgLockMode) {
+    pub fn record_advisory_lock(&mut self, key: AdvisoryLockKey, mode: AdvisoryLockMode) {
         if let AccessFootprintInner::Observed { advisory, .. } = &mut self.0 {
             advisory.entry(key).or_default().insert(mode);
         }
@@ -456,22 +617,22 @@ impl AccessFootprint {
 
         // `data_conflicts` already subsumes `table_lock_conflicts` for every pair.
         Self::lock_maps_conflict(lhs_rel, rhs_rel, PgLockMode::data_conflicts)
-            || Self::lock_maps_conflict(lhs_adv, rhs_adv, PgLockMode::advisory_conflicts)
+            || Self::lock_maps_conflict(lhs_adv, rhs_adv, AdvisoryLockMode::conflicts)
     }
 
-    fn merge_lock_maps<K: Ord + Copy>(
-        lhs: &mut BTreeMap<K, BTreeSet<PgLockMode>>,
-        rhs: &BTreeMap<K, BTreeSet<PgLockMode>>,
+    fn merge_lock_maps<K: Ord + Copy, M: Ord + Copy>(
+        lhs: &mut BTreeMap<K, BTreeSet<M>>,
+        rhs: &BTreeMap<K, BTreeSet<M>>,
     ) {
         for (&key, modes) in rhs {
             lhs.entry(key).or_default().extend(modes.iter().copied());
         }
     }
 
-    fn lock_maps_conflict<K: Ord>(
-        lhs: &BTreeMap<K, BTreeSet<PgLockMode>>,
-        rhs: &BTreeMap<K, BTreeSet<PgLockMode>>,
-        conflicts: impl Fn(PgLockMode, PgLockMode) -> bool,
+    fn lock_maps_conflict<K: Ord, M: Copy>(
+        lhs: &BTreeMap<K, BTreeSet<M>>,
+        rhs: &BTreeMap<K, BTreeSet<M>>,
+        conflicts: impl Fn(M, M) -> bool,
     ) -> bool {
         lhs.iter().any(|(key, lhs_modes)| {
             let Some(rhs_modes) = rhs.get(key) else {
@@ -485,21 +646,21 @@ impl AccessFootprint {
     }
 }
 
-/// Serializes `BTreeMap<AdvisoryLockKey, BTreeSet<PgLockMode>>` as sorted entry pairs so JSON and
-/// other string-keyed formats round-trip losslessly.
+/// Serializes `BTreeMap<AdvisoryLockKey, BTreeSet<AdvisoryLockMode>>` as sorted entry pairs so
+/// JSON and other string-keyed formats round-trip losslessly.
 mod advisory_map_serde {
     use std::collections::{BTreeMap, BTreeSet};
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub(super) fn serialize<S>(
-        map: &BTreeMap<super::AdvisoryLockKey, BTreeSet<super::PgLockMode>>,
+        map: &BTreeMap<super::AdvisoryLockKey, BTreeSet<super::AdvisoryLockMode>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let entries: Vec<(&super::AdvisoryLockKey, &BTreeSet<super::PgLockMode>)> =
+        let entries: Vec<(&super::AdvisoryLockKey, &BTreeSet<super::AdvisoryLockMode>)> =
             map.iter().collect();
 
         entries.serialize(serializer)
@@ -507,11 +668,11 @@ mod advisory_map_serde {
 
     pub(super) fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<BTreeMap<super::AdvisoryLockKey, BTreeSet<super::PgLockMode>>, D::Error>
+    ) -> Result<BTreeMap<super::AdvisoryLockKey, BTreeSet<super::AdvisoryLockMode>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let entries: Vec<(super::AdvisoryLockKey, BTreeSet<super::PgLockMode>)> =
+        let entries: Vec<(super::AdvisoryLockKey, BTreeSet<super::AdvisoryLockMode>)> =
             Vec::deserialize(deserializer)?;
 
         let mut map = BTreeMap::new();

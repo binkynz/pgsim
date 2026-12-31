@@ -424,12 +424,8 @@ mod tests {
         let adv_fp = dependence::AccessFootprint::from_relation_and_advisory_locks(
             std::iter::empty(),
             [dependence::AdvisoryLock {
-                key: dependence::AdvisoryLockKey {
-                    classid: 0,
-                    objid: 9,
-                    objsubid: 1,
-                },
-                mode: dependence::PgLockMode::Exclusive,
+                key: dependence::AdvisoryLockKey::BigInt(9),
+                mode: dependence::AdvisoryLockMode::Exclusive,
                 grant: dependence::LockGrantState::Granted,
             }],
         );

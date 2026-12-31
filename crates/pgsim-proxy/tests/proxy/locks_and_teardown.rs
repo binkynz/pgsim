@@ -283,43 +283,24 @@ async fn control_pg_step_locks_observes_relation_and_advisory_locks() {
                 && lock.grant == dependence::LockGrantState::Granted
         }));
         assert!(snapshot.advisory.iter().any(|lock| {
-            lock.key
-                == dependence::AdvisoryLockKey {
-                    classid: 1,
-                    objid: 2,
-                    objsubid: 1,
-                }
-                && lock.mode == dependence::PgLockMode::Exclusive
+            lock.key == dependence::AdvisoryLockKey::from_pg_locks(1, 2, 1).unwrap()
+                && lock.mode == dependence::AdvisoryLockMode::Exclusive
+                && lock.grant == dependence::LockGrantState::Granted
+        }));
+        assert!(snapshot.advisory.iter().any(|lock| {
+            lock.key == dependence::AdvisoryLockKey::from_pg_locks(7, 9, 2).unwrap()
+                && lock.mode == dependence::AdvisoryLockMode::Share
+                && lock.grant == dependence::LockGrantState::Granted
+        }));
+        assert!(snapshot.advisory.iter().any(|lock| {
+            lock.key == dependence::AdvisoryLockKey::from_pg_locks(u32::MAX, u32::MAX, 1).unwrap()
+                && lock.mode == dependence::AdvisoryLockMode::Exclusive
                 && lock.grant == dependence::LockGrantState::Granted
         }));
         assert!(snapshot.advisory.iter().any(|lock| {
             lock.key
-                == dependence::AdvisoryLockKey {
-                    classid: 7,
-                    objid: 9,
-                    objsubid: 2,
-                }
-                && lock.mode == dependence::PgLockMode::Share
-                && lock.grant == dependence::LockGrantState::Granted
-        }));
-        assert!(snapshot.advisory.iter().any(|lock| {
-            lock.key
-                == dependence::AdvisoryLockKey {
-                    classid: u32::MAX,
-                    objid: u32::MAX,
-                    objsubid: 1,
-                }
-                && lock.mode == dependence::PgLockMode::Exclusive
-                && lock.grant == dependence::LockGrantState::Granted
-        }));
-        assert!(snapshot.advisory.iter().any(|lock| {
-            lock.key
-                == dependence::AdvisoryLockKey {
-                    classid: u32::MAX,
-                    objid: u32::MAX - 1,
-                    objsubid: 2,
-                }
-                && lock.mode == dependence::PgLockMode::Share
+                == dependence::AdvisoryLockKey::from_pg_locks(u32::MAX, u32::MAX - 1, 2).unwrap()
+                && lock.mode == dependence::AdvisoryLockMode::Share
                 && lock.grant == dependence::LockGrantState::Granted
         }));
 
@@ -386,13 +367,8 @@ async fn control_pg_step_locks_observes_waiting_advisory_lock_and_rejects_unsupp
 
         let waiting_snapshot = control.step_locks(waiter_pid).await.unwrap();
         assert!(waiting_snapshot.advisory.iter().any(|lock| {
-            lock.key
-                == dependence::AdvisoryLockKey {
-                    classid: 0,
-                    objid: 99,
-                    objsubid: 1,
-                }
-                && lock.mode == dependence::PgLockMode::Exclusive
+            lock.key == dependence::AdvisoryLockKey::from_pg_locks(0, 99, 1).unwrap()
+                && lock.mode == dependence::AdvisoryLockMode::Exclusive
                 && lock.grant == dependence::LockGrantState::Waiting
         }));
 

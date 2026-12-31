@@ -218,7 +218,8 @@ async fn ambiguous_commit_sweep_shrink_and_replay() {
                     next_worker: ids::WorkerId(3),
                 },
             ],
-        );
+        )
+        .unwrap();
 
         let best_minimal_trace: Arc<Mutex<Option<(usize, trace::Trace)>>> =
             Arc::new(Mutex::new(None));

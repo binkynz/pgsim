@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use pgsim_core::{choice, fault, ids, trace};
+use pgsim_core::{choice, clock, fault, ids, trace};
 use pgwire_core::cancel;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -118,6 +118,18 @@ pub(super) enum ChoiceCmd {
     },
 }
 
+/// Deterministic virtual clock query and advance commands.
+pub(super) enum ClockCmd {
+    Now {
+        reply: oneshot::Sender<Result<clock::SimTimestamp, error::ProxyError>>,
+    },
+    Advance {
+        worker: Option<ids::WorkerId>,
+        delta: clock::ClockDelta,
+        reply: oneshot::Sender<Result<clock::SimTimestamp, error::ProxyError>>,
+    },
+}
+
 /// Internal message sent over [`BrokerHandle`] to the single-threaded [`super::SimBroker`] loop.
 pub(super) enum BrokerCmd {
     Lifecycle(LifecycleCmd),
@@ -125,6 +137,7 @@ pub(super) enum BrokerCmd {
     Fault(FaultCmd),
     Control(ControlCmd),
     Choice(ChoiceCmd),
+    Clock(ClockCmd),
 }
 
 /// Clonable async handle for sending scheduling, fault, and lifecycle commands to
@@ -266,6 +279,38 @@ impl BrokerHandle {
             BrokerCmd::Choice(ChoiceCmd::Choose {
                 worker,
                 domain,
+                reply,
+            })
+        })
+        .await?
+    }
+
+    /// Reads the current virtual clock timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::BrokerClosed`] if the broker stopped, or
+    /// [`error::ProxyError::Core`] with `ClockNotVirtual` in wall-clock mode.
+    pub async fn clock_now(&self) -> Result<clock::SimTimestamp, error::ProxyError> {
+        self.request(|reply| BrokerCmd::Clock(ClockCmd::Now { reply }))
+            .await?
+    }
+
+    /// Advances the virtual clock by `delta` and synchronizes PostgreSQL before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::ProxyError::BrokerClosed`] if the broker stopped, or
+    /// [`error::ProxyError::Core`] on `ClockNotVirtual`, `ClockOverflow`, or unknown worker.
+    pub async fn advance_clock(
+        &self,
+        worker: Option<ids::WorkerId>,
+        delta: clock::ClockDelta,
+    ) -> Result<clock::SimTimestamp, error::ProxyError> {
+        self.request(|reply| {
+            BrokerCmd::Clock(ClockCmd::Advance {
+                worker,
+                delta,
                 reply,
             })
         })

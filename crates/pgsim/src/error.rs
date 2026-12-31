@@ -17,7 +17,15 @@ pub type BoxResult<T> = Result<T, BoxError>;
 /// without turbofish annotations.
 #[derive(Debug, Error)]
 #[error("{0}")]
-pub struct WorkerError(BoxError);
+pub struct WorkerError(#[source] BoxError);
+
+impl WorkerError {
+    /// Returns the wrapped error value without discarding its source chain.
+    #[must_use]
+    pub fn inner(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.0.as_ref()
+    }
+}
 
 impl From<SimError> for WorkerError {
     fn from(err: SimError) -> Self {
@@ -129,16 +137,6 @@ pub enum SimError {
     /// Core scheduler, choice, or trace error.
     #[error(transparent)]
     Core(#[from] core_error::CoreError),
-    /// Execution diverged from its forced DPOR prefix under fail-fast divergence policy.
-    ///
-    /// Runs driven via `SimBuilder` or `Scenario::replay` surface the same condition wrapped in
-    /// [`Self::Proxy`] (`CoreError::ScheduleDiverged`); use [`Self::is_schedule_diverged`] to
-    /// match uniformly across entry points.
-    #[error("schedule diverged; expected worker {expected:?}")]
-    ScheduleDiverged {
-        /// Worker expected by the forced prefix, if any.
-        expected: Option<ids::WorkerId>,
-    },
     /// PostgreSQL client error returned by `tokio-postgres` helpers.
     #[cfg(feature = "tokio-postgres")]
     #[error(transparent)]
@@ -211,18 +209,13 @@ impl SimError {
     /// `Scenario::replay`.
     #[must_use]
     pub const fn schedule_diverged_expected(&self) -> Option<ScheduleDivergence> {
-        match self {
-            Self::ScheduleDiverged { expected } => Some(ScheduleDivergence {
-                expected: *expected,
-            }),
-            _ => match self.as_core_error() {
-                Some(core_error::CoreError::ScheduleDiverged { expected }) => {
-                    Some(ScheduleDivergence {
-                        expected: *expected,
-                    })
-                }
-                _ => None,
-            },
+        match self.as_core_error() {
+            Some(core_error::CoreError::ScheduleDiverged { expected }) => {
+                Some(ScheduleDivergence {
+                    expected: *expected,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -291,7 +284,7 @@ impl From<crate::explore::ExploreError<Self>> for SimError {
     fn from(err: crate::explore::ExploreError<Self>) -> Self {
         match err {
             crate::explore::ExploreError::ScheduleDiverged { expected } => {
-                Self::ScheduleDiverged { expected }
+                Self::Core(core_error::CoreError::ScheduleDiverged { expected })
             }
             crate::explore::ExploreError::ChoiceDiverged(core_err) => Self::Core(core_err),
             crate::explore::ExploreError::Run(sim_err) => sim_err,

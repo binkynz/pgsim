@@ -1,10 +1,115 @@
 //! Focused error type for the `pgsim-proxy` Tokio I/O shell.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use pgsim_core::ids;
 use pgwire_core::cancel;
 use thiserror::Error;
+
+/// Distinguishes Control RPC request vs response NDJSON lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RpcLineKind {
+    /// Incoming client request line.
+    Request,
+    /// Outgoing server response line.
+    Response,
+}
+
+impl RpcLineKind {
+    /// Returns the human-readable line label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+
+    /// Returns the corresponding read-timeout operation kind.
+    #[must_use]
+    pub const fn read_timeout_op(self) -> RpcTimeoutOp {
+        match self {
+            Self::Request => RpcTimeoutOp::RequestRead,
+            Self::Response => RpcTimeoutOp::ResponseRead,
+        }
+    }
+}
+
+impl fmt::Display for RpcLineKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Control RPC I/O operation that exceeded the per-message deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RpcTimeoutOp {
+    /// Reading a request line on the server.
+    RequestRead,
+    /// Reading a response line on the client.
+    ResponseRead,
+    /// Writing an encoded NDJSON line.
+    Write,
+    /// Flushing the RPC socket writer.
+    Flush,
+}
+
+impl fmt::Display for RpcTimeoutOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::RequestRead => "request read",
+            Self::ResponseRead => "response read",
+            Self::Write => "write",
+            Self::Flush => "flush",
+        };
+
+        f.write_str(label)
+    }
+}
+
+/// Category of PostgreSQL lock decoded from `pg_locks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LockKind {
+    /// Relation-level lock (`locktype = 'relation'`).
+    Relation,
+    /// Advisory lock (`locktype = 'advisory'`).
+    Advisory,
+}
+
+impl fmt::Display for LockKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Relation => "relation",
+            Self::Advisory => "advisory",
+        };
+
+        f.write_str(label)
+    }
+}
+
+/// Managed listener task hosted by [`crate::runtime::ProxyRuntime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListenerKind {
+    /// PostgreSQL wire proxy listener.
+    Proxy,
+    /// NDJSON Control RPC listener.
+    Rpc,
+}
+
+impl fmt::Display for ListenerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Proxy => "proxy listener",
+            Self::Rpc => "RPC listener",
+        };
+
+        f.write_str(label)
+    }
+}
 
 /// Focused error type for Control RPC NDJSON framing, timeouts, version negotiation, and JSON
 /// codec failures.
@@ -17,16 +122,16 @@ pub enum RpcError {
     /// An NDJSON request or response line exceeded [`crate::rpc::MAX_RPC_LINE_BYTES`].
     #[error("{kind} line exceeds {limit} bytes")]
     LineTooLong {
-        /// Whether the oversized line was a `"request"` or `"response"`.
-        kind: &'static str,
+        /// Whether the oversized line was a request or response.
+        kind: RpcLineKind,
         /// Configured byte limit.
         limit: usize,
     },
     /// An NDJSON request or response line contained invalid UTF-8.
     #[error("invalid UTF-8 {kind} line: {source}")]
     InvalidUtf8 {
-        /// Whether the malformed line was a `"request"` or `"response"`.
-        kind: &'static str,
+        /// Whether the malformed line was a request or response.
+        kind: RpcLineKind,
         /// Underlying UTF-8 decoding error.
         #[source]
         source: std::string::FromUtf8Error,
@@ -34,8 +139,8 @@ pub enum RpcError {
     /// An RPC read, write, or flush operation exceeded the per-message timeout.
     #[error("control RPC {op} timed out")]
     Timeout {
-        /// Static operation label (for example `"request read"`, `"write"`, or `"flush"`).
-        op: &'static str,
+        /// Timed-out RPC I/O operation.
+        op: RpcTimeoutOp,
     },
     /// Client requested a Control RPC protocol version unsupported by this proxy.
     #[error("unsupported control RPC protocol_version {got} (expected {expected})")]
@@ -92,8 +197,8 @@ pub enum ProxyError {
     /// A listener task exited cleanly before shutdown was requested.
     #[error("{listener} exited before shutdown")]
     EarlyListenerExit {
-        /// Human-readable listener label.
-        listener: &'static str,
+        /// Listener that exited unexpectedly.
+        listener: ListenerKind,
     },
     /// Control RPC listener was requested but absent after startup.
     #[error("RPC listener missing after startup")]
@@ -142,7 +247,7 @@ pub enum ProxyError {
     #[error("unexpected PostgreSQL {kind} lock mode `{mode}`")]
     InvalidLockMode {
         /// Lock category (`relation` or `advisory`).
-        kind: &'static str,
+        kind: LockKind,
         /// Raw `pg_locks.mode` value.
         mode: String,
     },
@@ -200,7 +305,9 @@ impl ProxyError {
             Self::Core(err) => Self::Core(err.clone()),
             Self::BrokerClosed => Self::BrokerClosed,
             Self::ShutdownTimeout { timeout } => Self::ShutdownTimeout { timeout: *timeout },
-            Self::EarlyListenerExit { listener } => Self::EarlyListenerExit { listener },
+            Self::EarlyListenerExit { listener } => Self::EarlyListenerExit {
+                listener: *listener,
+            },
             Self::MissingRpcListener => Self::MissingRpcListener,
             Self::TeardownTimeout { pid, timeout } => Self::TeardownTimeout {
                 pid: *pid,
@@ -212,14 +319,14 @@ impl ProxyError {
             },
             Self::Rpc(RpcError::ClientClosed) => Self::Rpc(RpcError::ClientClosed),
             Self::Rpc(RpcError::LineTooLong { kind, limit }) => Self::Rpc(RpcError::LineTooLong {
-                kind,
+                kind: *kind,
                 limit: *limit,
             }),
             Self::Rpc(RpcError::InvalidUtf8 { kind, source }) => Self::Rpc(RpcError::InvalidUtf8 {
-                kind,
+                kind: *kind,
                 source: source.clone(),
             }),
-            Self::Rpc(RpcError::Timeout { op }) => Self::Rpc(RpcError::Timeout { op }),
+            Self::Rpc(RpcError::Timeout { op }) => Self::Rpc(RpcError::Timeout { op: *op }),
             Self::Rpc(RpcError::UnsupportedVersion { got, expected }) => {
                 Self::Rpc(RpcError::UnsupportedVersion {
                     got: *got,
@@ -232,7 +339,7 @@ impl ProxyError {
             },
             Self::InvalidLockRow { detail } => Self::InvalidLockRow { detail },
             Self::InvalidLockMode { kind, mode } => Self::InvalidLockMode {
-                kind,
+                kind: *kind,
                 mode: mode.clone(),
             },
             Self::SessionClosed { detail } => Self::SessionClosed { detail },

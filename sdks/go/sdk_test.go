@@ -223,6 +223,7 @@ type typedMockRequest struct {
 	Worker          *WorkerID `json:"worker,omitempty"`
 	Label           *string   `json:"label,omitempty"`
 	DomainLen       *int      `json:"domain_len,omitempty"`
+	DeltaUs         *uint64   `json:"delta_us,omitempty"`
 	Raw             []byte    `json:"-"`
 }
 
@@ -4392,6 +4393,377 @@ func TestAttributionModeArgsAndValidation(t *testing.T) {
 
 				if _, err := b.build(AttributionMode("bogus")); err == nil {
 					t.Errorf("expected error for invalid attribution mode")
+				}
+			})
+		}
+	})
+}
+
+func TestVirtualClockConstantsAndWorkerSQL(t *testing.T) {
+	if MinSimTimestampMicros != 0 {
+		t.Fatalf("MinSimTimestampMicros = %d, want 0", MinSimTimestampMicros)
+	}
+	if MaxSimTimestampMicros != 253_402_300_799_999_999 {
+		t.Fatalf("MaxSimTimestampMicros = %d, want 253402300799999999", MaxSimTimestampMicros)
+	}
+	const wantSQL = `SET search_path = pgsim_clock, "$user", public, pg_catalog;`
+	if VirtualClockSearchPathSQL != wantSQL {
+		t.Fatalf("VirtualClockSearchPathSQL = %q, want %q", VirtualClockSearchPathSQL, wantSQL)
+	}
+	w := NewWorker(WorkerID(7), nil, HostPort{})
+	if got := w.VirtualClockSearchPathSQL(); got != wantSQL {
+		t.Fatalf("worker.VirtualClockSearchPathSQL() = %q, want %q", got, wantSQL)
+	}
+}
+
+func TestVirtualClockRPCFramingAndDecoding(t *testing.T) {
+	t.Run("rpc_and_worker_roundtrip", func(t *testing.T) {
+		var clockUs atomic.Int64
+		clockUs.Store(1_700_000_000_000_000)
+
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			switch req.Op {
+			case "clock_now":
+				return map[string]any{"status": "clock", "now_us": clockUs.Load()}
+			case "advance_clock":
+				next := clockUs.Add(int64(*req.DeltaUs))
+				return map[string]any{"status": "clock", "now_us": next}
+			default:
+				return map[string]any{"status": "ok"}
+			}
+		})
+		defer srv.close()
+
+		ctx := context.Background()
+		rpc, err := DialControlRPC(ctx, srv.addr())
+		if err != nil {
+			t.Fatalf("DialControlRPC: %v", err)
+		}
+		defer rpc.Close()
+
+		now, err := rpc.ClockNow(ctx)
+		if err != nil || now != 1_700_000_000_000_000 {
+			t.Fatalf("rpc.ClockNow() = (%d, %v), want (1700000000000000, nil)", now, err)
+		}
+
+		// Delta 0 and omitted worker.
+		now, err = rpc.AdvanceClock(ctx, 0)
+		if err != nil || now != 1_700_000_000_000_000 {
+			t.Fatalf("rpc.AdvanceClock(0) = (%d, %v)", now, err)
+		}
+
+		// Positive delta via RPC client (worker omitted).
+		now, err = rpc.AdvanceClock(ctx, 250)
+		if err != nil || now != 1_700_000_000_000_250 {
+			t.Fatalf("rpc.AdvanceClock(250) = (%d, %v)", now, err)
+		}
+
+		// Via Worker (worker=0 must still be serialized on the wire).
+		w0 := NewWorker(WorkerID(0), rpc, HostPort{})
+		now, err = w0.ClockNow(ctx)
+		if err != nil || now != 1_700_000_000_000_250 {
+			t.Fatalf("w0.ClockNow() = (%d, %v)", now, err)
+		}
+		now, err = w0.AdvanceClock(ctx, 750)
+		if err != nil || now != 1_700_000_000_001_000 {
+			t.Fatalf("w0.AdvanceClock(750) = (%d, %v)", now, err)
+		}
+
+		// Via Worker (worker=5).
+		w5 := NewWorker(WorkerID(5), rpc, HostPort{})
+		now, err = w5.AdvanceClock(ctx, 500)
+		if err != nil || now != 1_700_000_000_001_500 {
+			t.Fatalf("w5.AdvanceClock(500) = (%d, %v)", now, err)
+		}
+
+		rawReqs := srv.rawRequests()
+		wantReqs := []string{
+			`{"op":"clock_now"}`,
+			`{"op":"advance_clock","delta_us":0}`,
+			`{"op":"advance_clock","delta_us":250}`,
+			`{"op":"clock_now"}`,
+			`{"op":"advance_clock","worker":0,"delta_us":750}`,
+			`{"op":"advance_clock","worker":5,"delta_us":500}`,
+		}
+		if len(rawReqs) != len(wantReqs) {
+			t.Fatalf("got %d requests, want %d", len(rawReqs), len(wantReqs))
+		}
+		for i, want := range wantReqs {
+			var gotObj, wantObj map[string]any
+			if err := json.Unmarshal(rawReqs[i], &gotObj); err != nil {
+				t.Fatalf("unmarshal got[%d]: %v", i, err)
+			}
+			if err := json.Unmarshal([]byte(want), &wantObj); err != nil {
+				t.Fatalf("unmarshal want[%d]: %v", i, err)
+			}
+			if !reflect.DeepEqual(gotObj, wantObj) {
+				t.Errorf("request[%d] = %s, want %s", i, rawReqs[i], want)
+			}
+		}
+	})
+
+	t.Run("boundary_and_max_uint64_delta", func(t *testing.T) {
+		var seenDelta atomic.Uint64
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			switch req.Op {
+			case "clock_now":
+				return map[string]any{"status": "clock", "now_us": MinSimTimestampMicros}
+			case "advance_clock":
+				seenDelta.Store(*req.DeltaUs)
+				return map[string]any{"status": "clock", "now_us": MaxSimTimestampMicros}
+			default:
+				return map[string]any{"status": "ok"}
+			}
+		})
+		defer srv.close()
+
+		ctx := context.Background()
+		rpc, err := DialControlRPC(ctx, srv.addr())
+		if err != nil {
+			t.Fatalf("DialControlRPC: %v", err)
+		}
+		defer rpc.Close()
+
+		gotMin, err := rpc.ClockNow(ctx)
+		if err != nil || gotMin != MinSimTimestampMicros {
+			t.Fatalf("ClockNow() min = (%d, %v)", gotMin, err)
+		}
+		gotMax, err := rpc.AdvanceClock(ctx, math.MaxUint64)
+		if err != nil || gotMax != MaxSimTimestampMicros {
+			t.Fatalf("AdvanceClock(MaxUint64) = (%d, %v)", gotMax, err)
+		}
+		if seenDelta.Load() != math.MaxUint64 {
+			t.Fatalf("server saw delta_us=%d, want %d", seenDelta.Load(), uint64(math.MaxUint64))
+		}
+	})
+
+	t.Run("parse_clock_response_strict_validation", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			raw  string
+		}{
+			{"missing_now_us", `{"status":"clock"}`},
+			{"null_now_us", `{"status":"clock","now_us":null}`},
+			{"string_now_us", `{"status":"clock","now_us":"123"}`},
+			{"float_now_us", `{"status":"clock","now_us":123.0}`},
+			{"fractional_now_us", `{"status":"clock","now_us":123.5}`},
+			{"bool_now_us", `{"status":"clock","now_us":true}`},
+			{"negative_now_us", `{"status":"clock","now_us":-1}`},
+			{"above_max_now_us", fmt.Sprintf(`{"status":"clock","now_us":%d}`, MaxSimTimestampMicros+1)},
+			{"overflow_int64", `{"status":"clock","now_us":9223372036854775808}`},
+			{"extra_field", `{"status":"clock","now_us":0,"extra":1}`},
+		}
+		for _, tc := range badCases {
+			_, poison, err := parseRPCResponse("clock_now", []byte(tc.raw))
+			if err == nil {
+				t.Errorf("%s: expected error for %s", tc.name, tc.raw)
+			}
+			if !poison {
+				t.Errorf("%s: expected poison=true for %s", tc.name, tc.raw)
+			}
+		}
+
+		for _, valid := range []int64{MinSimTimestampMicros, 1_700_000_000_000_000, MaxSimTimestampMicros} {
+			raw := fmt.Sprintf(`{"status":"clock","now_us":%d}`, valid)
+			resp, poison, err := parseRPCResponse("clock_now", []byte(raw))
+			if err != nil || poison {
+				t.Errorf("valid now_us=%d: got (poison=%v, err=%v)", valid, poison, err)
+				continue
+			}
+			clk, ok := resp.(clockRPCResponse)
+			if !ok || clk.nowUs != valid {
+				t.Errorf("valid now_us=%d: got %#v", valid, resp)
+			}
+		}
+	})
+
+	t.Run("unexpected_status_and_server_error", func(t *testing.T) {
+		srv := startMockRPCServer(t, func(req typedMockRequest) any {
+			switch req.Op {
+			case "clock_now":
+				return map[string]any{"status": "error", "message": "virtual clock disabled"}
+			case "advance_clock":
+				return map[string]any{"status": "ok"}
+			default:
+				return map[string]any{"status": "ok"}
+			}
+		})
+		defer srv.close()
+
+		ctx := context.Background()
+		rpc, err := DialControlRPC(ctx, srv.addr())
+		if err != nil {
+			t.Fatalf("DialControlRPC: %v", err)
+		}
+		defer rpc.Close()
+
+		_, err = rpc.ClockNow(ctx)
+		var rpcErr *ControlRPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Op != "clock_now" || rpcErr.Status != "error" || !strings.Contains(rpcErr.Message, "virtual clock disabled") {
+			t.Fatalf("ClockNow server error = %v", err)
+		}
+
+		// Connection must remain healthy after a server-level error response.
+		_, err = rpc.AdvanceClock(ctx, 10)
+		if !errors.As(err, &rpcErr) || rpcErr.Op != "advance_clock" || rpcErr.Status != "ok" {
+			t.Fatalf("AdvanceClock unexpected status err = %v", err)
+		}
+	})
+}
+
+func TestVirtualClockSidecarAndRunnerArgs(t *testing.T) {
+	const upstream = "postgres://postgres@127.0.0.1:5432/db"
+	const tracePath = "/tmp/fail.trace"
+	cmd := []string{"app"}
+
+	recordArgs := func(t *testing.T, launch func(argsFile string) error) []string {
+		t.Helper()
+		argsFile := filepath.Join(t.TempDir(), "args.json")
+		if err := launch(argsFile); err == nil {
+			t.Fatal("expected recorder failure")
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argsFile: %v", err)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal args: %v", err)
+		}
+		return got
+	}
+
+	assertFlag := func(t *testing.T, args []string, flag, want string) {
+		t.Helper()
+		idx := slices.Index(args, flag)
+		if idx == -1 || idx+1 >= len(args) || args[idx+1] != want {
+			t.Errorf("args missing %s %s: %v", flag, want, args)
+			return
+		}
+		if sep := slices.Index(args, "--"); sep != -1 && idx >= sep {
+			t.Errorf("%s must precede \"--\" separator: %v", flag, args)
+		}
+	}
+
+	t.Run("sidecar_args_and_validation", func(t *testing.T) {
+		ctx := context.Background()
+		exe := testExecutable(t)
+
+		proxyArgs := recordArgs(t, func(argsFile string) error {
+			_, err := StartSidecar(
+				ctx,
+				upstream,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithClockInitialUs(0),
+				WithClockStepUs(0),
+			)
+			return err
+		})
+		assertFlag(t, proxyArgs, "--clock-initial-us", "0")
+		assertFlag(t, proxyArgs, "--clock-step-us", "0")
+
+		replayArgs := recordArgs(t, func(argsFile string) error {
+			_, err := ReplaySidecar(
+				ctx,
+				upstream,
+				tracePath,
+				WithBinary(exe),
+				WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
+				WithClockInitialUs(MaxSimTimestampMicros),
+				WithClockStepUs(math.MaxUint64),
+			)
+			return err
+		})
+		assertFlag(t, replayArgs, "--clock-initial-us", "253402300799999999")
+		assertFlag(t, replayArgs, "--clock-step-us", "18446744073709551615")
+
+		defaultArgs := buildSidecarArgs(defaultCommonSidecarConfig(mustParseEndpoint(t, upstream)), &proxyModeConfig{})
+		if slices.Contains(defaultArgs, "--clock-initial-us") || slices.Contains(defaultArgs, "--clock-step-us") {
+			t.Errorf("default sidecar args should omit clock flags: %v", defaultArgs)
+		}
+
+		for _, bad := range []int64{-1, MaxSimTimestampMicros + 1} {
+			if _, err := StartSidecar(ctx, upstream, WithClockInitialUs(bad)); err == nil {
+				t.Errorf("StartSidecar accepted invalid WithClockInitialUs(%d)", bad)
+			}
+			if _, err := ReplaySidecar(ctx, upstream, tracePath, WithClockInitialUs(bad)); err == nil {
+				t.Errorf("ReplaySidecar accepted invalid WithClockInitialUs(%d)", bad)
+			}
+		}
+	})
+
+	t.Run("runner_args_and_validation", func(t *testing.T) {
+		builders := []struct {
+			name  string
+			build func(initialUs *int64, stepUs *uint64) ([]string, error)
+		}{
+			{
+				name: "explore",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildExploreArgs(cmd, ExploreOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+			{
+				name: "sweep",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildSweepArgs(cmd, SweepOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+			{
+				name: "fuzz",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildFuzzArgs(cmd, FuzzOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+			{
+				name: "shrink",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildShrinkArgs(tracePath, cmd, ShrinkOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+			{
+				name: "replay",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildReplayArgs(tracePath, cmd, ReplayOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+			{
+				name: "verify",
+				build: func(initialUs *int64, stepUs *uint64) ([]string, error) {
+					return buildVerifyArgs("./traces", cmd, VerifyOptions{Upstream: upstream, ClockInitialUs: initialUs, ClockStepUs: stepUs})
+				},
+			},
+		}
+
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				unsetArgs, err := b.build(nil, nil)
+				if err != nil {
+					t.Fatalf("unexpected error for unset clock options: %v", err)
+				}
+				if slices.Contains(unsetArgs, "--clock-initial-us") || slices.Contains(unsetArgs, "--clock-step-us") {
+					t.Errorf("expected clock flags omitted when nil, got %v", unsetArgs)
+				}
+
+				zeroArgs, err := b.build(Ptr(int64(0)), Ptr(uint64(0)))
+				if err != nil {
+					t.Fatalf("unexpected error for zero clock options: %v", err)
+				}
+				assertFlag(t, zeroArgs, "--clock-initial-us", "0")
+				assertFlag(t, zeroArgs, "--clock-step-us", "0")
+
+				maxArgs, err := b.build(Ptr(MaxSimTimestampMicros), Ptr(uint64(math.MaxUint64)))
+				if err != nil {
+					t.Fatalf("unexpected error for max clock options: %v", err)
+				}
+				assertFlag(t, maxArgs, "--clock-initial-us", "253402300799999999")
+				assertFlag(t, maxArgs, "--clock-step-us", "18446744073709551615")
+
+				for _, bad := range []int64{-1, MaxSimTimestampMicros + 1} {
+					if _, err := b.build(Ptr(bad), nil); err == nil {
+						t.Errorf("expected error for invalid ClockInitialUs(%d)", bad)
+					}
 				}
 			})
 		}

@@ -1,15 +1,20 @@
 import { ControlRpcError, ParseError } from "./errors.ts";
 import {
   CANONICAL_DECIMAL_KEY,
+  extractTopLevelJsonValueToken,
   hasOnlyKeys,
   isNonNegativeSafeInteger,
   isPlainObject,
   isU32Integer,
 } from "./json.ts";
 import {
+  MAX_SIM_TIMESTAMP_MICROS,
   MAX_WORKER_ID,
+  MIN_SIM_TIMESTAMP_MICROS,
   parseCheckpointLabel,
   parseChoiceDomain,
+  parseClockDelta,
+  parseSimTimestamp,
   parseStepIndex,
   parseWorkerId,
 } from "./types.ts";
@@ -48,6 +53,12 @@ export type RpcRequest =
   | { readonly op: "done"; readonly worker: WorkerId }
   | { readonly op: "choose"; readonly worker: WorkerId; readonly domain_len: ChoiceDomain }
   | { readonly op: "status" }
+  | { readonly op: "clock_now" }
+  | {
+      readonly op: "advance_clock";
+      readonly worker?: WorkerId | null;
+      readonly delta_us: number | bigint;
+    }
   | { readonly op: "shutdown" };
 
 export interface OkResponse {
@@ -72,6 +83,11 @@ export interface StatusResponse {
   readonly step: StepIndex;
 }
 
+export interface ClockResponse {
+  readonly status: "clock";
+  readonly nowUs: bigint;
+}
+
 export interface ErrorResponse {
   readonly status: "error";
   readonly message: string;
@@ -82,18 +98,21 @@ export type RpcResponse =
   | HelloResponse
   | ChoiceResponse
   | StatusResponse
+  | ClockResponse
   | ErrorResponse;
 
 const OK_RESPONSE_KEYS = new Set(["status"]);
 const HELLO_RESPONSE_KEYS = new Set(["status", "protocol_version", "pgsim_version", "capabilities"]);
 const CHOICE_RESPONSE_KEYS = new Set(["status", "value"]);
 const STATUS_RESPONSE_KEYS = new Set(["status", "workers", "step"]);
+const CLOCK_RESPONSE_KEYS = new Set(["status", "now_us"]);
 const ERROR_RESPONSE_KEYS = new Set(["status", "message"]);
 
 const HELLO_REQUEST_KEYS = new Set(["op", "protocol_version", "sdk", "sdk_version"]);
 const WORKER_REQUEST_KEYS = new Set(["op", "worker"]);
 const CHECKPOINT_REQUEST_KEYS = new Set(["op", "worker", "label"]);
 const CHOOSE_REQUEST_KEYS = new Set(["op", "worker", "domain_len"]);
+const ADVANCE_CLOCK_REQUEST_KEYS = new Set(["op", "worker", "delta_us"]);
 const SIMPLE_REQUEST_KEYS = new Set(["op"]);
 
 function isWorkerState(value: unknown): value is WorkerState {
@@ -208,9 +227,27 @@ export function parseRpcRequest(raw: unknown): RpcRequest {
       };
     }
     case "status":
+    case "clock_now":
     case "shutdown": {
       assertNoUnknownRequestKey(raw, SIMPLE_REQUEST_KEYS, op);
       return { op };
+    }
+    case "advance_clock": {
+      assertNoUnknownRequestKey(raw, ADVANCE_CLOCK_REQUEST_KEYS, op);
+      const worker = raw.worker;
+      if (worker !== undefined && worker !== null && typeof worker !== "number") {
+        throw new ParseError("'advance_clock' worker must be a u32 integer or null", "worker");
+      }
+      const deltaUs = parseClockDelta(raw.delta_us, "delta_us");
+      const req: {
+        op: "advance_clock";
+        worker?: WorkerId | null;
+        delta_us: bigint;
+      } = { op: "advance_clock", delta_us: deltaUs };
+      if (worker !== undefined) {
+        req.worker = worker === null ? null : parseWorkerId(worker);
+      }
+      return req;
     }
     default:
       throw new ParseError(`unknown control RPC op '${op}'`, "op");
@@ -276,9 +313,19 @@ export function encodeRpcRequestLine(req: RpcRequest): string {
       break;
     }
     case "status":
+    case "clock_now":
     case "shutdown": {
       payload = { op: req.op };
       break;
+    }
+    case "advance_clock": {
+      const deltaUs = parseClockDelta(req.delta_us, "delta_us");
+      const parts: string[] = ['"op":"advance_clock"'];
+      if (req.worker !== undefined && req.worker !== null) {
+        parts.push(`"worker":${parseWorkerId(req.worker)}`);
+      }
+      parts.push(`"delta_us":${deltaUs.toString(10)}`);
+      return `{${parts.join(",")}}\n`;
     }
     default: {
       const unknownOp = (req as { readonly op?: unknown }).op;
@@ -414,6 +461,33 @@ export function parseRpcResponse(rawJsonLine: string): RpcResponse {
       }
 
       return { status: "status", workers, step };
+    }
+    case "clock": {
+      assertNoUnknownResponseKey(decoded, CLOCK_RESPONSE_KEYS, "clock");
+      if (typeof decoded.now_us !== "number") {
+        throw new ControlRpcError(
+          "invalid now_us in clock response: expected integer",
+          "INVALID_RESPONSE",
+        );
+      }
+      const rawNowUs = extractTopLevelJsonValueToken(rawJsonLine, "now_us");
+      if (rawNowUs === null || !CANONICAL_DECIMAL_KEY.test(rawNowUs)) {
+        throw new ControlRpcError(
+          `invalid now_us in clock response: expected canonical non-negative integer in ${MIN_SIM_TIMESTAMP_MICROS}..=${MAX_SIM_TIMESTAMP_MICROS}`,
+          "INVALID_RESPONSE",
+        );
+      }
+      let nowUs: bigint;
+      try {
+        nowUs = parseSimTimestamp(BigInt(rawNowUs), "now_us");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new ControlRpcError(
+          `invalid now_us in clock response: ${msg}`,
+          "INVALID_RESPONSE",
+        );
+      }
+      return { status: "clock", nowUs };
     }
     case "error": {
       assertNoUnknownResponseKey(decoded, ERROR_RESPONSE_KEYS, "error");

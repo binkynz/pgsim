@@ -37,7 +37,12 @@ from .runner import (
     verify,
 )
 from .sidecar import AsyncProxySidecar, ProxySidecar
-from .types import AttributionMode
+from .types import (
+    AttributionMode,
+    MAX_SIM_TIMESTAMP_MICROS,
+    MIN_SIM_TIMESTAMP_MICROS,
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+)
 from .worker import AsyncWorker, Worker
 
 __all__ = [
@@ -54,6 +59,8 @@ __all__ = [
     "ExploreResult",
     "FuzzResult",
     "Harness",
+    "MAX_SIM_TIMESTAMP_MICROS",
+    "MIN_SIM_TIMESTAMP_MICROS",
     "NextCommands",
     "PgsimError",
     "PreemptionPoint",
@@ -69,6 +76,7 @@ __all__ = [
     "SidecarStateError",
     "SweepResult",
     "TriggeredFault",
+    "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "VerifyEntryResult",
     "VerifyResult",
     "VerifyTraceStatus",

@@ -131,27 +131,29 @@ fn verify_advisory_lock_conflict_symmetry_and_canonical_footprint() {
     let m2_idx: u8 = kani::any();
     kani::assume(m1_idx < 8 && m2_idx < 8);
 
-    let m1 = mode_from_index(m1_idx);
-    let m2 = mode_from_index(m2_idx);
+    let m1 = if m1_idx % 2 == 0 {
+        dependence::AdvisoryLockMode::Share
+    } else {
+        dependence::AdvisoryLockMode::Exclusive
+    };
+    let m2 = if m2_idx % 2 == 0 {
+        dependence::AdvisoryLockMode::Share
+    } else {
+        dependence::AdvisoryLockMode::Exclusive
+    };
 
     // Mode-level conflict symmetry and Share+Share commutativity.
-    assert_eq!(m1.advisory_conflicts(m2), m2.advisory_conflicts(m1));
-    if matches!(m1, dependence::PgLockMode::Share) && matches!(m2, dependence::PgLockMode::Share) {
-        assert!(!m1.advisory_conflicts(m2));
+    assert_eq!(m1.conflicts(m2), m2.conflicts(m1));
+    if matches!(m1, dependence::AdvisoryLockMode::Share)
+        && matches!(m2, dependence::AdvisoryLockMode::Share)
+    {
+        assert!(!m1.conflicts(m2));
     } else {
-        assert!(m1.advisory_conflicts(m2));
+        assert!(m1.conflicts(m2));
     }
 
-    let k1 = dependence::AdvisoryLockKey {
-        classid: c1,
-        objid: o1,
-        objsubid: s1,
-    };
-    let k2 = dependence::AdvisoryLockKey {
-        classid: c2,
-        objid: o2,
-        objsubid: s2,
-    };
+    let k1 = dependence::AdvisoryLockKey::from_pg_locks(c1, o1, s1).unwrap();
+    let k2 = dependence::AdvisoryLockKey::from_pg_locks(c2, o2, s2).unwrap();
 
     let rel_lock = dependence::RelationLock {
         relation: dependence::RelationOid(0),
@@ -175,7 +177,7 @@ fn verify_advisory_lock_conflict_symmetry_and_canonical_footprint() {
     assert_eq!(a.conflicts_with(&b), b.conflicts_with(&a));
 
     if k1 == k2 {
-        assert_eq!(a.conflicts_with(&b), m1.advisory_conflicts(m2));
+        assert_eq!(a.conflicts_with(&b), m1.conflicts(m2));
     } else {
         assert!(!a.conflicts_with(&b));
     }

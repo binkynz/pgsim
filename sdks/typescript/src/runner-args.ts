@@ -12,6 +12,7 @@ import type {
 import {
   MAX_WORKER_ID,
   parseAttributionMode,
+  parseClockDelta,
   parseExploreDivergence,
   parseExtraArgs,
   parseFaultKind,
@@ -20,6 +21,7 @@ import {
   parseNonEmptyPath,
   parseReplayDivergence,
   parseSamplingStrategy,
+  parseSimTimestamp,
   parseSiteKind,
   parseSqlFingerprintCli,
   parseWorkerIdCli,
@@ -53,6 +55,12 @@ function parseBaseOptions(options: BaseRunnerOptions): string | undefined {
   }
   if (options.attribution !== undefined) {
     parseAttributionMode(options.attribution);
+  }
+  if (options.clockInitialUs !== undefined) {
+    parseSimTimestamp(options.clockInitialUs, "clockInitialUs");
+  }
+  if (options.clockStepUs !== undefined) {
+    parseClockDelta(options.clockStepUs, "clockStepUs");
   }
   if (options.extraArgs !== undefined) {
     parseExtraArgs(options.extraArgs, "extraArgs");
@@ -90,6 +98,15 @@ function appendBaseArgs(
   }
   if (options.attribution !== undefined) {
     args.push("--attribution", options.attribution);
+  }
+  if (options.clockInitialUs !== undefined) {
+    args.push(
+      "--clock-initial-us",
+      parseSimTimestamp(options.clockInitialUs, "clockInitialUs").toString(10),
+    );
+  }
+  if (options.clockStepUs !== undefined) {
+    args.push("--clock-step-us", parseClockDelta(options.clockStepUs, "clockStepUs").toString(10));
   }
 }
 

@@ -11,7 +11,7 @@ use std::{
 };
 
 use pgsim::{
-    core::{choice, fault, ids, policy},
+    core::{choice, clock, fault, ids, policy},
     sim, sweep,
 };
 use pgsim_proxy::{config as proxy_config, error as proxy_error, runtime};
@@ -143,6 +143,26 @@ pub(crate) struct HarnessRunSpec<P, F> {
     pub(crate) choice_oracle: Option<Box<dyn choice::ChoiceOracle + Send>>,
     /// Lock observation mode controlling whether `pg_locks` relation locks are queried.
     pub(crate) lock_observation: proxy_config::LockObservationMode,
+    /// Virtual SQL clock policy applied to this run.
+    pub(crate) clock: clock::ClockPolicy,
+}
+
+/// Races `fut` against [`TerminationMonitor::wait`], returning [`error::CliError::Interrupted`]
+/// when a termination signal arrives first.
+pub(crate) async fn race_termination<F, T>(
+    termination: &TerminationMonitor,
+    fut: F,
+) -> Result<T, error::CliError>
+where
+    F: std::future::Future<Output = Result<T, error::CliError>>,
+{
+    tokio::select! {
+        biased;
+        (sig, _count) = termination.wait() => {
+            Err(error::CliError::Interrupted { signal: sig })
+        }
+        res = fut => res,
+    }
 }
 
 /// Evaluates an external harness child snapshot into a [`sweep::InvariantStatus`].
@@ -212,6 +232,7 @@ pub(crate) struct ExternalHarness {
     upstream: proxy_config::UpstreamEndpoint,
     reset_sql: Option<String>,
     attribution: proxy_config::AttributionMode,
+    clock: clock::ClockPolicy,
     next_run_index: Arc<AtomicUsize>,
     termination: Arc<TerminationMonitor>,
 }
@@ -224,6 +245,7 @@ impl ExternalHarness {
             upstream,
             reset_sql: None,
             attribution: proxy_config::AttributionMode::Explicit,
+            clock: clock::ClockPolicy::WallClock,
             next_run_index: Arc::new(AtomicUsize::new(0)),
             termination: Arc::new(TerminationMonitor::spawn()),
         }
@@ -239,6 +261,17 @@ impl ExternalHarness {
     pub(crate) const fn with_attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
         self.attribution = mode;
         self
+    }
+
+    /// Sets the default virtual SQL clock policy passed to each fresh proxy instance.
+    pub(crate) const fn with_clock(mut self, policy: clock::ClockPolicy) -> Self {
+        self.clock = policy;
+        self
+    }
+
+    /// Returns the default virtual SQL clock policy configured for this harness.
+    pub(crate) const fn clock(&self) -> clock::ClockPolicy {
+        self.clock
     }
 
     /// Returns and advances the monotonic zero-based run index for this harness instance.
@@ -272,13 +305,11 @@ impl ExternalHarness {
 
         self.check_interrupted()?;
 
-        tokio::select! {
-            biased;
-            (sig, _count) = self.termination.wait() => {
-                Err(error::CliError::Interrupted { signal: sig })
-            }
-            res = server::run_setup_sql(&self.upstream, Some(sql)) => res,
-        }
+        race_termination(
+            &self.termination,
+            server::run_setup_sql(&self.upstream, Some(sql)),
+        )
+        .await
     }
 
     /// Starts a fresh `ProxyRuntime`, executes the child, shuts down the runtime, and returns the
@@ -317,6 +348,7 @@ impl ExternalHarness {
             reset_sql: self.reset_sql.clone(),
             lock_observation: spec.lock_observation,
             attribution: self.attribution,
+            clock: spec.clock,
         };
         let (mut running, rpc_addr) = self
             .start_runtime_or_interrupt(
@@ -406,7 +438,7 @@ impl ExternalHarness {
             (Err(err), _) => Err(error::CliError::Proxy(err)),
             (Ok(_), None) => Err(error::CliError::Proxy(
                 proxy_error::ProxyError::EarlyListenerExit {
-                    listener: "proxy runtime while external harness child was still running",
+                    listener: proxy_error::ListenerKind::Proxy,
                 },
             )),
         };
@@ -425,18 +457,11 @@ impl ExternalHarness {
         P: policy::Policy + Send + 'static,
         F: fault::FaultInjector + Send + 'static,
     {
-        tokio::select! {
-            biased;
-            (sig, _count) = self.termination.wait() => {
-                Err(error::CliError::Interrupted { signal: sig })
-            }
-            res = server::start_proxy_runtime(
-                start_spec,
-                sched_policy,
-                fault_injector,
-                choice_oracle,
-            ) => res,
-        }
+        race_termination(
+            &self.termination,
+            server::start_proxy_runtime(start_spec, sched_policy, fault_injector, choice_oracle),
+        )
+        .await
     }
 
     fn spawn_child(

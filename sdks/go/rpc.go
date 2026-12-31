@@ -99,6 +99,12 @@ type opOnlyRequest struct {
 	Op string `json:"op"`
 }
 
+type advanceClockRequest struct {
+	Op      string    `json:"op"`
+	Worker  *WorkerID `json:"worker,omitempty"`
+	DeltaUs uint64    `json:"delta_us"`
+}
+
 // rpcResponse is a sealed union of validated Control RPC response variants.
 type rpcResponse interface {
 	isRPCResponse()
@@ -133,6 +139,13 @@ type statusRPCResponse struct {
 
 func (statusRPCResponse) isRPCResponse()     {}
 func (statusRPCResponse) statusName() string { return "status" }
+
+type clockRPCResponse struct {
+	nowUs int64
+}
+
+func (clockRPCResponse) isRPCResponse()     {}
+func (clockRPCResponse) statusName() string { return "clock" }
 
 type errorRPCResponse struct {
 	message string
@@ -233,6 +246,12 @@ func parseRPCResponse(op string, trimmed []byte) (rpcResponse, bool, error) {
 			return nil, true, newRPCError(op, "", err.Error(), err)
 		}
 		return parseStatusRPCResponse(op, status, fields)
+
+	case "clock":
+		if err := validateAllowedMapKeys(fields, clockResponseKeys, "clock response"); err != nil {
+			return nil, true, newRPCError(op, "", err.Error(), err)
+		}
+		return parseClockRPCResponse(op, status, fields)
 
 	case "error":
 		if err := validateAllowedMapKeys(fields, errorResponseKeys, "error response"); err != nil {
@@ -357,6 +376,26 @@ func parseStatusRPCResponse(op, status string, fields map[string]json.RawMessage
 	}, false, nil
 }
 
+func parseClockRPCResponse(op, status string, fields map[string]json.RawMessage) (rpcResponse, bool, error) {
+	rawNow, ok := fields["now_us"]
+	if !ok || isJSONNull(rawNow) {
+		return nil, true, newRPCError(op, status, "missing now_us in clock response", nil)
+	}
+	var nowUs int64
+	if err := json.Unmarshal(rawNow, &nowUs); err != nil {
+		return nil, true, newRPCError(op, "", fmt.Sprintf("decode clock response now_us: %v", err), err)
+	}
+	if nowUs < MinSimTimestampMicros || nowUs > MaxSimTimestampMicros {
+		return nil, true, newRPCError(
+			op,
+			status,
+			fmt.Sprintf("clock response now_us %d out of range [%d, %d]", nowUs, MinSimTimestampMicros, MaxSimTimestampMicros),
+			nil,
+		)
+	}
+	return clockRPCResponse{nowUs: nowUs}, false, nil
+}
+
 func isCanonicalDecimalKey(k string) bool {
 	if k == "0" {
 		return true
@@ -377,6 +416,7 @@ var (
 	helloResponseKeys  = map[string]struct{}{"status": {}, "protocol_version": {}, "pgsim_version": {}, "capabilities": {}}
 	choiceResponseKeys = map[string]struct{}{"status": {}, "value": {}}
 	statusResponseKeys = map[string]struct{}{"status": {}, "workers": {}, "step": {}}
+	clockResponseKeys  = map[string]struct{}{"status": {}, "now_us": {}}
 	errorResponseKeys  = map[string]struct{}{"status": {}, "message": {}}
 )
 
@@ -767,6 +807,51 @@ func (c *ControlRPCClient) Status(ctx context.Context) (StatusResponse, error) {
 		Workers: st.workers,
 		Step:    st.step,
 	}, nil
+}
+
+// ClockNow queries the current virtual clock timestamp in microseconds since the Unix epoch.
+func (c *ControlRPCClient) ClockNow(ctx context.Context) (int64, error) {
+	resp, err := c.send(ctx, "clock_now", opOnlyRequest{Op: "clock_now"})
+	if err != nil {
+		return 0, err
+	}
+	clk, ok := resp.(clockRPCResponse)
+	if !ok {
+		return 0, newRPCError(
+			"clock_now",
+			resp.statusName(),
+			fmt.Sprintf("expected 'clock' response, got %q", resp.statusName()),
+			nil,
+		)
+	}
+	return clk.nowUs, nil
+}
+
+// AdvanceClock advances the virtual clock by deltaUs microseconds and returns the updated
+// timestamp in microseconds since the Unix epoch.
+func (c *ControlRPCClient) AdvanceClock(ctx context.Context, deltaUs uint64) (int64, error) {
+	return c.advanceClock(ctx, nil, deltaUs)
+}
+
+func (c *ControlRPCClient) advanceClock(ctx context.Context, worker *WorkerID, deltaUs uint64) (int64, error) {
+	resp, err := c.send(ctx, "advance_clock", advanceClockRequest{
+		Op:      "advance_clock",
+		Worker:  worker,
+		DeltaUs: deltaUs,
+	})
+	if err != nil {
+		return 0, err
+	}
+	clk, ok := resp.(clockRPCResponse)
+	if !ok {
+		return 0, newRPCError(
+			"advance_clock",
+			resp.statusName(),
+			fmt.Sprintf("expected 'clock' response, got %q", resp.statusName()),
+			nil,
+		)
+	}
+	return clk.nowUs, nil
 }
 
 // Shutdown requests graceful proxy and Control RPC server shutdown.

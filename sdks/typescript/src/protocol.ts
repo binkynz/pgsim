@@ -9,6 +9,7 @@ export {
 } from "./rpc-protocol.ts";
 export type {
   ChoiceResponse,
+  ClockResponse,
   ErrorResponse,
   HelloResponse,
   OkResponse,

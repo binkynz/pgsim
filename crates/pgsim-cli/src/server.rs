@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pgsim::core::{choice, coordinator, fault, ids, observer, policy};
+use pgsim::core::{choice, clock, coordinator, fault, ids, observer, policy};
 use pgsim_proxy::{
     config as proxy_config, error as proxy_error,
     pg_control::{self, ControlBackend as _},
@@ -38,6 +38,8 @@ pub(crate) struct RuntimeStartSpec {
     pub(crate) lock_observation: proxy_config::LockObservationMode,
     /// Connection-to-worker attribution mode.
     pub(crate) attribution: proxy_config::AttributionMode,
+    /// Virtual SQL clock policy.
+    pub(crate) clock: clock::ClockPolicy,
 }
 
 /// Starts a [`runtime::ProxyRuntime`] with Control RPC enabled and verifies its RPC bind address.
@@ -54,6 +56,7 @@ where
     let mut proxy_cfg = proxy_config::ProxyConfig::new(spec.listen, spec.upstream.clone());
     proxy_cfg.lock_observation = spec.lock_observation;
     proxy_cfg.attribution = spec.attribution;
+    proxy_cfg.clock = spec.clock;
 
     let mut options =
         runtime::RuntimeOptions::new(spec.seed, spec.mode).with_rpc_listen(spec.rpc_listen);
@@ -122,24 +125,16 @@ impl ServerRunConfig {
     {
         let started = Instant::now();
         let termination = harness::TerminationMonitor::spawn();
-        tokio::select! {
-            biased;
-            (signal, _count) = termination.wait() => {
-                return Err(error::CliError::Interrupted { signal });
-            }
-            res = run_setup_sql(&self.start.upstream, self.setup_sql.as_deref()) => {
-                res?;
-            }
-        };
-        let (mut running, rpc_addr) = tokio::select! {
-            biased;
-            (signal, _count) = termination.wait() => {
-                return Err(error::CliError::Interrupted { signal });
-            }
-            res = start_proxy_runtime(&self.start, sched_policy, fault_injector, choice_oracle) => {
-                res?
-            }
-        };
+        harness::race_termination(
+            &termination,
+            run_setup_sql(&self.start.upstream, self.setup_sql.as_deref()),
+        )
+        .await?;
+        let (mut running, rpc_addr) = harness::race_termination(
+            &termination,
+            start_proxy_runtime(&self.start, sched_policy, fault_injector, choice_oracle),
+        )
+        .await?;
         let ready = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Ready {
             protocol_version: rpc::PROTOCOL_VERSION,
             pgsim_version: env!("CARGO_PKG_VERSION").to_owned(),

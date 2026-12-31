@@ -56,42 +56,66 @@ impl TryFrom<RawShrinkCandidate> for ShrinkCandidate {
     type Error = error::CoreError;
 
     fn try_from(raw: RawShrinkCandidate) -> Result<Self, Self::Error> {
-        for scheduled in &raw.faults {
-            if !raw.workers.contains(&scheduled.worker) {
-                return Err(error::CoreError::UnknownWorker(scheduled.worker));
-            }
-        }
-
-        for preemption in &raw.preemptions {
-            if !raw.workers.contains(&preemption.next_worker) {
-                return Err(error::CoreError::UnknownWorker(preemption.next_worker));
-            }
-        }
-
-        for decision in &raw.choices {
-            if !raw.workers.contains(&decision.worker()) {
-                return Err(error::CoreError::UnknownWorker(decision.worker()));
-            }
-        }
-
-        Ok(Self {
-            workers: raw.workers,
-            faults: raw.faults,
-            preemptions: raw.preemptions,
-            choices: raw.choices,
-        })
+        ShrinkCandidate::validate(raw.workers, raw.faults, raw.preemptions, raw.choices)
     }
 }
 
 impl ShrinkCandidate {
+    /// Constructs a validated candidate, rejecting any entry whose worker is absent from
+    /// `workers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::UnknownWorker`] if any fault, preemption, or choice references
+    /// a worker not present in `workers`.
+    pub fn new(
+        workers: BTreeSet<ids::WorkerId>,
+        faults: Vec<fault::ScheduledFault>,
+        preemptions: Vec<PreemptionPoint>,
+    ) -> Result<Self, error::CoreError> {
+        Self::validate(workers, faults, preemptions, Vec::new())
+    }
+
     /// Constructs a causally valid candidate by retaining only entries referencing `workers`.
     #[must_use]
-    pub fn new(
+    pub fn new_pruning(
         workers: BTreeSet<ids::WorkerId>,
         faults: Vec<fault::ScheduledFault>,
         preemptions: Vec<PreemptionPoint>,
     ) -> Self {
         Self::build(workers, faults, preemptions, Vec::new())
+    }
+
+    fn validate(
+        workers: BTreeSet<ids::WorkerId>,
+        faults: Vec<fault::ScheduledFault>,
+        preemptions: Vec<PreemptionPoint>,
+        choices: Vec<choice::ChoiceDecision>,
+    ) -> Result<Self, error::CoreError> {
+        for scheduled in &faults {
+            if !workers.contains(&scheduled.worker) {
+                return Err(error::CoreError::UnknownWorker(scheduled.worker));
+            }
+        }
+
+        for preemption in &preemptions {
+            if !workers.contains(&preemption.next_worker) {
+                return Err(error::CoreError::UnknownWorker(preemption.next_worker));
+            }
+        }
+
+        for decision in &choices {
+            if !workers.contains(&decision.worker()) {
+                return Err(error::CoreError::UnknownWorker(decision.worker()));
+            }
+        }
+
+        Ok(Self {
+            workers,
+            faults,
+            preemptions,
+            choices,
+        })
     }
 
     /// Extracts an initial [`ShrinkCandidate`] from a recorded [`trace::Trace`].
@@ -308,21 +332,23 @@ impl ShrinkScheduleMode {
                 let max_preemptions = ids::PreemptionBound(
                     u32::try_from(candidate.preemptions().len()).unwrap_or(u32::MAX),
                 );
-                let choice_prefix: Vec<choice::ChoiceValue> =
-                    candidate.choices().iter().map(|c| c.value()).collect();
                 let input = policy::coverage::EvolutionInput::new(
                     seed,
                     max_preemptions,
                     yield_budget,
                     candidate.faults().to_vec(),
-                    choice_prefix,
+                    Vec::new(),
                     preemption_overrides,
                 );
 
                 (
-                    ShrinkSchedulePolicy::Coverage(Box::new(
-                        policy::coverage::CoveragePolicy::new(&input, estimated_steps),
-                    )),
+                    ShrinkSchedulePolicy::Coverage {
+                        inner: Box::new(policy::coverage::CoveragePolicy::new(
+                            &input,
+                            estimated_steps,
+                        )),
+                        choices: choice::SparseChoices::new(candidate.choices()),
+                    },
                     // Recorded as `Pct` because `CoveragePolicy` does not consume relation locks.
                     policy::ExplorationMode::Pct,
                 )
@@ -349,8 +375,14 @@ impl ShrinkScheduleMode {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ShrinkSchedulePolicy {
-    /// Coverage-guided PCT fallback used for PCT, sweep, and fuzz traces.
-    Coverage(Box<policy::coverage::CoveragePolicy>),
+    /// Coverage-guided PCT fallback used for PCT, sweep, and fuzz traces, paired with sparse
+    /// choice replay preserving original decision indices.
+    Coverage {
+        /// Inner coverage-guided PCT scheduling policy.
+        inner: Box<policy::coverage::CoveragePolicy>,
+        /// Sparse choice replay preserving original indices after `ddmin` drops entries.
+        choices: choice::SparseChoices,
+    },
     /// Deterministic sticky override policy used for DPOR (`BoundedExhaustive`) traces.
     Sticky {
         /// First worker observed in the original failing trace, if any.
@@ -363,13 +395,13 @@ pub enum ShrinkSchedulePolicy {
 impl policy::Policy for ShrinkSchedulePolicy {
     fn exploration_mode(&self) -> policy::ExplorationMode {
         match self {
-            Self::Coverage(inner) => inner.exploration_mode(),
+            Self::Coverage { inner, .. } => inner.exploration_mode(),
             Self::Sticky { .. } => policy::ExplorationMode::Scripted,
         }
     }
 
     fn on_worker_registered(&mut self, worker: ids::WorkerId) {
-        if let Self::Coverage(inner) = self {
+        if let Self::Coverage { inner, .. } = self {
             inner.on_worker_registered(worker);
         }
     }
@@ -381,7 +413,7 @@ impl policy::Policy for ShrinkSchedulePolicy {
         last_worker: Option<ids::WorkerId>,
     ) -> Result<ids::WorkerId, error::CoreError> {
         match self {
-            Self::Coverage(inner) => inner.pick(step, runnable, last_worker),
+            Self::Coverage { inner, .. } => inner.pick(step, runnable, last_worker),
             Self::Sticky {
                 first_worker,
                 preemption_overrides,
@@ -411,7 +443,7 @@ impl policy::Policy for ShrinkSchedulePolicy {
     }
 
     fn on_step_completed(&mut self, step: ids::StepIndex, worker: ids::WorkerId) {
-        if let Self::Coverage(inner) = self {
+        if let Self::Coverage { inner, .. } = self {
             inner.on_step_completed(step, worker);
         }
     }
@@ -685,7 +717,7 @@ mod tests {
 
         assert_eq!(coverage_trace_mode, policy::ExplorationMode::Pct);
         match coverage_policy {
-            ShrinkSchedulePolicy::Coverage(inner) => {
+            ShrinkSchedulePolicy::Coverage { inner, .. } => {
                 assert_eq!(inner.pct().config().yield_budget, custom_yield);
                 assert_eq!(inner.pct().config().estimated_steps, custom_steps);
             }

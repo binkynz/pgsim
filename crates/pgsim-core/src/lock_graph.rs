@@ -14,17 +14,28 @@ use crate::{coordinator, error, ids};
 pub struct WaitCycle(Vec<ids::WorkerId>);
 
 impl WaitCycle {
-    /// Validates and wraps a non-empty wait cycle.
-    ///
-    /// Permits non-simple cycles containing duplicate vertices on construction;
-    /// [`LockGraph::find_cycle`] always emits simple cycles with distinct vertices.
+    /// Validates and wraps a non-empty simple wait cycle with distinct vertices.
     ///
     /// # Errors
     ///
-    /// Returns [`error::CoreError::EmptyWaitCycle`] if `cycle` is empty.
+    /// Returns [`error::CoreError::EmptyWaitCycle`] if `cycle` is empty,
+    /// [`error::CoreError::SelfWaitCycle`] if `cycle` contains a single worker waiting on itself,
+    /// or [`error::CoreError::DuplicateWaitCycleWorker`] if any worker appears more than once.
     pub fn new(cycle: Vec<ids::WorkerId>) -> Result<Self, error::CoreError> {
         if cycle.is_empty() {
             return Err(error::CoreError::EmptyWaitCycle);
+        }
+
+        if cycle.len() == 1 {
+            return Err(error::CoreError::SelfWaitCycle { worker: cycle[0] });
+        }
+
+        let mut seen = BTreeSet::new();
+
+        for &worker in &cycle {
+            if !seen.insert(worker) {
+                return Err(error::CoreError::DuplicateWaitCycleWorker { worker });
+            }
         }
 
         Ok(Self(cycle))
@@ -42,7 +53,7 @@ impl WaitCycle {
         self.0.iter()
     }
 
-    /// Returns the number of workers in the cycle (always `>= 1`).
+    /// Returns the number of workers in the cycle (always `>= 2`).
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
@@ -131,7 +142,7 @@ impl schemars::JsonSchema for WaitCycle {
         schemars::json_schema!({
             "type": "array",
             "items": item,
-            "minItems": 1
+            "minItems": 2
         })
     }
 }
@@ -143,6 +154,24 @@ pub struct BlockerObservation {
     pub waiter: ids::WorkerId,
     /// Non-empty deduplicated set of workers currently blocking `waiter`.
     pub blockers: coordinator::NonEmptyWorkers,
+}
+
+impl BlockerObservation {
+    /// Constructs a validated blocker observation rejecting self-blocking edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::CoreError::SelfBlockingEdge`] if `blockers` contains `waiter`.
+    pub fn new(
+        waiter: ids::WorkerId,
+        blockers: coordinator::NonEmptyWorkers,
+    ) -> Result<Self, error::CoreError> {
+        if blockers.contains(waiter) {
+            return Err(error::CoreError::SelfBlockingEdge { worker: waiter });
+        }
+
+        Ok(Self { waiter, blockers })
+    }
 }
 
 /// Deterministic wait-for graph backed by ordered maps and sets.

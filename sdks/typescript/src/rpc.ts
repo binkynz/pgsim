@@ -17,6 +17,7 @@ import type {
 import {
   parseCheckpointLabel,
   parseChoiceDomain,
+  parseClockDelta,
   parseHostPort,
   parseWorkerId,
   validatePositiveTimeout,
@@ -25,9 +26,18 @@ import type { CheckpointLabel, ChoiceDomain, HostPort, HostPortInput, WorkerId }
 import { normalizeHostPort } from "./url.ts";
 
 export { PROTOCOL_VERSION, SDK_VERSION } from "./protocol.ts";
-export { MAX_CHECKPOINT_LABEL_BYTES, parseCheckpointLabel } from "./types.ts";
+export {
+  MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_SIM_TIMESTAMP_MICROS,
+  MIN_SIM_TIMESTAMP_MICROS,
+  VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+  parseCheckpointLabel,
+  parseClockDelta,
+  parseSimTimestamp,
+} from "./types.ts";
 export type {
   ChoiceResponse,
+  ClockResponse,
   ErrorResponse,
   HelloResponse,
   OkResponse,
@@ -407,6 +417,47 @@ export class ControlRpcClient {
     }
 
     return resp;
+  }
+
+  /**
+   * Query the current virtual clock timestamp in microseconds since the Unix epoch.
+   *
+   * Returns a `bigint` so timestamps up to `MAX_SIM_TIMESTAMP_MICROS` (year 9999)
+   * never lose microsecond precision beyond `Number.MAX_SAFE_INTEGER`.
+   */
+  async clockNow(): Promise<bigint> {
+    const resp = await this.send({ op: "clock_now" });
+    if (resp.status !== "clock") {
+      throw new ControlRpcError(
+        `expected 'clock' response, got '${resp.status}'`,
+        "UNEXPECTED_STATUS",
+      );
+    }
+
+    return resp.nowUs;
+  }
+
+  /**
+   * Advance the virtual clock by `deltaUs` microseconds and return the updated UTC timestamp.
+   *
+   * Accepts a non-negative safe integer `number` or a `bigint` in `0n..=u64::MAX`.
+   * Returns a `bigint` to preserve exact microsecond precision across the full timestamp range.
+   */
+  async advanceClock(deltaUs: number | bigint, workerId?: WorkerId | number): Promise<bigint> {
+    const delta = parseClockDelta(deltaUs, "deltaUs");
+    const req: RpcRequest =
+      workerId === undefined
+        ? { op: "advance_clock", delta_us: delta }
+        : { op: "advance_clock", worker: parseWorkerId(workerId), delta_us: delta };
+    const resp = await this.send(req);
+    if (resp.status !== "clock") {
+      throw new ControlRpcError(
+        `expected 'clock' response, got '${resp.status}'`,
+        "UNEXPECTED_STATUS",
+      );
+    }
+
+    return resp.nowUs;
   }
 
   shutdown(timeoutMs?: number): Promise<void> {

@@ -435,8 +435,6 @@ pub enum RuntimeFailureKind {
     EmptyTraceSuite,
     /// A trace suite entry failed `name` or `path` validation.
     InvalidTraceSuiteEntry,
-    /// Unrecognized future `SimError` variant.
-    Other,
 }
 
 impl fmt::Display for RuntimeFailureKind {
@@ -453,7 +451,6 @@ impl fmt::Display for RuntimeFailureKind {
             Self::TraceLoad => "trace_load",
             Self::EmptyTraceSuite => "empty_trace_suite",
             Self::InvalidTraceSuiteEntry => "invalid_trace_suite_entry",
-            Self::Other => "other",
         };
 
         f.write_str(label)
@@ -484,9 +481,6 @@ pub(crate) fn classify_sim_error(err: &error::SimError) -> TraceFailureKind {
         error::SimError::WorkerPanicked { worker, detail } => TraceFailureKind::WorkerPanicked {
             worker: *worker,
             detail: detail.clone(),
-        },
-        error::SimError::ScheduleDiverged { expected } => TraceFailureKind::ScheduleDiverged {
-            expected: *expected,
         },
         error::SimError::Proxy(_) => TraceFailureKind::Runtime {
             kind: RuntimeFailureKind::Proxy,

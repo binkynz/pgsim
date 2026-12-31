@@ -26,10 +26,13 @@ from .types import (
     FaultKind,
     FaultPolicy,
     FaultPolicyInput,
+    MAX_SIM_TIMESTAMP_MICROS,
+    MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
     SqlFingerprint,
     WorkerId,
     _CANONICAL_UINT_RE,
+    _MAX_U64,
     _after_looks_like_host_target,
     _redact_kv_credentials,
     _redact_schemeless_token,
@@ -93,6 +96,36 @@ def _validate_int_bound(
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
     if maximum is not None and value > maximum:
         raise ValueError(f"{name} must be <= {maximum}, got {value}")
+
+
+def _validate_clock_args(
+    clock_initial_us: int | None,
+    clock_step_us: int | None,
+) -> None:
+    _validate_int_bound(
+        "clock_initial_us",
+        clock_initial_us,
+        minimum=MIN_SIM_TIMESTAMP_MICROS,
+        maximum=MAX_SIM_TIMESTAMP_MICROS,
+    )
+    _validate_int_bound(
+        "clock_step_us",
+        clock_step_us,
+        minimum=0,
+        maximum=_MAX_U64,
+    )
+
+
+def _append_clock_args(
+    cmd: list[str],
+    *,
+    clock_initial_us: int | None,
+    clock_step_us: int | None,
+) -> None:
+    if clock_initial_us is not None:
+        cmd.extend(["--clock-initial-us", str(clock_initial_us)])
+    if clock_step_us is not None:
+        cmd.extend(["--clock-step-us", str(clock_step_us)])
 
 
 def _parse_enum_sequence(name: str, items: Sequence[Any], cls: Any) -> list[str]:

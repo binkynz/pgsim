@@ -54,5 +54,10 @@ export type {
   ReplayDivergence,
   ReplaySidecarOptions,
 } from "./sidecar.ts";
-export { parseAttributionMode } from "./types.ts";
+export {
+  MAX_SIM_TIMESTAMP_MICROS,
+  MIN_SIM_TIMESTAMP_MICROS,
+  VIRTUAL_CLOCK_SEARCH_PATH_SQL,
+  parseAttributionMode,
+} from "./types.ts";
 export { Worker } from "./worker.ts";

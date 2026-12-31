@@ -542,9 +542,10 @@ fn mutator_tracks_minimum_choice_domain_and_ignores_sparse_indices() {
     for _ in 0..32 {
         let child = mutator.apply_mutation(
             &mut rng,
-            policy::coverage::MutationKind::MutateChoicePrefix,
+            policy::coverage::MutationOp::Single(
+                policy::coverage::SingleMutationKind::MutateChoicePrefix,
+            ),
             &base,
-            None,
         );
 
         assert_eq!(child.choice_prefix.len(), 1);
@@ -574,9 +575,8 @@ fn mutator_splice_preserves_choice_index_alignment() {
     for _ in 0..64 {
         let child = mutator.apply_mutation(
             &mut rng,
-            policy::coverage::MutationKind::SpliceInputs,
+            policy::coverage::MutationOp::Splice(&secondary),
             &primary,
-            Some(&secondary),
         );
 
         for (idx, val) in child.choice_prefix.iter().enumerate() {
@@ -626,9 +626,8 @@ fn mutator_deduplicates_faults_and_tracks_all_site_kinds_per_key() {
     let mut rng = ids::Seed(7).into_rng();
     let child = mutator.apply_mutation(
         &mut rng,
-        policy::coverage::MutationKind::ReseedSchedule,
+        policy::coverage::MutationOp::Single(policy::coverage::SingleMutationKind::ReseedSchedule),
         &base,
-        None,
     );
 
     // First entry (AmbiguousCommit) survives because CommitBoundary was observed for (w1, 0),
@@ -688,9 +687,10 @@ fn mutator_handles_u32_max_preemption_bound_without_overflow() {
     let mut rng = ids::Seed(23).into_rng();
     let child = mutator.apply_mutation(
         &mut rng,
-        policy::coverage::MutationKind::PerturbPreemptionBound,
+        policy::coverage::MutationOp::Single(
+            policy::coverage::SingleMutationKind::PerturbPreemptionBound,
+        ),
         &base,
-        None,
     );
 
     assert_ne!(child.max_preemptions, base.max_preemptions);
@@ -771,9 +771,8 @@ fn mutator_honors_per_site_isolation_override() {
     let mut rng = ids::Seed(37).into_rng();
     let child = mutator.apply_mutation(
         &mut rng,
-        policy::coverage::MutationKind::ReseedSchedule,
+        policy::coverage::MutationOp::Single(policy::coverage::SingleMutationKind::ReseedSchedule),
         &base,
-        None,
     );
 
     assert_eq!(child.faults.len(), 1);

@@ -274,9 +274,9 @@ mod tests {
 
     #[test]
     fn classify_sim_error_preserves_divergence_worker_and_runtime_kinds() {
-        let div = error::SimError::ScheduleDiverged {
+        let div = error::SimError::Core(core_error::CoreError::ScheduleDiverged {
             expected: Some(ids::WorkerId(2)),
-        };
+        });
         assert_eq!(
             classify_sim_error(&div),
             suite::TraceFailureKind::ScheduleDiverged {

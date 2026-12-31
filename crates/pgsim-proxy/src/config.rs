@@ -3,7 +3,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use pgsim_core::{fault, ids};
+use pgsim_core::{clock, fault, ids};
 use pgwire_core::limits;
 
 mod endpoint;
@@ -47,6 +47,13 @@ pub const DEFAULT_STEP_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Canonical `application_name` assigned to the out-of-band control connection.
 pub const CONTROL_APPLICATION_NAME: &str = "pgsim-control";
+
+/// Session `search_path` override routing `NOW()` and `clock_timestamp()` to `pgsim_clock`.
+///
+/// Note: SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` inside
+/// PostgreSQL's grammar and is not affected by `search_path`.
+pub const VIRTUAL_CLOCK_SEARCH_PATH_SQL: &str =
+    "SET search_path = pgsim_clock, \"$user\", public, pg_catalog;";
 
 /// Default PostgreSQL TCP port used when an upstream URL omits an explicit port.
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
@@ -205,6 +212,8 @@ pub struct ProxyConfig {
     pub lock_observation: LockObservationMode,
     /// How accepted client connections are attributed to logical simulation workers.
     pub attribution: AttributionMode,
+    /// Whether SQL time functions use wall-clock time or a deterministic virtual clock.
+    pub clock: clock::ClockPolicy,
 }
 
 impl ProxyConfig {
@@ -219,6 +228,7 @@ impl ProxyConfig {
             isolation_level: fault::IsolationLevel::ReadCommitted,
             lock_observation: LockObservationMode::WaitOnly,
             attribution: AttributionMode::default(),
+            clock: clock::ClockPolicy::WallClock,
         }
     }
 }

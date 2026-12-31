@@ -39,7 +39,9 @@ from .types import (
     FaultPolicyInput,
     HostPort,
     ListenAddress,
+    MAX_SIM_TIMESTAMP_MICROS,
     MAX_WORKER_ID,
+    MIN_SIM_TIMESTAMP_MICROS,
     PostgresEndpoint,
     _MAX_U64,
     _validate_non_bool_int_range,
@@ -137,6 +139,8 @@ class SidecarConfig:
     rpc_listen: ListenAddress = _DEFAULT_LISTEN
     fault_policy: FaultPolicy | None = None
     attribution: AttributionMode | None = None
+    clock_initial_us: int | None = None
+    clock_step_us: int | None = None
     setup_sql: str | None = None
     reset_sql: str | None = None
     trace_out: str | None = None
@@ -160,6 +164,20 @@ class SidecarConfig:
         if self.attribution is not None:
             object.__setattr__(
                 self, "attribution", AttributionMode.coerce(self.attribution)
+            )
+        if self.clock_initial_us is not None:
+            _validate_non_bool_int_range(
+                self.clock_initial_us,
+                "clock_initial_us",
+                minimum=MIN_SIM_TIMESTAMP_MICROS,
+                maximum=MAX_SIM_TIMESTAMP_MICROS,
+            )
+        if self.clock_step_us is not None:
+            _validate_non_bool_int_range(
+                self.clock_step_us,
+                "clock_step_us",
+                minimum=0,
+                maximum=_MAX_U64,
             )
         if self.trace_out is not None and (
             not isinstance(self.trace_out, str) or not self.trace_out.strip()
@@ -188,6 +206,8 @@ class SidecarConfig:
         faults: Sequence[str] = (),
         fault_policy: FaultPolicyInput | None = None,
         attribution: AttributionModeInput | None = None,
+        clock_initial_us: int | None = None,
+        clock_step_us: int | None = None,
         setup_sql: str | None = None,
         reset_sql: str | None = None,
         trace_out: str | os.PathLike[str] | None = None,
@@ -243,6 +263,8 @@ class SidecarConfig:
             attribution=(
                 AttributionMode.coerce(attribution) if attribution is not None else None
             ),
+            clock_initial_us=clock_initial_us,
+            clock_step_us=clock_step_us,
             setup_sql=setup_sql,
             reset_sql=reset_sql,
             trace_out=validated_trace_out,
@@ -301,6 +323,10 @@ class SidecarConfig:
             cmd.extend(["--fault-policy", self.fault_policy.value])
         if self.attribution is not None:
             cmd.extend(["--attribution", self.attribution.value])
+        if self.clock_initial_us is not None:
+            cmd.extend(["--clock-initial-us", str(self.clock_initial_us)])
+        if self.clock_step_us is not None:
+            cmd.extend(["--clock-step-us", str(self.clock_step_us)])
         if self.setup_sql is not None:
             cmd.extend(["--setup-sql", self.setup_sql])
         if self.reset_sql is not None:

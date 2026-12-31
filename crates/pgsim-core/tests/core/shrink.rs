@@ -81,6 +81,7 @@ fn four_stage_shrinker_minimizes_workers_faults_preemptions_and_choices() {
         vec![f1, f2.clone()],
         vec![p1, p2],
     )
+    .unwrap()
     .with_choices(vec![c1, c2]);
 
     // Backwards-compatible serde without `choices` field.

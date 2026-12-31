@@ -337,10 +337,13 @@ fn advisory_lock_key_footprint_canonical_serde_and_merge() {
     let opaque = policy::dpor::dependence::AccessFootprint::opaque();
     let rel_r = common::rel_fp(10, policy::dpor::dependence::PgLockMode::AccessShare);
     let rel_w = common::rel_fp(10, policy::dpor::dependence::PgLockMode::RowExclusive);
-    let adv_s1 = common::adv_fp(k1, policy::dpor::dependence::PgLockMode::Share);
-    let adv_x1 = common::adv_fp(k1, policy::dpor::dependence::PgLockMode::Exclusive);
-    let adv_x2 = common::adv_fp(k2, policy::dpor::dependence::PgLockMode::Exclusive);
-    let adv_x1_two = common::adv_fp(k1_two_arg, policy::dpor::dependence::PgLockMode::Exclusive);
+    let adv_s1 = common::adv_fp(k1, policy::dpor::dependence::AdvisoryLockMode::Share);
+    let adv_x1 = common::adv_fp(k1, policy::dpor::dependence::AdvisoryLockMode::Exclusive);
+    let adv_x2 = common::adv_fp(k2, policy::dpor::dependence::AdvisoryLockMode::Exclusive);
+    let adv_x1_two = common::adv_fp(
+        k1_two_arg,
+        policy::dpor::dependence::AdvisoryLockMode::Exclusive,
+    );
 
     // Canonical invariant: empty advisory iterator yields empty advisory map matching from_locks.
     let canonical = policy::dpor::dependence::AccessFootprint::from_relation_and_advisory_locks(

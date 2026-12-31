@@ -25,6 +25,7 @@ from ._runner_decode import (
     _require_str,
 )
 from ._runner_exec import (
+    _append_clock_args,
     _append_common_tail,
     _format_worker_arg,
     _parse_enum_sequence,
@@ -33,6 +34,7 @@ from ._runner_exec import (
     _parse_optional_fault_policy,
     _run_cli_json,
     _start_cli_command,
+    _validate_clock_args,
     _validate_extra_args,
     _validate_int_bound,
     _validate_optional_sql,
@@ -154,6 +156,8 @@ def explore(
     max_steps: int | None = None,
     divergence: ExploreDivergenceInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     auto_shrink: bool = False,
     trace_out: str | os.PathLike[str] | None = None,
     binary: str | None = None,
@@ -184,6 +188,7 @@ def explore(
         ExploreDivergence.coerce(divergence).value if divergence is not None else None
     )
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     validated_trace_out = _validate_optional_trace_out(trace_out)
     _validate_optional_sql("setup_sql", setup_sql)
     _validate_optional_sql("reset_sql", reset_sql)
@@ -207,6 +212,9 @@ def explore(
         cmd.extend(["--divergence", parsed_divergence])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     if auto_shrink:
         cmd.append("--auto-shrink")
     if validated_trace_out is not None:
@@ -282,6 +290,8 @@ def sweep(
     fingerprints: Sequence[SqlFingerprint | str] = (),
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     sampling: SamplingStrategyInput | None = None,
     include_tx_control: bool = False,
     max_faults: int | None = None,
@@ -318,6 +328,7 @@ def sweep(
     _validate_int_bound("max_faults", max_faults, minimum=0)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     parsed_sampling = (
         SamplingStrategy.coerce(sampling).value if sampling is not None else None
     )
@@ -343,6 +354,9 @@ def sweep(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     if parsed_sampling is not None:
         cmd.extend(["--sampling", parsed_sampling])
     if include_tx_control:
@@ -435,6 +449,8 @@ def fuzz(
     fault_kinds: Sequence[FaultKind | str] = (),
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     max_preemptions: int | None = None,
     yield_budget: int | None = None,
     auto_shrink: bool = False,
@@ -465,6 +481,7 @@ def fuzz(
     parsed_fault_kinds = _parse_enum_sequence("fault_kinds", fault_kinds, FaultKind)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     _validate_int_bound(
         "max_preemptions", max_preemptions, minimum=0, maximum=MAX_WORKER_ID
     )
@@ -486,6 +503,9 @@ def fuzz(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     if max_preemptions is not None:
         cmd.extend(["--max-preemptions", str(max_preemptions)])
     if yield_budget is not None:
@@ -573,6 +593,8 @@ def shrink(
     yield_budget: int | None = None,
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -596,6 +618,7 @@ def shrink(
     _validate_int_bound("yield_budget", yield_budget, minimum=1)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("shrink", upstream=upstream, binary=binary)
@@ -605,6 +628,9 @@ def shrink(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -676,6 +702,8 @@ def replay(
     divergence: DivergenceModeInput | None = None,
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     setup_sql: str | None = None,
     reset_sql: str | None = None,
     trace_out: str | os.PathLike[str] | None = None,
@@ -702,6 +730,7 @@ def replay(
     )
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     validated_trace_out = _validate_optional_trace_out(trace_out)
 
     cmd = _start_cli_command("replay", upstream=upstream, binary=binary)
@@ -711,6 +740,9 @@ def replay(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     _append_common_tail(
         cmd,
         setup_sql=setup_sql,
@@ -802,6 +834,8 @@ def verify(
     reset_sql: str | None = None,
     fault_policy: FaultPolicyInput | None = None,
     attribution: AttributionModeInput | None = None,
+    clock_initial_us: int | None = None,
+    clock_step_us: int | None = None,
     divergence: DivergenceModeInput | None = None,
     fail_fast: bool = False,
     binary: str | None = None,
@@ -834,6 +868,7 @@ def verify(
     _validate_bool_flag("fail_fast", fail_fast)
     parsed_fault_policy = _parse_optional_fault_policy(fault_policy)
     parsed_attribution = _parse_optional_attribution(attribution)
+    _validate_clock_args(clock_initial_us, clock_step_us)
     parsed_divergence = (
         DivergenceMode.coerce(divergence).value if divergence is not None else None
     )
@@ -843,6 +878,9 @@ def verify(
         cmd.extend(["--fault-policy", parsed_fault_policy])
     if parsed_attribution is not None:
         cmd.extend(["--attribution", parsed_attribution])
+    _append_clock_args(
+        cmd, clock_initial_us=clock_initial_us, clock_step_us=clock_step_us
+    )
     if parsed_divergence is not None:
         cmd.extend(["--divergence", parsed_divergence])
     if fail_fast:

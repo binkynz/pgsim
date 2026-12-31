@@ -731,3 +731,71 @@ fn wire_enums_serialize_as_snake_case_and_round_trip() {
         assert!(serde_json::from_str::<observer::TxStatusTransition>(bad_tx).is_err());
     }
 }
+
+#[test]
+fn clock_metadata_and_events_round_trip_validate_and_diff() {
+    use pgsim_core::clock;
+
+    let w1 = ids::WorkerId(1);
+    let w9 = ids::WorkerId(9);
+    let cfg_a = clock::VirtualClockConfig::new(
+        clock::SimTimestamp::DEFAULT,
+        clock::ClockDelta::from_millis(100).unwrap(),
+    );
+    let cfg_b = clock::VirtualClockConfig::new(
+        clock::SimTimestamp::from_epoch_secs(1_700_000_001).unwrap(),
+        clock::ClockDelta::ZERO,
+    );
+
+    let event = trace::TraceEvent::ClockAdvanced {
+        step: ids::StepIndex(0),
+        worker: None,
+        delta_us: clock::ClockDelta::from_millis(100).unwrap(),
+        now_us: clock::SimTimestamp::DEFAULT,
+    };
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["type"], "clock_advanced");
+    assert!(encoded.get("worker").is_none());
+
+    let bad = trace::Trace::new(
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+        vec![w1],
+        Vec::new(),
+        vec![trace::TraceEvent::ClockAdvanced {
+            step: ids::StepIndex(0),
+            worker: Some(w9),
+            delta_us: clock::ClockDelta::from_micros(5),
+            now_us: clock::SimTimestamp::DEFAULT,
+        }],
+    );
+    assert_eq!(bad, Err(error::CoreError::UnknownWorker(w9)));
+
+    let base = trace::Trace::new(
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+        vec![w1],
+        Vec::new(),
+        vec![event],
+    )
+    .unwrap();
+    let tr_a = base.clone().with_clock(cfg_a);
+    let tr_b = base.with_clock(cfg_b);
+
+    let roundtrip = trace::Trace::from_json(&tr_a.to_json().unwrap()).unwrap();
+    assert_eq!(roundtrip.clock(), Some(cfg_a));
+    assert_eq!(roundtrip.summary().clock_advance_count, 1);
+
+    let diff = tr_a.diff(&tr_b);
+    let json = serde_json::to_string(&diff).unwrap();
+    let decoded: trace::TraceDiff = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, diff);
+    assert!(matches!(
+        diff,
+        trace::TraceDiff::Different(diffs) if diffs.clock_diff().is_some()
+    ));
+
+    let rendered = tr_a.render_timeline();
+    assert!(rendered.contains("clock=2023-11-14T22:13:20.000000Z (+100000us/step)"));
+    assert!(rendered.contains("clock_advances=1"));
+}

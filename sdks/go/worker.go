@@ -8,6 +8,13 @@ import (
 // AppNamePrefix is the PostgreSQL application_name prefix identifying managed workers.
 const AppNamePrefix = "pgsim:"
 
+// VirtualClockSearchPathSQL is the session search_path override routing NOW() and
+// clock_timestamp() to pgsim_clock.
+//
+// SQL-standard CURRENT_TIMESTAMP binds directly to pg_catalog.now() inside PostgreSQL's
+// grammar and is not virtualized by search_path.
+const VirtualClockSearchPathSQL = "SET search_path = pgsim_clock, \"$user\", public, pg_catalog;"
+
 // WorkerFunc is a callback executed for a registered managed worker.
 type WorkerFunc = func(context.Context, *Worker) error
 
@@ -58,6 +65,15 @@ func (w *Worker) BindSessionSQL() string {
 	return fmt.Sprintf("SELECT set_config('application_name', '%s', false)", w.ApplicationName())
 }
 
+// VirtualClockSearchPathSQL returns the session search_path override routing NOW() and
+// clock_timestamp() to pgsim_clock.
+//
+// SQL-standard CURRENT_TIMESTAMP binds directly to pg_catalog.now() inside PostgreSQL's
+// grammar and is not virtualized by search_path.
+func (w *Worker) VirtualClockSearchPathSQL() string {
+	return VirtualClockSearchPathSQL
+}
+
 // Proxy returns the configured proxy HostPort, or the zero value if unset.
 func (w *Worker) Proxy() HostPort { return w.proxy }
 
@@ -105,6 +121,18 @@ func (w *Worker) Unparked(ctx context.Context) error {
 // Done marks this worker finished, releasing any locks it held.
 func (w *Worker) Done(ctx context.Context) error {
 	return w.rpc.Done(ctx, w.id)
+}
+
+// ClockNow queries the current virtual clock timestamp in microseconds since the Unix epoch.
+func (w *Worker) ClockNow(ctx context.Context) (int64, error) {
+	return w.rpc.ClockNow(ctx)
+}
+
+// AdvanceClock advances the virtual clock by deltaUs microseconds attributed to this worker
+// and returns the updated timestamp in microseconds since the Unix epoch.
+func (w *Worker) AdvanceClock(ctx context.Context, deltaUs uint64) (int64, error) {
+	id := w.id
+	return w.rpc.advanceClock(ctx, &id, deltaUs)
 }
 
 // AnyRange returns a deterministic integer in the half-open range [start, stop).

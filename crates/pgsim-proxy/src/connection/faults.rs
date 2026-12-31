@@ -414,6 +414,66 @@ fn push_buffered_backend_frame(
     }
 }
 
+/// Shared FIFO buffer and evaluation latch for deferred backend items arriving during or behind
+/// commit-site fault evaluation.
+pub(super) struct DeferredBackend {
+    pending: VecDeque<PendingBackendItem>,
+    evaluating: bool,
+}
+
+impl DeferredBackend {
+    pub(super) const fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            evaluating: false,
+        }
+    }
+
+    pub(super) fn with_initial(item: PendingBackendItem) -> Self {
+        Self {
+            pending: VecDeque::from([item]),
+            evaluating: false,
+        }
+    }
+
+    pub(super) fn should_defer(&self) -> bool {
+        self.evaluating || !self.pending.is_empty()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        !self.evaluating && self.pending.is_empty()
+    }
+
+    pub(super) const fn set_evaluating(&mut self, evaluating: bool) {
+        self.evaluating = evaluating;
+    }
+
+    pub(super) fn push_back(&mut self, item: PendingBackendItem) {
+        self.pending.push_back(item);
+    }
+
+    pub(super) fn push_front(&mut self, item: PendingBackendItem) {
+        self.pending.push_front(item);
+    }
+
+    pub(super) async fn record_wire_signals(&mut self, broker: &broker::BrokerHandle) {
+        record_pending_wire_signals(broker, &mut self.pending).await;
+    }
+
+    pub(super) async fn drain_next(
+        &mut self,
+        peer: Option<connection::PeerIdentity>,
+        control: &connection::SessionControl,
+        client_writer: &mut transport::FramedWriter,
+    ) -> Result<Option<PendingItemStep>, error::ProxyError> {
+        drain_next_pending_item(peer, control, client_writer, &mut self.pending).await
+    }
+}
+
 /// Processes one or more [`pipeline::CommitSiteEvent`]s against the broker before forwarding
 /// buffered frames, continuously buffering subsequent backend frames in FIFO order and watching
 /// shutdown while awaiting broker fault evaluation.
@@ -422,35 +482,34 @@ async fn handle_commit_site(
     initial_site: pipeline::CommitSiteEvent,
     barrier: DrainBarrier,
 ) -> Result<(bool, Option<ExtendedFaultOutcome>), error::ProxyError> {
-    let mut pending = VecDeque::from([PendingBackendItem::CommitSite(initial_site)]);
+    let mut deferred = DeferredBackend::with_initial(PendingBackendItem::CommitSite(initial_site));
     let mut drained = false;
 
-    while let Some(step) = drain_next_pending_item(
-        Some(io.peer),
-        io.control,
-        &mut io.sockets.client.writer,
-        &mut pending,
-    )
-    .await?
+    while let Some(step) = deferred
+        .drain_next(Some(io.peer), io.control, &mut io.sockets.client.writer)
+        .await?
     {
         match step {
             PendingItemStep::Continued => {}
             PendingItemStep::Early(outcome) => return Ok((drained, Some(outcome))),
             PendingItemStep::CommitSite(event) => {
-                let action = match wait_for_commit_eval(
+                deferred.set_evaluating(true);
+                let wait_res = wait_for_commit_eval(
                     io,
                     event.site(),
                     barrier,
                     &mut drained,
-                    &mut pending,
+                    &mut deferred.pending,
                 )
-                .await?
-                {
+                .await;
+                deferred.set_evaluating(false);
+
+                let action = match wait_res? {
                     CommitEvalWait::Action(action) => action,
                     CommitEvalWait::Early(outcome) => {
                         let (_site, _frames, disposition) = event.into_parts();
                         record_aborted_disposition(&io.control.broker, disposition).await;
-                        record_pending_wire_signals(&io.control.broker, &mut pending).await;
+                        deferred.record_wire_signals(&io.control.broker).await;
                         return Ok((drained, Some(outcome)));
                     }
                 };
@@ -468,11 +527,11 @@ async fn handle_commit_site(
                 match resolution {
                     CommitResolution::Continue => {}
                     CommitResolution::AbortWithRst => {
-                        record_pending_wire_signals(&io.control.broker, &mut pending).await;
+                        deferred.record_wire_signals(&io.control.broker).await;
                         return Ok((drained, Some(ExtendedFaultOutcome::AbortWithRst)));
                     }
                     CommitResolution::Disconnect => {
-                        record_pending_wire_signals(&io.control.broker, &mut pending).await;
+                        deferred.record_wire_signals(&io.control.broker).await;
                         return Ok((drained, Some(ExtendedFaultOutcome::Disconnect)));
                     }
                 }

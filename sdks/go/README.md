@@ -80,7 +80,11 @@ if !res.OK {
 
 Use `pgsim.ReplaySidecar(...)` when you want a managed streaming sidecar instead of the one-shot `pgsim.Replay(...)` runner. Use `pgsim.Verify(ctx, traceDir, cmd, opts)` (or `pgsim.ReplayDir(t, ctx, traceDir, cmd, opts)` in Go tests) to replay a directory of `.trace` v1 files in deterministic filename order. `WithSetupSQL(...)` and `WithAttribution(...)` (`AttributionModeExplicit`, `AttributionModeDynamicSession`, `AttributionModeAutoAssign`) are available for `StartSidecar` and `ReplaySidecar`, and `Attribution` is supported on all runner option structs. In `dynamic_session` mode, `worker.BindTxSQL()` and `worker.BindSessionSQL()` return `SELECT set_config('application_name', 'pgsim:<id>', true|false)` helpers to bind a pooled transaction or session.
 
-Positive-int option fields (`MaxDporRuns`, `MaxSteps`, `MaxChoiceRuns`, `MaxIterations`, `YieldBudget`) are plain `int` where `0` uses the CLI default and `< 0` returns an error. Pointers (`pgsim.Ptr`) are kept only where `0` is a distinct valid value (`Seed`, `MaxPreemptions`, `MaxChoiceDepth`, `InitialSeeds`, `SweepOptions.MaxFaults`, `FuzzOptions.MaxFaults`).
+### Virtual SQL Clock
+
+Pass `WithClockInitialUs(us)` / `WithClockStepUs(us)` to `StartSidecar` or `ReplaySidecar`, or set `ClockInitialUs` / `ClockStepUs` on any runner option struct (`ExploreOptions`, `SweepOptions`, `FuzzOptions`, `ShrinkOptions`, `ReplayOptions`, `VerifyOptions`). `ClockInitialUs` is validated against `[MinSimTimestampMicros, MaxSimTimestampMicros]` (`0..=253_402_300_799_999_999`). Query or advance the virtual clock via `rpc.ClockNow(ctx)` / `rpc.AdvanceClock(ctx, deltaUs)` or `worker.ClockNow(ctx)` / `worker.AdvanceClock(ctx, deltaUs)` (the worker method tags `worker` on the RPC request). Execute `pgsim.VirtualClockSearchPathSQL` (also returned by `worker.VirtualClockSearchPathSQL()`) on sessions to route `NOW()` and `clock_timestamp()` to `pgsim_clock`. **Caveat:** SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` inside PostgreSQL's grammar and is not virtualized by `search_path`.
+
+Positive-int option fields (`MaxDporRuns`, `MaxSteps`, `MaxChoiceRuns`, `MaxIterations`, `YieldBudget`) are plain `int` where `0` uses the CLI default and `< 0` returns an error. Pointers (`pgsim.Ptr`) are kept only where `0` is a distinct valid value (`Seed`, `MaxPreemptions`, `MaxChoiceDepth`, `InitialSeeds`, `SweepOptions.MaxFaults`, `FuzzOptions.MaxFaults`, `ClockInitialUs`, `ClockStepUs`).
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz/replay`)
 

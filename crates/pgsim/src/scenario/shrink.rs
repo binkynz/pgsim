@@ -5,7 +5,9 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use pgsim_core::{choice, error as core_error, fault, ids, policy, shrink as core_shrink, trace};
+use pgsim_core::{
+    choice, clock, error as core_error, fault, ids, policy, shrink as core_shrink, trace,
+};
 use pgsim_proxy::config as proxy_config;
 
 use crate::{check, error, shrink, sim, sweep};
@@ -67,6 +69,7 @@ impl<'a> ScenarioShrink<'a> {
             fault_policy: self.scenario.fault_policy,
             pct_options: self.scenario.pct,
             estimated_steps: ids::EstimatedSteps::DEFAULT,
+            clock: self.scenario.config.proxy.clock,
         };
 
         shrink_with_lock_observation(self.scenario, self.recorded, shrink_ctx, |outcome| {
@@ -94,6 +97,10 @@ where
 
     if recorded.requires_relation_lock_observation() {
         shrink_ctx.lock_observation = proxy_config::LockObservationMode::WaitAndRelationLocks;
+    }
+
+    if let Some(cfg) = recorded.clock() {
+        shrink_ctx.clock = clock::ClockPolicy::Virtual(cfg);
     }
 
     shrink_with_evaluator(initial, |candidate| {
@@ -177,9 +184,9 @@ where
     .await
     .map_err(|err| match err {
         error::ShrinkError::Eval(sim_err) => sim_err,
-        error::ShrinkError::UnexpectedShrinkStep => error::SimError::Core(
-            core_error::CoreError::TraceCodec("unexpected shrink step".to_owned()),
-        ),
+        error::ShrinkError::UnexpectedShrinkStep => {
+            error::SimError::Core(core_error::CoreError::UnexpectedShrinkStep)
+        }
     })?;
 
     report.evaluations = report.evaluations.saturating_add(1);
@@ -227,11 +234,12 @@ async fn run_shrink_candidate(
     let workers: Vec<ids::WorkerId> = candidate.workers().iter().copied().collect();
 
     scenario
-        .builder_for_workers(
+        .builder_for_workers_with_clock(
             seed,
             shrink_ctx.lock_observation,
             Some(&workers),
             shrink_ctx.pct_options,
+            shrink_ctx.clock,
         )
         .policy(seed, sched_policy)
         .trace_mode(recorded_mode)
@@ -275,6 +283,7 @@ mod tests {
             fault_policy: fault::FaultPolicy::permissive(),
             pct_options: pct::PctOptions::new().yield_budget(custom_yield),
             estimated_steps: custom_steps,
+            clock: clock::ClockPolicy::WallClock,
         };
         let candidate = core_shrink::ShrinkCandidate::new(
             BTreeSet::from([ids::WorkerId(1)]),
@@ -284,7 +293,8 @@ mod tests {
                 kind: fault::FaultKind::SerializationFailure,
             }],
             Vec::new(),
-        );
+        )
+        .unwrap();
 
         let (sched_policy, recorded_mode, fault_plan) = build_shrink_policy_and_plan(
             ids::Seed(9),
@@ -296,7 +306,7 @@ mod tests {
         assert_eq!(fault_plan.policy(), fault::FaultPolicy::permissive());
         assert_eq!(recorded_mode, policy::ExplorationMode::Pct);
         match sched_policy {
-            core_shrink::ShrinkSchedulePolicy::Coverage(inner) => {
+            core_shrink::ShrinkSchedulePolicy::Coverage { inner, .. } => {
                 assert_eq!(inner.pct().config().yield_budget, custom_yield);
                 assert_eq!(inner.pct().config().estimated_steps, custom_steps);
             }
@@ -337,7 +347,8 @@ mod tests {
                 step: ids::StepIndex(0),
                 next_worker: ids::WorkerId(2),
             }],
-        );
+        )
+        .unwrap();
         let calls = AtomicUsize::new(0);
 
         let outcome = shrink_with_evaluator(initial.clone(), |_| {
@@ -372,7 +383,8 @@ mod tests {
                 kind: fault::FaultKind::Disconnect,
             }],
             Vec::new(),
-        );
+        )
+        .unwrap();
         let calls = AtomicUsize::new(0);
         let sample_trace = trace::Trace::new(
             ids::Seed(3),

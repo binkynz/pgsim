@@ -146,6 +146,7 @@ impl<'a> ScenarioExplore<'a> {
             fault_policy: self.scenario.fault_policy,
             pct_options: self.scenario.pct,
             estimated_steps: ids::EstimatedSteps::DEFAULT,
+            clock: self.scenario.config.proxy.clock,
         };
         let (shrunk, saved_path) = super::finalize_failing_run(
             self.scenario,

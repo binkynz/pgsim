@@ -37,6 +37,10 @@ name = "deadlock_order"
 path = "deadlock_order.rs"
 
 [[example]]
+name = "lease_expiry"
+path = "lease_expiry.rs"
+
+[[example]]
 name = "lost_update"
 path = "lost_update.rs"
 

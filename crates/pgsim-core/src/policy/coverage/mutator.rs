@@ -32,6 +32,67 @@ pub enum MutationKind {
     SpliceInputs,
 }
 
+/// Unary mutation operator that does not require a secondary splice parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SingleMutationKind {
+    /// Replace the PCT scheduling seed with a fresh pseudorandom seed.
+    ReseedSchedule,
+    /// Perturb the PCT preemption bound within `0..=max_preemption_bound`.
+    PerturbPreemptionBound,
+    /// Perturb the spin-poller yield budget within `1..=max_yield_budget`.
+    PerturbYieldBudget,
+    /// Insert one policy-permitted, site-compatible fault at an observed site.
+    AddFault,
+    /// Remove one scheduled fault from the input.
+    RemoveFault,
+    /// Switch an existing scheduled fault to another permitted, compatible fault kind.
+    MutateFaultKind,
+    /// Flip or extend a forced `any()` choice prefix within observed domain bounds.
+    MutateChoicePrefix,
+    /// Add, replace, or remove a per-step worker override within observed workers and steps.
+    MutatePreemptionOverride,
+}
+
+impl SingleMutationKind {
+    /// Returns the corresponding [`MutationKind`] tag.
+    #[must_use]
+    pub const fn kind(self) -> MutationKind {
+        match self {
+            Self::ReseedSchedule => MutationKind::ReseedSchedule,
+            Self::PerturbPreemptionBound => MutationKind::PerturbPreemptionBound,
+            Self::PerturbYieldBudget => MutationKind::PerturbYieldBudget,
+            Self::AddFault => MutationKind::AddFault,
+            Self::RemoveFault => MutationKind::RemoveFault,
+            Self::MutateFaultKind => MutationKind::MutateFaultKind,
+            Self::MutateChoicePrefix => MutationKind::MutateChoicePrefix,
+            Self::MutatePreemptionOverride => MutationKind::MutatePreemptionOverride,
+        }
+    }
+}
+
+/// Validated mutation operation ensuring splice always carries a secondary parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MutationOp<'a> {
+    /// Apply a unary mutation to the base input.
+    Single(SingleMutationKind),
+    /// Splice fields from the base input and `partner`.
+    Splice(&'a super::EvolutionInput),
+}
+
+impl MutationOp<'_> {
+    /// Returns the corresponding [`MutationKind`] tag.
+    #[must_use]
+    pub const fn kind(&self) -> MutationKind {
+        match self {
+            Self::Single(single) => single.kind(),
+            Self::Splice(_) => MutationKind::SpliceInputs,
+        }
+    }
+}
+
 /// Unique key identifying a fault site within a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SiteId {
@@ -39,15 +100,7 @@ struct SiteId {
     index: ids::SiteIndex,
 }
 
-/// Unique key identifying a fault site within a worker and site kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct SiteKey {
-    worker: ids::WorkerId,
-    index: ids::SiteIndex,
-    kind: fault::SiteKind,
-}
-
-/// Deduplicated observations accumulated for a single [`SiteKey`].
+/// Deduplicated observations accumulated for a single `(SiteId, SiteKind)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SiteRecord {
     isolation: fault::IsolationLevel,
@@ -55,9 +108,12 @@ struct SiteRecord {
 }
 
 /// Observed runtime universe constraining valid mutations.
+///
+/// Indexed by [`SiteId`] with a nested per-[`fault::SiteKind`] map so site-ID lookups are
+/// logarithmic while preserving distinct isolation tracking across site kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObservedUniverse {
-    sites: BTreeMap<SiteKey, SiteRecord>,
+    sites: BTreeMap<SiteId, BTreeMap<fault::SiteKind, SiteRecord>>,
     choice_domains: BTreeMap<choice::ChoiceIndex, choice::ChoiceDomain>,
     workers: BTreeSet<ids::WorkerId>,
     max_step: ids::StepIndex,
@@ -83,20 +139,23 @@ impl ObservedUniverse {
         }
 
         for site in &feedback.observed_sites {
-            let key = SiteKey {
+            let id = SiteId {
                 worker: site.worker,
                 index: site.index,
-                kind: site.kind,
             };
             let observed_isolation = site.isolation.unwrap_or(feedback.isolation);
 
             self.sites
-                .entry(key)
+                .entry(id)
+                .or_default()
+                .entry(site.kind)
                 .and_modify(|record| {
-                    // Keep the strictest (lowest) isolation level seen for this site key so later
+                    // Keep the strictest (lowest) isolation level seen for this site kind so later
                     // runs under higher isolation never unlock 40001 on sites observed lower.
                     record.isolation = record.isolation.min(observed_isolation);
-                    if site.sql_fingerprint.is_some() {
+                    // Preserve the first observed non-empty fingerprint so later runs cannot
+                    // silently clobber it.
+                    if record.sql_fingerprint.is_none() {
                         record.sql_fingerprint = site.sql_fingerprint;
                     }
                 })
@@ -124,16 +183,7 @@ impl ObservedUniverse {
     }
 
     fn distinct_site_ids(&self) -> Vec<SiteId> {
-        let ids: BTreeSet<SiteId> = self
-            .sites
-            .keys()
-            .map(|key| SiteId {
-                worker: key.worker,
-                index: key.index,
-            })
-            .collect();
-
-        ids.into_iter().collect()
+        self.sites.keys().copied().collect()
     }
 }
 
@@ -166,62 +216,58 @@ impl Mutator {
         self.universe.observe(feedback);
     }
 
-    /// Selects an applicable [`MutationKind`] deterministically and applies it to `base`.
+    /// Selects an applicable [`MutationOp`] deterministically and applies it to `base`.
     pub fn mutate(
         &self,
         rng: &mut ChaCha8Rng,
         base: &super::EvolutionInput,
         splice_partner: Option<&super::EvolutionInput>,
     ) -> (super::EvolutionInput, MutationKind) {
-        let applicable = self.applicable_mutations(base, splice_partner.is_some());
+        let applicable = self.applicable_mutations(base, splice_partner);
         let pick = ids::sample_usize(rng, applicable.len());
-        let kind = applicable[pick];
-        let child = self.apply_mutation(rng, kind, base, splice_partner);
+        let op = applicable[pick];
+        let kind = op.kind();
+        let child = self.apply_mutation(rng, op, base);
 
         (child, kind)
     }
 
-    /// Applies a specific [`MutationKind`] deterministically to `base`.
+    /// Applies a validated [`MutationOp`] deterministically to `base`.
     pub fn apply_mutation(
         &self,
         rng: &mut ChaCha8Rng,
-        kind: MutationKind,
+        op: MutationOp<'_>,
         base: &super::EvolutionInput,
-        splice_partner: Option<&super::EvolutionInput>,
     ) -> super::EvolutionInput {
         let mut child = base.clone();
 
-        match kind {
-            MutationKind::ReseedSchedule => {
+        match op {
+            MutationOp::Single(SingleMutationKind::ReseedSchedule) => {
                 child.seed = ids::Seed(rng.next_u64());
             }
-            MutationKind::PerturbPreemptionBound => {
+            MutationOp::Single(SingleMutationKind::PerturbPreemptionBound) => {
                 child.max_preemptions = self.sample_preemption_bound(rng, base.max_preemptions);
             }
-            MutationKind::PerturbYieldBudget => {
+            MutationOp::Single(SingleMutationKind::PerturbYieldBudget) => {
                 child.yield_budget = self.sample_yield_budget(rng, base.yield_budget);
             }
-            MutationKind::AddFault => {
+            MutationOp::Single(SingleMutationKind::AddFault) => {
                 self.apply_add_fault(rng, &mut child);
             }
-            MutationKind::RemoveFault => {
+            MutationOp::Single(SingleMutationKind::RemoveFault) => {
                 self.apply_remove_fault(rng, &mut child);
             }
-            MutationKind::MutateFaultKind => {
+            MutationOp::Single(SingleMutationKind::MutateFaultKind) => {
                 self.apply_mutate_fault_kind(rng, &mut child);
             }
-            MutationKind::MutateChoicePrefix => {
+            MutationOp::Single(SingleMutationKind::MutateChoicePrefix) => {
                 self.apply_mutate_choice_prefix(rng, &mut child);
             }
-            MutationKind::MutatePreemptionOverride => {
+            MutationOp::Single(SingleMutationKind::MutatePreemptionOverride) => {
                 self.apply_mutate_preemption_override(rng, &mut child);
             }
-            MutationKind::SpliceInputs => {
-                if let Some(partner) = splice_partner {
-                    child = self.apply_splice(rng, base, partner);
-                } else {
-                    child.seed = ids::Seed(rng.next_u64());
-                }
+            MutationOp::Splice(partner) => {
+                child = self.apply_splice(rng, base, partner);
             }
         }
 
@@ -233,15 +279,19 @@ impl Mutator {
     /// Returns deduplicated observed fault sites in deterministic key order.
     #[must_use]
     pub fn observed_sites(&self) -> Vec<fault::FaultSite> {
-        self.universe
-            .sites
-            .iter()
-            .map(|(&key, record)| {
-                fault::FaultSite::new(key.worker, key.index, key.kind)
-                    .with_fingerprint(record.sql_fingerprint)
-                    .with_isolation(Some(record.isolation))
-            })
-            .collect()
+        let mut out = Vec::new();
+
+        for (&id, kinds) in &self.universe.sites {
+            for (&kind, record) in kinds {
+                out.push(
+                    fault::FaultSite::new(id.worker, id.index, kind)
+                        .with_fingerprint(record.sql_fingerprint)
+                        .with_isolation(Some(record.isolation)),
+                );
+            }
+        }
+
+        out
     }
 
     /// Returns all observed worker identifiers.
@@ -282,30 +332,30 @@ impl Mutator {
     }
 
     fn is_fault_permitted_at_site(&self, kind: fault::FaultKind, site: &fault::FaultSite) -> bool {
-        let effective_isolation = site.isolation.unwrap_or(self.universe.default_isolation);
-
-        site.kind.allows(kind)
-            && matches!(
-                self.config
-                    .fault
-                    .fault_policy
-                    .permits(kind, effective_isolation),
-                fault::FaultPermission::Allowed
-            )
+        matches!(
+            self.config
+                .fault
+                .fault_policy
+                .permits_at(kind, site, self.universe.default_isolation),
+            fault::FaultPermission::Allowed
+        )
     }
 
     fn is_fault_permitted_at_id(&self, kind: fault::FaultKind, id: SiteId) -> bool {
-        self.universe.sites.iter().any(|(key, record)| {
-            key.worker == id.worker
-                && key.index == id.index
-                && key.kind.allows(kind)
-                && matches!(
-                    self.config
-                        .fault
-                        .fault_policy
-                        .permits(kind, record.isolation),
+        self.universe.sites.get(&id).is_some_and(|kinds| {
+            kinds.iter().any(|(&site_kind, record)| {
+                let site = fault::FaultSite::new(id.worker, id.index, site_kind)
+                    .with_isolation(Some(record.isolation));
+
+                matches!(
+                    self.config.fault.fault_policy.permits_at(
+                        kind,
+                        &site,
+                        self.universe.default_isolation
+                    ),
                     fault::FaultPermission::Allowed
                 )
+            })
         })
     }
 
@@ -356,28 +406,28 @@ impl Mutator {
             .collect()
     }
 
-    fn applicable_mutations(
+    fn applicable_mutations<'a>(
         &self,
         base: &super::EvolutionInput,
-        has_partner: bool,
-    ) -> Vec<MutationKind> {
+        splice_partner: Option<&'a super::EvolutionInput>,
+    ) -> Vec<MutationOp<'a>> {
         let mut ops = vec![
-            MutationKind::ReseedSchedule,
-            MutationKind::PerturbPreemptionBound,
-            MutationKind::PerturbYieldBudget,
+            MutationOp::Single(SingleMutationKind::ReseedSchedule),
+            MutationOp::Single(SingleMutationKind::PerturbPreemptionBound),
+            MutationOp::Single(SingleMutationKind::PerturbYieldBudget),
         ];
 
         if base.faults.len() < self.config.fault.faults.max_per_run()
             && !self.addable_sites(base).is_empty()
         {
-            ops.push(MutationKind::AddFault);
+            ops.push(MutationOp::Single(SingleMutationKind::AddFault));
         }
 
         if !base.faults.is_empty() {
-            ops.push(MutationKind::RemoveFault);
+            ops.push(MutationOp::Single(SingleMutationKind::RemoveFault));
 
             if !self.mutatable_fault_indices(base).is_empty() {
-                ops.push(MutationKind::MutateFaultKind);
+                ops.push(MutationOp::Single(SingleMutationKind::MutateFaultKind));
             }
         }
 
@@ -385,15 +435,17 @@ impl Mutator {
             .eligible_choice_domains(base.choice_prefix.len())
             .is_empty()
         {
-            ops.push(MutationKind::MutateChoicePrefix);
+            ops.push(MutationOp::Single(SingleMutationKind::MutateChoicePrefix));
         }
 
         if !self.universe.workers.is_empty() && self.universe.max_step.get() > 0 {
-            ops.push(MutationKind::MutatePreemptionOverride);
+            ops.push(MutationOp::Single(
+                SingleMutationKind::MutatePreemptionOverride,
+            ));
         }
 
-        if has_partner {
-            ops.push(MutationKind::SpliceInputs);
+        if let Some(partner) = splice_partner {
+            ops.push(MutationOp::Splice(partner));
         }
 
         ops

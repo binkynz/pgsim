@@ -4,6 +4,7 @@
 
 mod archetypes;
 mod attribution;
+mod clock;
 mod coverage;
 mod explore;
 mod protocol_stress;

@@ -123,3 +123,119 @@ export function freezeJsonObject(
 
   return Object.freeze(out);
 }
+
+function skipJsonWhitespace(text: string, index: number): number {
+  let i = index;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function scanJsonStringEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x5c) {
+      i += 2;
+    } else if (ch === 0x22) {
+      return i + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return text.length;
+}
+
+function skipJsonValue(text: string, start: number): number {
+  const ch = text.charCodeAt(start);
+  if (ch === 0x22) {
+    return scanJsonStringEnd(text, start);
+  }
+  if (ch === 0x7b || ch === 0x5b) {
+    let depth = 1;
+    let i = start + 1;
+    while (i < text.length && depth > 0) {
+      const c = text.charCodeAt(i);
+      if (c === 0x22) {
+        i = scanJsonStringEnd(text, i);
+        continue;
+      }
+      if (c === 0x7b || c === 0x5b) {
+        depth += 1;
+      } else if (c === 0x7d || c === 0x5d) {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    return i;
+  }
+
+  let i = start;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (
+      c === 0x20 ||
+      c === 0x09 ||
+      c === 0x0a ||
+      c === 0x0d ||
+      c === 0x2c ||
+      c === 0x7d
+    ) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Extract the exact raw JSON token for a top-level object member from a string
+ * already validated by `JSON.parse` as a plain object.
+ *
+ * Preserves full integer precision beyond `Number.MAX_SAFE_INTEGER` (such as
+ * microsecond timestamps up to year 9999 and `u64` deltas) on Node 20.11+ without
+ * relying on `JSON.parse` reviver `context.source`.
+ */
+export function extractTopLevelJsonValueToken(json: string, targetKey: string): string | null {
+  let i = skipJsonWhitespace(json, 0);
+  if (json.charCodeAt(i) !== 0x7b) {
+    return null;
+  }
+  i += 1;
+
+  let found: string | null = null;
+  while (i < json.length) {
+    i = skipJsonWhitespace(json, i);
+    if (json.charCodeAt(i) === 0x7d) {
+      break;
+    }
+
+    const keyEnd = scanJsonStringEnd(json, i);
+    const key = JSON.parse(json.slice(i, keyEnd)) as string;
+    i = skipJsonWhitespace(json, keyEnd);
+    if (json.charCodeAt(i) !== 0x3a) {
+      return null;
+    }
+    i = skipJsonWhitespace(json, i + 1);
+
+    const valueEnd = skipJsonValue(json, i);
+    if (key === targetKey) {
+      found = json.slice(i, valueEnd);
+    }
+
+    i = skipJsonWhitespace(json, valueEnd);
+    if (json.charCodeAt(i) === 0x2c) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+
+  return found;
+}

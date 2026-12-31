@@ -6,7 +6,7 @@
 //! [`pipeline::ConnectionPipeline::on_backend`] so async `NotificationResponse`/`NoticeResponse`/
 //! `ParameterStatus`/`FATAL` frames never stall in kernel buffers.
 
-use std::{collections::VecDeque, future::Future};
+use std::future::Future;
 
 use pgsim_core::{fault, ids};
 use pgwire_core::{frame, frontend};
@@ -46,13 +46,6 @@ enum StepPoll<T> {
     Stop(ShutdownDisposition),
 }
 
-/// Whether a commit boundary is currently awaiting broker fault evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitEvalState {
-    Idle,
-    Evaluating,
-}
-
 /// Single-task driver for one authenticated managed worker connection.
 pub(super) struct ManagedConnection {
     conn: ids::ConnectionId,
@@ -62,8 +55,7 @@ pub(super) struct ManagedConnection {
     control: connection::SessionControl,
     sockets: connection::ProxySockets,
     pipeline: pipeline::ConnectionPipeline,
-    deferred_backend: VecDeque<faults::PendingBackendItem>,
-    eval_state: CommitEvalState,
+    deferred_backend: faults::DeferredBackend,
     probe_deadline: Option<Instant>,
 }
 
@@ -100,8 +92,7 @@ impl ManagedConnection {
             control: connection::SessionControl::new(broker),
             sockets: parts.sockets,
             pipeline,
-            deferred_backend: VecDeque::new(),
-            eval_state: CommitEvalState::Idle,
+            deferred_backend: faults::DeferredBackend::new(),
             probe_deadline: None,
         })
     }
@@ -117,10 +108,7 @@ impl ManagedConnection {
     }
 
     async fn apply_pending_binding(&mut self) -> Result<(), error::ProxyError> {
-        if !self.pipeline.is_idle()
-            || !self.deferred_backend.is_empty()
-            || self.eval_state != CommitEvalState::Idle
-        {
+        if !self.pipeline.is_idle() || !self.deferred_backend.is_idle() {
             return Ok(());
         }
 
@@ -154,7 +142,8 @@ impl ManagedConnection {
         async move {
             let disposition = self.drive_loop().await;
 
-            faults::record_pending_wire_signals(&self.control.broker, &mut self.deferred_backend)
+            self.deferred_backend
+                .record_wire_signals(&self.control.broker)
                 .await;
             for signals in self.pipeline.drain_wire_signals() {
                 self.control.broker.record_wire_signals(signals).await;
@@ -176,7 +165,7 @@ impl ManagedConnection {
                 return ShutdownDisposition::Clean;
             }
 
-            if !self.deferred_backend.is_empty() {
+            if self.deferred_backend.has_pending() {
                 match self.drain_deferred_backend().await {
                     Ok(LoopAction::Continue) => {
                         if let Err(err) = self.apply_pending_binding().await {
@@ -335,7 +324,7 @@ impl ManagedConnection {
 
         // Drain any prior commit sites and buffered frames captured during evaluate_site before
         // executing a fault or forwarding a new unit so responses remain strictly ordered.
-        if !self.deferred_backend.is_empty()
+        if self.deferred_backend.has_pending()
             && let LoopAction::Stop(disp) = self.drain_deferred_backend().await?
         {
             return Ok(LoopAction::Stop(disp));
@@ -421,7 +410,7 @@ impl ManagedConnection {
         tokio::pin!(fut);
 
         loop {
-            if !self.deferred_backend.is_empty() {
+            if self.deferred_backend.has_pending() {
                 match self.drain_deferred_backend().await {
                     Ok(LoopAction::Continue) => {}
                     Ok(LoopAction::Stop(disp)) => return BrokerWait::Stop(disp),
@@ -497,7 +486,7 @@ impl ManagedConnection {
                     };
                     match self.handle_backend_frame(frame).await {
                         Ok(LoopAction::Continue) => {
-                            if break_on_deferred && !self.deferred_backend.is_empty() {
+                            if break_on_deferred && self.deferred_backend.has_pending() {
                                 return StepPoll::DrainDeferred;
                             }
                         }
@@ -520,8 +509,7 @@ impl ManagedConnection {
         &mut self,
         frame: frame::RawFrame,
     ) -> Result<LoopAction, error::ProxyError> {
-        let must_defer =
-            self.eval_state == CommitEvalState::Evaluating || !self.deferred_backend.is_empty();
+        let must_defer = self.deferred_backend.should_defer();
 
         match self.pipeline.on_backend(&frame)? {
             pipeline::BackendOutcome::Continue {
@@ -578,13 +566,10 @@ impl ManagedConnection {
     async fn drain_deferred_backend(&mut self) -> Result<LoopAction, error::ProxyError> {
         let peer = self.bound_peer();
 
-        while let Some(step) = faults::drain_next_pending_item(
-            peer,
-            &self.control,
-            &mut self.sockets.client.writer,
-            &mut self.deferred_backend,
-        )
-        .await?
+        while let Some(step) = self
+            .deferred_backend
+            .drain_next(peer, &self.control, &mut self.sockets.client.writer)
+            .await?
         {
             match step {
                 faults::PendingItemStep::Continued => {}
@@ -640,9 +625,9 @@ impl ManagedConnection {
         );
         tokio::pin!(eval_fut);
 
-        self.eval_state = CommitEvalState::Evaluating;
+        self.deferred_backend.set_evaluating(true);
         let wait_outcome = self.poll_broker_deferring_nested(eval_fut).await;
-        self.eval_state = CommitEvalState::Idle;
+        self.deferred_backend.set_evaluating(false);
 
         let action = match wait_outcome {
             BrokerWait::Ready(res) => res?,
@@ -666,19 +651,15 @@ impl ManagedConnection {
         Ok(match resolution {
             faults::CommitResolution::Continue => LoopAction::Continue,
             faults::CommitResolution::AbortWithRst => {
-                faults::record_pending_wire_signals(
-                    &self.control.broker,
-                    &mut self.deferred_backend,
-                )
-                .await;
+                self.deferred_backend
+                    .record_wire_signals(&self.control.broker)
+                    .await;
                 LoopAction::Stop(ShutdownDisposition::AbortWithRst)
             }
             faults::CommitResolution::Disconnect => {
-                faults::record_pending_wire_signals(
-                    &self.control.broker,
-                    &mut self.deferred_backend,
-                )
-                .await;
+                self.deferred_backend
+                    .record_wire_signals(&self.control.broker)
+                    .await;
                 LoopAction::Stop(ShutdownDisposition::Clean)
             }
         })

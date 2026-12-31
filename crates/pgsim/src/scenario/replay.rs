@@ -7,7 +7,7 @@ use std::{
 };
 
 use pgsim_core::{
-    choice,
+    choice, clock,
     policy::{pct, scripted},
     trace,
 };
@@ -108,8 +108,12 @@ pub(super) async fn execute_without_setup(
         scenario.config.proxy.lock_observation
     };
 
+    let clock_policy = recorded
+        .clock()
+        .map_or(scenario.config.proxy.clock, clock::ClockPolicy::Virtual);
+
     let base = scenario
-        .builder_for_workers(seed, lock_obs, Some(&workers), scenario.pct)
+        .builder_for_workers_with_clock(seed, lock_obs, Some(&workers), scenario.pct, clock_policy)
         .fault_injector(fault_plan);
 
     let outcome = match divergence {

@@ -180,6 +180,13 @@ impl pg_control::ControlBackend for GatedControl {
     ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn sync_virtual_clock(
+        &self,
+        _now: pgsim_core::clock::SimTimestamp,
+    ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Minimal raw TCP PostgreSQL v3.0 wire client using `pgwire_core` typed encoders/decoders.

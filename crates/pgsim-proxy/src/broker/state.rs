@@ -2,9 +2,11 @@
 //! shutdown channel, and broker health (with arrival-wait timer embedded when healthy) without
 //! performing any `.await`.
 
-use std::{fmt, sync::Arc};
+use std::{collections::VecDeque, fmt, sync::Arc};
 
-use pgsim_core::{choice, coordinator, error as core_error, fault, ids, observer, policy, trace};
+use pgsim_core::{
+    choice, clock, coordinator, error as core_error, fault, ids, observer, policy, trace,
+};
 use pgwire_core::cancel;
 use tokio::sync::watch;
 
@@ -179,20 +181,158 @@ impl BrokerHealth {
     }
 }
 
-/// Grouped deterministic scheduling, fault injection, and choice engines owned by [`BrokerState`].
+/// Grouped deterministic scheduling, fault injection, choice, and virtual-clock engines owned by
+/// [`BrokerState`].
 struct SimEngines<P, O, F> {
     coordinator: coordinator::Coordinator<P, observer::Tee<observer::TraceRecorder, O>>,
     fault_injector: F,
     choice_oracle: Box<dyn choice::ChoiceOracle + Send>,
+    clock: clock::SimClock,
 }
 
-/// Monotonic cursor for deterministic worker ID minting in `AttributionMode::AutoAssign`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum AutoAssignCursor {
+/// Pending FIFO virtual-clock sync queued behind an active `SyncVirtualClock` effect.
+struct PendingClockSync {
+    now: clock::SimTimestamp,
+    reply: effects::SyncClockReply,
+}
+
+/// Outcome returned by [`ClockSyncState::finish`] for [`BrokerState`] to act on.
+enum ClockSyncCompletion {
+    /// No more sync effects remain queued; the state machine is now [`ClockSyncState::Idle`].
+    Drained,
+    /// Follow-up `SyncVirtualClock` effect to dispatch while remaining [`ClockSyncState::InFlight`].
+    NextEffect(effects::BrokerEffect),
+    /// The active sync failed; the state machine has transitioned to [`ClockSyncState::Idle`] and
+    /// detached pending waiters so [`BrokerState`] can fail them with its retained fatal error.
+    Failed {
+        err: Arc<error::ProxyError>,
+        pending: VecDeque<PendingClockSync>,
+    },
+}
+
+/// FIFO serialization state for out-of-band `SyncVirtualClock` control effects.
+///
+/// The pending queue exists only in [`ClockSyncState::InFlight`], making an idle state with
+/// queued sync requests unrepresentable.
+#[derive(Default)]
+enum ClockSyncState {
+    /// No `SyncVirtualClock` effect is currently executing.
     #[default]
-    Disabled,
-    Next(u32),
-    Exhausted,
+    Idle,
+    /// A `SyncVirtualClock` effect is in flight, with FIFO-ordered follow-ups waiting behind it.
+    InFlight { queue: VecDeque<PendingClockSync> },
+}
+
+impl ClockSyncState {
+    const fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+
+    fn enqueue(
+        &mut self,
+        now: clock::SimTimestamp,
+        reply: effects::SyncClockReply,
+    ) -> Option<effects::BrokerEffect> {
+        match self {
+            Self::InFlight { queue } => {
+                queue.push_back(PendingClockSync { now, reply });
+                None
+            }
+            Self::Idle => {
+                *self = Self::InFlight {
+                    queue: VecDeque::new(),
+                };
+                Some(effects::BrokerEffect::SyncVirtualClock { now, reply })
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<(), error::ProxyError>,
+        reply: effects::SyncClockReply,
+    ) -> ClockSyncCompletion {
+        let failed_err = result.err().map(Arc::new);
+        let reply_res = failed_err
+            .as_ref()
+            .map_or(Ok(()), |err| Err(error::ProxyError::clone_fatal(err)));
+
+        match reply {
+            effects::SyncClockReply::Caller { now, reply } => {
+                let _ = reply.send(reply_res.map(|()| now));
+            }
+            effects::SyncClockReply::StepComplete { reply } => {
+                let _ = reply.send(reply_res);
+            }
+        }
+
+        if let Some(err) = failed_err {
+            let pending = match std::mem::replace(self, Self::Idle) {
+                Self::InFlight { queue } => queue,
+                Self::Idle => VecDeque::new(),
+            };
+
+            return ClockSyncCompletion::Failed { err, pending };
+        }
+
+        match self {
+            Self::InFlight { queue } => {
+                if let Some(next) = queue.pop_front() {
+                    ClockSyncCompletion::NextEffect(effects::BrokerEffect::SyncVirtualClock {
+                        now: next.now,
+                        reply: next.reply,
+                    })
+                } else {
+                    *self = Self::Idle;
+                    ClockSyncCompletion::Drained
+                }
+            }
+            Self::Idle => ClockSyncCompletion::Drained,
+        }
+    }
+
+    fn fail_pending(
+        pending: VecDeque<PendingClockSync>,
+        mut make_err: impl FnMut() -> error::ProxyError,
+    ) {
+        for item in pending {
+            let err = make_err();
+
+            match item.reply {
+                effects::SyncClockReply::Caller { reply, .. } => {
+                    let _ = reply.send(Err(err));
+                }
+                effects::SyncClockReply::StepComplete { reply } => {
+                    let _ = reply.send(Err(err));
+                }
+            }
+        }
+    }
+}
+
+/// Runtime attribution state embedding the [`ids::WorkerId`] cursor directly inside the
+/// `AutoAssign` variant so mode/cursor mismatches are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttributionState {
+    Static,
+    DynamicSession,
+    AutoAssign {
+        config: config::AutoAssignConfig,
+        next: Option<ids::WorkerId>,
+    },
+}
+
+impl AttributionState {
+    const fn from_mode(mode: config::AttributionMode) -> Self {
+        match mode {
+            config::AttributionMode::Explicit => Self::Static,
+            config::AttributionMode::DynamicSession => Self::DynamicSession,
+            config::AttributionMode::AutoAssign(config) => Self::AutoAssign {
+                config,
+                next: Some(config.first_worker),
+            },
+        }
+    }
 }
 
 /// Pure synchronous state machine for [`broker::SimBroker`].
@@ -203,7 +343,8 @@ pub(super) struct BrokerState<P, O, F> {
     config: broker::BrokerConfig,
     engines: SimEngines<P, O, F>,
     connections: connections::ConnectionRegistry,
-    auto_assign_cursor: AutoAssignCursor,
+    attribution: AttributionState,
+    clock_sync: ClockSyncState,
     ledger: ledger::RunLedger,
     shutdown_tx: watch::Sender<broker::ShutdownSignal>,
     health: BrokerHealth,
@@ -236,10 +377,8 @@ where
         shutdown_tx: watch::Sender<broker::ShutdownSignal>,
     ) -> Self {
         let seed = config.seed;
-        let auto_assign_cursor = match config.proxy.attribution {
-            config::AttributionMode::AutoAssign(cfg) => AutoAssignCursor::Next(cfg.first_worker.0),
-            _ => AutoAssignCursor::Disabled,
-        };
+        let clock = clock::SimClock::new(config.proxy.clock);
+        let attribution = AttributionState::from_mode(config.proxy.attribution);
         let unified_coordinator =
             coordinator.map_observer(|obs| observer::Tee::new(observer::TraceRecorder::new(), obs));
 
@@ -249,9 +388,11 @@ where
                 coordinator: unified_coordinator,
                 fault_injector,
                 choice_oracle: Box::new(choice::SeededChoices::new(seed)),
+                clock,
             },
             connections: connections::ConnectionRegistry::new(),
-            auto_assign_cursor,
+            attribution,
+            clock_sync: ClockSyncState::default(),
             ledger: ledger::RunLedger::new(),
             shutdown_tx,
             health: BrokerHealth::healthy(),
@@ -356,6 +497,7 @@ where
             handle::BrokerCmd::Fault(sub) => self.handle_fault_cmd(sub),
             handle::BrokerCmd::Control(sub) => self.handle_control_cmd(sub, &mut out),
             handle::BrokerCmd::Choice(sub) => self.handle_choice_cmd(sub),
+            handle::BrokerCmd::Clock(sub) => self.handle_clock_cmd(sub, &mut out),
         }
 
         if self.health.should_stop_immediately()
@@ -413,13 +555,28 @@ where
                 completion,
                 snapshot,
                 reply,
-            } => {
-                let res = self.finish_step_locks(conn, worker, step, completion, snapshot);
-                let _ = reply.send(res);
-                if self.health.is_healthy() {
-                    self.pump_decisions(&mut out);
+            } => match self.finish_step_locks(conn, worker, step, completion, snapshot) {
+                Ok(Some(now)) => {
+                    if let Some(effect) = self
+                        .clock_sync
+                        .enqueue(now, effects::SyncClockReply::StepComplete { reply })
+                    {
+                        out.push(effect);
+                    }
                 }
-            }
+                Ok(None) => {
+                    let _ = reply.send(Ok(()));
+                    if self.health.is_healthy() {
+                        self.pump_decisions(&mut out);
+                    }
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    if self.health.is_healthy() {
+                        self.pump_decisions(&mut out);
+                    }
+                }
+            },
             effects::ControlEvent::TerminateFinished {
                 conn,
                 worker,
@@ -427,6 +584,20 @@ where
                 reply,
             } => {
                 self.finish_terminate(conn, worker, result, reply, &mut out);
+            }
+            effects::ControlEvent::VirtualClockSynced { result, reply } => {
+                match self.clock_sync.finish(result, reply) {
+                    ClockSyncCompletion::NextEffect(effect) => out.push(effect),
+                    ClockSyncCompletion::Failed { err, pending } => {
+                        self.record_fatal_arc(err);
+                        ClockSyncState::fail_pending(pending, || self.clone_current_fatal());
+                    }
+                    ClockSyncCompletion::Drained => {
+                        if self.health.is_healthy() {
+                            self.pump_decisions(&mut out);
+                        }
+                    }
+                }
             }
             effects::ControlEvent::TaskPanicked(join_err) => {
                 self.record_fatal_error(error::ProxyError::TaskJoin(join_err));
@@ -462,16 +633,26 @@ where
         self.connections.drain_all_waiters();
 
         let final_step = self.engines.coordinator.current_step();
+        let clock_config = self.engines.clock.config();
         let workers = self.connections.registered_workers();
         let (policy, tee) = self.engines.coordinator.into_parts();
         let (recorder, _ext_observer) = tee.into_parts();
-        let outcome = self.ledger.into_outcome(
-            recorder,
-            self.config.seed,
-            self.config.mode,
-            workers,
-            final_step,
-        );
+        let outcome = self
+            .ledger
+            .into_outcome(
+                recorder,
+                self.config.seed,
+                self.config.mode,
+                workers,
+                final_step,
+            )
+            .map(|mut out| {
+                if let Some(cfg) = clock_config {
+                    out.trace = out.trace.with_clock(cfg);
+                }
+
+                out
+            });
 
         broker::BrokerRunOutput { outcome, policy }
     }
@@ -526,6 +707,11 @@ where
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
             handle::BrokerCmd::Choice(handle::ChoiceCmd::Choose { reply, .. }) => {
+                let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
+            }
+            handle::BrokerCmd::Clock(
+                handle::ClockCmd::Now { reply } | handle::ClockCmd::Advance { reply, .. },
+            ) => {
                 let _ = reply.send(Err(error::ProxyError::clone_fatal(fatal)));
             }
             handle::BrokerCmd::Control(
@@ -651,6 +837,55 @@ where
         }
     }
 
+    fn handle_clock_cmd(&mut self, cmd: handle::ClockCmd, out: &mut Vec<effects::BrokerEffect>) {
+        match cmd {
+            handle::ClockCmd::Now { reply } => {
+                let res = self
+                    .engines
+                    .clock
+                    .now()
+                    .ok_or_else(|| core_error::CoreError::ClockNotVirtual.into());
+                let _ = reply.send(res);
+            }
+            handle::ClockCmd::Advance {
+                worker,
+                delta,
+                reply,
+            } => {
+                if let Some(worker_id) = worker
+                    && let Err(err) = self.ensure_worker_registered(worker_id)
+                {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+
+                let now = match self.engines.clock.advance(delta) {
+                    Ok(now) => now,
+                    Err(err) => {
+                        let _ = reply.send(Err(err.into()));
+                        return;
+                    }
+                };
+                let step = self.engines.coordinator.current_step();
+
+                self.engines
+                    .coordinator
+                    .emit_event(&trace::TraceEvent::ClockAdvanced {
+                        step,
+                        worker,
+                        delta_us: delta,
+                        now_us: now,
+                    });
+                if let Some(effect) = self
+                    .clock_sync
+                    .enqueue(now, effects::SyncClockReply::Caller { now, reply })
+                {
+                    out.push(effect);
+                }
+            }
+        }
+    }
+
     fn handle_control_cmd(
         &mut self,
         cmd: handle::ControlCmd,
@@ -745,54 +980,53 @@ where
         &mut self,
         pid: Option<cancel::BackendPid>,
     ) -> Result<(ids::ConnectionId, ids::WorkerId), error::ProxyError> {
-        let config::AttributionMode::AutoAssign(auto_cfg) = self.config.proxy.attribution else {
-            return Err(error::ProxyError::UnhandledSchedulerState {
-                context: "attach_auto_assigned",
-                state: format!("{:?}", self.config.proxy.attribution),
-            });
-        };
-
-        let mut candidate = match self.auto_assign_cursor {
-            AutoAssignCursor::Disabled => {
+        let (auto_cfg, mut next_opt) = match self.attribution {
+            AttributionState::AutoAssign { config, next } => (config, next),
+            AttributionState::Static | AttributionState::DynamicSession => {
                 return Err(error::ProxyError::UnhandledSchedulerState {
                     context: "attach_auto_assigned",
-                    state: "AutoAssignCursor::Disabled".to_owned(),
-                });
-            }
-            AutoAssignCursor::Next(next) => next,
-            AutoAssignCursor::Exhausted => {
-                return Err(error::ProxyError::WorkerIdExhausted {
-                    first_worker: auto_cfg.first_worker,
+                    state: format!("{:?}", self.attribution),
                 });
             }
         };
 
+        let mut candidate = next_opt.ok_or(error::ProxyError::WorkerIdExhausted {
+            first_worker: auto_cfg.first_worker,
+        })?;
+
         loop {
-            let worker = ids::WorkerId(candidate);
-            let taken = self.engines.coordinator.worker_state(worker).is_some()
-                || self.connections.has_worker(worker);
+            let taken = self.engines.coordinator.worker_state(candidate).is_some()
+                || self.connections.has_worker(candidate);
 
             if !taken {
-                self.auto_assign_cursor = match candidate.checked_add(1) {
-                    Some(next) => AutoAssignCursor::Next(next),
-                    None => AutoAssignCursor::Exhausted,
+                next_opt = candidate.0.checked_add(1).map(ids::WorkerId);
+                self.attribution = AttributionState::AutoAssign {
+                    config: auto_cfg,
+                    next: next_opt,
                 };
-                self.ensure_worker_registered(worker)?;
-                let conn = self.connections.attach(worker, pid);
+                self.ensure_worker_registered(candidate)?;
+                let conn = self.connections.attach(candidate, pid);
                 self.connections.set_worker_lifecycle(
-                    worker,
+                    candidate,
                     connections::WorkerLifecycle::AutoAssigned(auto_cfg.on_disconnect),
                 );
 
-                return Ok((conn, worker));
+                return Ok((conn, candidate));
             }
 
-            candidate = candidate.checked_add(1).ok_or_else(|| {
-                self.auto_assign_cursor = AutoAssignCursor::Exhausted;
-                error::ProxyError::WorkerIdExhausted {
-                    first_worker: auto_cfg.first_worker,
-                }
-            })?;
+            candidate = candidate
+                .0
+                .checked_add(1)
+                .map(ids::WorkerId)
+                .ok_or_else(|| {
+                    self.attribution = AttributionState::AutoAssign {
+                        config: auto_cfg,
+                        next: None,
+                    };
+                    error::ProxyError::WorkerIdExhausted {
+                        first_worker: auto_cfg.first_worker,
+                    }
+                })?;
         }
     }
 
@@ -1295,5 +1529,150 @@ where
     #[cfg(test)]
     pub(super) fn test_worker_for_pid(&self, pid: cancel::BackendPid) -> Option<ids::WorkerId> {
         self.connections.worker_for_pid(pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn ts(us: i64) -> clock::SimTimestamp {
+        clock::SimTimestamp::from_epoch_micros(us).unwrap()
+    }
+
+    #[test]
+    fn clock_sync_state_serializes_fifo_and_returns_to_idle() {
+        let mut state = ClockSyncState::default();
+        assert!(!state.is_in_flight());
+
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+
+        let first = state
+            .enqueue(
+                ts(10),
+                effects::SyncClockReply::Caller {
+                    now: ts(10),
+                    reply: tx1,
+                },
+            )
+            .expect("first enqueue emits immediately");
+        assert!(state.is_in_flight());
+        assert!(
+            state
+                .enqueue(ts(20), effects::SyncClockReply::StepComplete { reply: tx2 })
+                .is_none()
+        );
+        assert!(
+            state
+                .enqueue(
+                    ts(30),
+                    effects::SyncClockReply::Caller {
+                        now: ts(30),
+                        reply: tx3,
+                    },
+                )
+                .is_none()
+        );
+
+        let effects::BrokerEffect::SyncVirtualClock { now: n1, reply: r1 } = first else {
+            panic!("expected SyncVirtualClock");
+        };
+        assert_eq!(n1, ts(10));
+
+        let ClockSyncCompletion::NextEffect(second) = state.finish(Ok(()), r1) else {
+            panic!("expected queued second effect");
+        };
+        assert!(state.is_in_flight());
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), ts(10));
+
+        let effects::BrokerEffect::SyncVirtualClock { now: n2, reply: r2 } = second else {
+            panic!("expected SyncVirtualClock");
+        };
+        assert_eq!(n2, ts(20));
+
+        let ClockSyncCompletion::NextEffect(third) = state.finish(Ok(()), r2) else {
+            panic!("expected queued third effect");
+        };
+        assert!(state.is_in_flight());
+        rx2.blocking_recv().unwrap().unwrap();
+
+        let effects::BrokerEffect::SyncVirtualClock { now: n3, reply: r3 } = third else {
+            panic!("expected SyncVirtualClock");
+        };
+        assert_eq!(n3, ts(30));
+
+        assert!(matches!(
+            state.finish(Ok(()), r3),
+            ClockSyncCompletion::Drained
+        ));
+        assert!(!state.is_in_flight());
+        assert_eq!(rx3.blocking_recv().unwrap().unwrap(), ts(30));
+    }
+
+    #[test]
+    fn clock_sync_state_failure_resets_to_idle_and_fails_pending() {
+        let mut state = ClockSyncState::default();
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+
+        let first = state
+            .enqueue(
+                ts(100),
+                effects::SyncClockReply::Caller {
+                    now: ts(100),
+                    reply: tx1,
+                },
+            )
+            .expect("first enqueue emits immediately");
+        assert!(
+            state
+                .enqueue(
+                    ts(200),
+                    effects::SyncClockReply::StepComplete { reply: tx2 }
+                )
+                .is_none()
+        );
+        assert!(
+            state
+                .enqueue(
+                    ts(300),
+                    effects::SyncClockReply::Caller {
+                        now: ts(300),
+                        reply: tx3,
+                    },
+                )
+                .is_none()
+        );
+
+        let effects::BrokerEffect::SyncVirtualClock { reply: r1, .. } = first else {
+            panic!("expected SyncVirtualClock");
+        };
+
+        let ClockSyncCompletion::Failed { err, pending } =
+            state.finish(Err(error::ProxyError::BrokerClosed), r1)
+        else {
+            panic!("expected Failed outcome");
+        };
+        assert!(!state.is_in_flight());
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(
+            rx1.blocking_recv().unwrap(),
+            Err(error::ProxyError::BrokerClosed)
+        ));
+
+        ClockSyncState::fail_pending(pending, || error::ProxyError::clone_fatal(&err));
+        assert!(matches!(
+            rx2.blocking_recv().unwrap(),
+            Err(error::ProxyError::BrokerClosed)
+        ));
+        assert!(matches!(
+            rx3.blocking_recv().unwrap(),
+            Err(error::ProxyError::BrokerClosed)
+        ));
     }
 }

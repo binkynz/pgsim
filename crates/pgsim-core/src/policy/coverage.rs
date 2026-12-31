@@ -17,7 +17,7 @@ mod corpus;
 mod mutator;
 
 pub use corpus::{Corpus, CorpusEntry, CorpusId, EvolutionInput};
-pub use mutator::{MutationKind, Mutator};
+pub use mutator::{MutationKind, MutationOp, Mutator, SingleMutationKind};
 
 /// Default maximum number of iterations executed by [`CoverageExplorer`].
 pub const DEFAULT_MAX_ITERATIONS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(64 - 1);

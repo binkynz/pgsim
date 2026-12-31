@@ -3,10 +3,10 @@
 use std::{cell::RefCell, mem};
 
 use pgsim::{
-    core::{error as core_error, fault, ids, policy},
+    core::{clock, error as core_error, fault, ids, policy},
     explore, fuzz, sim, sweep,
 };
-use pgsim_proxy::{config as proxy_config, error as proxy_error};
+use pgsim_proxy::config as proxy_config;
 
 use super::{
     ExternalHarness, HarnessPhase, HarnessRunMeta, HarnessRunResult, HarnessRunSpec,
@@ -46,6 +46,11 @@ impl HarnessSession {
     /// Returns the total number of harness runs started so far (including skipped runs).
     pub(crate) fn runs_started(&self) -> usize {
         self.ext_harness.runs_started()
+    }
+
+    /// Returns the default virtual SQL clock policy configured on the underlying harness.
+    pub(crate) const fn clock(&self) -> clock::ClockPolicy {
+        self.ext_harness.clock()
     }
 
     /// Runs `spec` and records child exit status and stdout/stderr tails on success.
@@ -125,6 +130,7 @@ impl HarnessSession {
             fault_injector: fault::NoFaults,
             choice_oracle: Some(Box::new(choice_tape)),
             lock_observation: proxy_config::LockObservationMode::WaitAndRelationLocks,
+            clock: self.ext_harness.clock(),
         };
         let (outcome, recovered_policy) = self.run_spec_with_policy(spec).await?;
 
@@ -133,15 +139,19 @@ impl HarnessSession {
                 outcome: Box::new(sim_out),
                 policy: recovered_policy,
             }),
-            Err(error::CliError::Proxy(proxy_error::ProxyError::Core(
-                core_error::CoreError::SleepSetPruned,
-            ))) => Ok(explore::DporRunOutcome::SleepSetPruned {
-                policy: recovered_policy,
-            }),
-            Err(error::CliError::Proxy(proxy_error::ProxyError::Core(
-                core_error::CoreError::ScheduleDiverged { expected },
-            ))) => Ok(explore::DporRunOutcome::ScheduleDiverged { expected }),
-            Err(err) => Err(err),
+            Err(err) => match err.as_core_error() {
+                Some(core_error::CoreError::SleepSetPruned) => {
+                    Ok(explore::DporRunOutcome::SleepSetPruned {
+                        policy: recovered_policy,
+                    })
+                }
+                Some(core_error::CoreError::ScheduleDiverged { expected }) => {
+                    Ok(explore::DporRunOutcome::ScheduleDiverged {
+                        expected: *expected,
+                    })
+                }
+                _ => Err(err),
+            },
         }
     }
 
@@ -164,13 +174,20 @@ impl HarnessSession {
             fault_injector: fault_plan,
             choice_oracle: Some(Box::new(choice_tape)),
             lock_observation: proxy_config::LockObservationMode::WaitOnly,
+            clock: self.ext_harness.clock(),
         };
 
         match self.run_spec(spec).await {
             Ok(sim_out) => Ok(fuzz::FuzzRunOutcome::Completed(Box::new(sim_out))),
-            Err(error::CliError::Proxy(proxy_error::ProxyError::Core(
-                core_error::CoreError::ChoiceDiverged { .. },
-            ))) if has_prefix => Ok(fuzz::FuzzRunOutcome::ChoiceDiverged),
+            Err(err)
+                if has_prefix
+                    && matches!(
+                        err.as_core_error(),
+                        Some(core_error::CoreError::ChoiceDiverged { .. })
+                    ) =>
+            {
+                Ok(fuzz::FuzzRunOutcome::ChoiceDiverged)
+            }
             Err(err) => Err(err),
         }
     }

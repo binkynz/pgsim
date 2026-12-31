@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::{choice, coordinator, ids};
+use crate::{choice, coordinator, ids, trace};
 
 /// Errors produced by `pgsim-core` scheduling, validation, or trace codec operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -59,6 +59,24 @@ pub enum CoreError {
     /// A wait-for cycle was constructed with zero workers.
     #[error("wait cycle must not be empty")]
     EmptyWaitCycle,
+    /// A wait-for cycle contained a single worker waiting on itself.
+    #[error("wait cycle cannot contain self-wait on worker {worker}")]
+    SelfWaitCycle {
+        /// Worker waiting on itself.
+        worker: ids::WorkerId,
+    },
+    /// A wait-for cycle repeated the same worker more than once.
+    #[error("wait cycle contains duplicate worker {worker}")]
+    DuplicateWaitCycleWorker {
+        /// Repeated worker identifier.
+        worker: ids::WorkerId,
+    },
+    /// A lock-wait observation listed a worker as blocking itself.
+    #[error("worker {worker} cannot block on itself")]
+    SelfBlockingEdge {
+        /// Worker that appeared in its own blocker set.
+        worker: ids::WorkerId,
+    },
     /// A scheduling policy selected a worker that is not currently runnable.
     #[error("policy returned non-runnable worker {worker}")]
     InvalidPolicyChoice {
@@ -166,6 +184,41 @@ pub enum CoreError {
         /// Explanation of why validation failed.
         reason: &'static str,
     },
+    /// A virtual clock timestamp fell outside supported UTC bounds (`1970..=9999`).
+    #[error("invalid virtual clock timestamp {micros}us")]
+    InvalidTimestamp {
+        /// Rejected timestamp in microseconds since the Unix epoch.
+        micros: i64,
+    },
+    /// Converting a duration or seconds/milliseconds value into [`crate::clock::ClockDelta`]
+    /// overflowed `u64` microseconds.
+    #[error("virtual clock delta overflow")]
+    ClockDeltaOverflow,
+    /// Advancing the virtual clock exceeded [`crate::clock::MAX_SIM_TIMESTAMP_MICROS`].
+    #[error("virtual clock timestamp overflow")]
+    ClockOverflow,
+    /// A virtual-clock operation was requested while running in wall-clock mode.
+    #[error("virtual clock is not enabled for this simulation")]
+    ClockNotVirtual,
+    /// An advisory lock `objsubid` was neither `1` (64-bit key) nor `2` (32-bit key pair).
+    #[error("invalid PostgreSQL advisory lock objsubid {objsubid} (expected 1 or 2)")]
+    InvalidAdvisoryLockSubid {
+        /// Unrecognized `pg_locks.objsubid` value.
+        objsubid: i16,
+    },
+    /// A string could not be parsed as a PostgreSQL advisory lock mode (`ShareLock` or
+    /// `ExclusiveLock`).
+    #[error("unknown PostgreSQL advisory lock mode `{raw}`")]
+    InvalidAdvisoryLockMode {
+        /// Unrecognized advisory lock mode string.
+        raw: String,
+    },
+    /// A shrinker emitted a step variant incompatible with the caller's driving loop.
+    #[error("unexpected shrink step")]
+    UnexpectedShrinkStep,
+    /// Structural validation of a trace diff record failed.
+    #[error(transparent)]
+    DiffValidation(#[from] trace::DiffValidationError),
     /// JSON encoding or decoding of a trace failed.
     #[error("trace codec error: {0}")]
     TraceCodec(String),

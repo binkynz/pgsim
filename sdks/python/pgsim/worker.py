@@ -12,6 +12,7 @@ from .types import (
     ChoiceDomain,
     HostPort,
     PostgresEndpoint,
+    VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     WorkerId,
 )
 
@@ -20,6 +21,7 @@ T = TypeVar("T")
 __all__ = [
     "APP_NAME_PREFIX",
     "AsyncWorker",
+    "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "Worker",
 ]
 
@@ -108,6 +110,14 @@ class _BaseWorker:
         """Return session-scoped SQL binding ``application_name`` to this worker."""
         return f"SELECT set_config('application_name', '{self.application_name}', false)"
 
+    def virtual_clock_search_path_sql(self) -> str:
+        """Return ``SET search_path`` SQL routing ``NOW()`` and ``clock_timestamp()`` to ``pgsim_clock``.
+
+        Note: SQL-standard ``CURRENT_TIMESTAMP`` binds directly to ``pg_catalog.now()`` in
+        PostgreSQL's grammar and is unaffected by ``search_path``.
+        """
+        return VIRTUAL_CLOCK_SEARCH_PATH_SQL
+
     @property
     def url(self) -> str:
         """Pre-rewritten proxy connection URL targeting this worker's ``application_name``."""
@@ -172,6 +182,14 @@ class Worker(_BaseWorker):
         """Mark this worker finished, releasing any locks it held."""
         self._rpc.done(self._id)
 
+    def clock_now(self) -> int:
+        """Return the current virtual UTC timestamp in microseconds since the Unix epoch."""
+        return self._rpc.clock_now()
+
+    def advance_clock(self, delta_us: int) -> int:
+        """Advance the virtual clock by ``delta_us`` microseconds and return ``now_us``."""
+        return self._rpc.advance_clock(delta_us, worker_id=self._id)
+
     def any_range(self, start: int, stop: int) -> int:
         """Return a deterministic integer in the half-open range ``[start, stop)``."""
         checked_start, domain = ChoiceDomain.from_range(start, stop)
@@ -228,6 +246,14 @@ class AsyncWorker(_BaseWorker):
     async def done(self) -> None:
         """Mark this worker finished, releasing any locks it held."""
         await self._rpc.done(self._id)
+
+    async def clock_now(self) -> int:
+        """Return the current virtual UTC timestamp in microseconds since the Unix epoch."""
+        return await self._rpc.clock_now()
+
+    async def advance_clock(self, delta_us: int) -> int:
+        """Advance the virtual clock by ``delta_us`` microseconds and return ``now_us``."""
+        return await self._rpc.advance_clock(delta_us, worker_id=self._id)
 
     async def any_range(self, start: int, stop: int) -> int:
         """Return a deterministic integer in the half-open range ``[start, stop)``."""

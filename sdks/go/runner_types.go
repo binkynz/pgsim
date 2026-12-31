@@ -459,6 +459,8 @@ type ExploreOptions struct {
 	MaxSteps       int
 	Divergence     ExploreDivergence
 	Attribution    AttributionMode
+	ClockInitialUs *int64
+	ClockStepUs    *uint64
 	AutoShrink     bool
 	Dir            string
 	Env            []string
@@ -504,6 +506,8 @@ type SweepOptions struct {
 	FaultKinds       []FaultKind
 	FaultPolicy      FaultPolicy
 	Attribution      AttributionMode
+	ClockInitialUs   *int64
+	ClockStepUs      *uint64
 	MaxFaults        *int
 	Workers          []WorkerID
 	SiteKinds        []SiteKind
@@ -555,6 +559,8 @@ type FuzzOptions struct {
 	FaultKinds     []FaultKind
 	FaultPolicy    FaultPolicy
 	Attribution    AttributionMode
+	ClockInitialUs *int64
+	ClockStepUs    *uint64
 	MaxPreemptions *uint32
 	YieldBudget    int
 	AutoShrink     bool
@@ -593,17 +599,19 @@ type FuzzResult struct {
 
 // ShrinkOptions configures Shrink (`pgsim shrink`).
 type ShrinkOptions struct {
-	Upstream    string
-	Binary      string
-	SetupSQL    string
-	ResetSQL    string
-	TraceOut    string
-	YieldBudget int
-	FaultPolicy FaultPolicy
-	Attribution AttributionMode
-	Dir         string
-	Env         []string
-	ExtraArgs   []string
+	Upstream       string
+	Binary         string
+	SetupSQL       string
+	ResetSQL       string
+	TraceOut       string
+	YieldBudget    int
+	FaultPolicy    FaultPolicy
+	Attribution    AttributionMode
+	ClockInitialUs *int64
+	ClockStepUs    *uint64
+	Dir            string
+	Env            []string
+	ExtraArgs      []string
 }
 
 // ShrinkResult is the parsed JSON envelope returned by `pgsim shrink`.
@@ -631,17 +639,19 @@ func (r ShrinkResult) Reproduced() bool { return r.Outcome == "reproduced" }
 
 // ReplayOptions configures one-shot Replay (`pgsim replay <trace> -- <cmd>`).
 type ReplayOptions struct {
-	Upstream    string
-	Binary      string
-	SetupSQL    string
-	ResetSQL    string
-	TraceOut    string
-	Divergence  DivergenceMode
-	FaultPolicy FaultPolicy
-	Attribution AttributionMode
-	Dir         string
-	Env         []string
-	ExtraArgs   []string
+	Upstream       string
+	Binary         string
+	SetupSQL       string
+	ResetSQL       string
+	TraceOut       string
+	Divergence     DivergenceMode
+	FaultPolicy    FaultPolicy
+	Attribution    AttributionMode
+	ClockInitialUs *int64
+	ClockStepUs    *uint64
+	Dir            string
+	Env            []string
+	ExtraArgs      []string
 }
 
 // ReplayResult is the parsed JSON envelope returned by one-shot `pgsim replay <trace> -- <cmd>`.
@@ -707,17 +717,19 @@ func (s VerifyTraceStatus) String() string { return string(s) }
 
 // VerifyOptions configures Verify (`pgsim verify <trace-dir> -- <cmd>`).
 type VerifyOptions struct {
-	Upstream    string
-	Binary      string
-	SetupSQL    string
-	ResetSQL    string
-	FaultPolicy FaultPolicy
-	Divergence  DivergenceMode
-	Attribution AttributionMode
-	FailFast    bool
-	Dir         string
-	Env         []string
-	ExtraArgs   []string
+	Upstream       string
+	Binary         string
+	SetupSQL       string
+	ResetSQL       string
+	FaultPolicy    FaultPolicy
+	Divergence     DivergenceMode
+	Attribution    AttributionMode
+	ClockInitialUs *int64
+	ClockStepUs    *uint64
+	FailFast       bool
+	Dir            string
+	Env            []string
+	ExtraArgs      []string
 }
 
 // VerifyEntryResult holds the replay outcome for a single trace inside VerifyResult.

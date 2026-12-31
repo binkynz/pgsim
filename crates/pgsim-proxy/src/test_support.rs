@@ -194,6 +194,13 @@ impl pg_control::ControlBackend for StubControl {
     ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn sync_virtual_clock(
+        &self,
+        _now: pgsim_core::clock::SimTimestamp,
+    ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub(crate) fn default_proxy_config() -> config::ProxyConfig {

@@ -25,12 +25,15 @@ macro_rules! nz {
     }};
 }
 
-pub use pgsim_core as core;
+pub use pgsim_core::{
+    self as core,
+    clock::{ClockDelta, ClockPolicy, SimTimestamp, VirtualClockConfig},
+};
 pub use pgsim_proxy::{
     broker::{BrokerOutcome, BrokerStatus, RunArtifacts},
     config::{
         AttributionMode, AutoAssignConfig, DisconnectPolicy, LockObservationMode, PgScheme,
-        ProxyConfig, ProxyTimings, UpstreamEndpoint,
+        ProxyConfig, ProxyTimings, UpstreamEndpoint, VIRTUAL_CLOCK_SEARCH_PATH_SQL,
     },
     error::ProxyError,
     pg_control::{DoctorCheck, DoctorReport, DoctorStatus},

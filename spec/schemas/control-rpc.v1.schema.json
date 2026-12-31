@@ -28,6 +28,12 @@
       "format": "uint",
       "minimum": 0
     },
+    "ClockDelta": {
+      "description": "Non-negative virtual clock advance increment measured in microseconds.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
     "RpcRequest": {
       "description": "Request sent from a harness or worker over the local NDJSON Control RPC socket.",
       "oneOf": [
@@ -199,6 +205,48 @@
           ]
         },
         {
+          "description": "Queries the current virtual clock timestamp.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "clock_now"
+            }
+          },
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "description": "Advances the virtual clock by `delta_us` and synchronizes PostgreSQL.",
+          "type": "object",
+          "properties": {
+            "delta_us": {
+              "description": "Microsecond increment applied to the virtual clock.",
+              "$ref": "#/$defs/ClockDelta"
+            },
+            "op": {
+              "type": "string",
+              "const": "advance_clock"
+            },
+            "worker": {
+              "description": "Optional worker requesting the advance.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkerId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "delta_us"
+          ]
+        },
+        {
           "description": "Requests graceful proxy and RPC server shutdown.",
           "type": "object",
           "properties": {
@@ -310,6 +358,24 @@
           ]
         },
         {
+          "description": "Current virtual timestamp returned in reply to [`RpcRequest::ClockNow`] or\n[`RpcRequest::AdvanceClock`].",
+          "type": "object",
+          "properties": {
+            "now_us": {
+              "description": "Virtual UTC timestamp in microseconds since Unix epoch.",
+              "$ref": "#/$defs/SimTimestamp"
+            },
+            "status": {
+              "type": "string",
+              "const": "clock"
+            }
+          },
+          "required": [
+            "status",
+            "now_us"
+          ]
+        },
+        {
           "description": "Request failed with a human-readable error message.",
           "type": "object",
           "properties": {
@@ -328,6 +394,12 @@
           ]
         }
       ]
+    },
+    "SimTimestamp": {
+      "type": "integer",
+      "format": "int64",
+      "maximum": 253402300799999999,
+      "minimum": 0
     },
     "StepIndex": {
       "description": "Zero-based index of a scheduled decision step within a simulation run.",

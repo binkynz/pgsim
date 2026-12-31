@@ -326,9 +326,7 @@ impl CoverageGuidedRunner {
                 policy::coverage::CoveragePolicy::new(&input, self.config.schedule.estimated_steps);
             let fault_plan =
                 fault::FaultPlan::new(input.faults.clone(), self.config.fault.fault_policy);
-            let Ok(choices) = choice::ChoiceTape::new(input.choice_prefix.clone(), 0) else {
-                continue;
-            };
+            let choices = choice::ChoiceTape::from_prefix(input.choice_prefix.clone());
             let plan = CoverageRunPlan::new(input.clone(), sched_policy, fault_plan, choices);
 
             let outcome = match run_once(plan).await? {

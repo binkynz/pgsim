@@ -205,7 +205,8 @@ mod tests {
                     next_worker: w3,
                 },
             ],
-        );
+        )
+        .unwrap();
 
         let report = run(initial, |candidate| {
             let target = target.clone();

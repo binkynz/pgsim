@@ -3,11 +3,13 @@ import { isNonNegativeSafeInteger, isPositiveSafeInteger, isU32Integer } from ".
 import {
   MAX_WORKER_ID,
   parseAttributionMode,
+  parseClockDelta,
   parseExtraArgs,
   parseFaultPolicy,
   parseFaultSpec,
   parseNonEmptyPath,
   parseReplayDivergence,
+  parseSimTimestamp,
 } from "./types.ts";
 import type { AttributionMode, FaultPolicy, ReplayDivergence } from "./types.ts";
 import {
@@ -32,6 +34,8 @@ export type SidecarMode =
       readonly faults?: readonly string[];
       readonly faultPolicy?: FaultPolicy;
       readonly attribution?: AttributionMode;
+      readonly clockInitialUs?: number | bigint;
+      readonly clockStepUs?: number | bigint;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly traceOut?: string;
@@ -45,6 +49,8 @@ export type SidecarMode =
       readonly rpcListen?: ListenAddress | string;
       readonly faultPolicy?: FaultPolicy;
       readonly attribution?: AttributionMode;
+      readonly clockInitialUs?: number | bigint;
+      readonly clockStepUs?: number | bigint;
       readonly setupSql?: string;
       readonly resetSql?: string;
       readonly divergence?: ReplayDivergence;
@@ -62,6 +68,8 @@ export interface ProxySidecarOptions {
   readonly faults?: readonly string[];
   readonly faultPolicy?: FaultPolicy;
   readonly attribution?: AttributionMode;
+  readonly clockInitialUs?: number | bigint;
+  readonly clockStepUs?: number | bigint;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -77,6 +85,8 @@ export interface ReplaySidecarOptions {
   readonly rpcListen?: ListenAddress | string;
   readonly faultPolicy?: FaultPolicy;
   readonly attribution?: AttributionMode;
+  readonly clockInitialUs?: number | bigint;
+  readonly clockStepUs?: number | bigint;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly divergence?: ReplayDivergence;
@@ -94,6 +104,8 @@ function parseCommonFields(mode: SidecarMode): {
   readonly rpcListen: string;
   readonly faultPolicy?: FaultPolicy;
   readonly attribution?: AttributionMode;
+  readonly clockInitialUs?: bigint;
+  readonly clockStepUs?: bigint;
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly traceOut?: string;
@@ -112,6 +124,12 @@ function parseCommonFields(mode: SidecarMode): {
     mode.faultPolicy !== undefined ? parseFaultPolicy(mode.faultPolicy) : undefined;
   const attribution =
     mode.attribution !== undefined ? parseAttributionMode(mode.attribution) : undefined;
+  const clockInitialUs =
+    mode.clockInitialUs !== undefined
+      ? parseSimTimestamp(mode.clockInitialUs, "clockInitialUs")
+      : undefined;
+  const clockStepUs =
+    mode.clockStepUs !== undefined ? parseClockDelta(mode.clockStepUs, "clockStepUs") : undefined;
 
   if (mode.setupSql !== undefined && typeof mode.setupSql !== "string") {
     throw new ParseError("setupSql must be a string", "setupSql");
@@ -132,6 +150,8 @@ function parseCommonFields(mode: SidecarMode): {
     rpcListen,
     ...(faultPolicy !== undefined ? { faultPolicy } : {}),
     ...(attribution !== undefined ? { attribution } : {}),
+    ...(clockInitialUs !== undefined ? { clockInitialUs } : {}),
+    ...(clockStepUs !== undefined ? { clockStepUs } : {}),
     ...(mode.setupSql !== undefined ? { setupSql: mode.setupSql } : {}),
     ...(mode.resetSql !== undefined ? { resetSql: mode.resetSql } : {}),
     ...(mode.traceOut !== undefined ? { traceOut: mode.traceOut } : {}),
@@ -217,6 +237,12 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
   }
   if (common.attribution !== undefined) {
     args.push("--attribution", common.attribution);
+  }
+  if (common.clockInitialUs !== undefined) {
+    args.push("--clock-initial-us", common.clockInitialUs.toString(10));
+  }
+  if (common.clockStepUs !== undefined) {
+    args.push("--clock-step-us", common.clockStepUs.toString(10));
   }
   if (common.setupSql !== undefined) {
     args.push("--setup-sql", common.setupSql);

@@ -37,7 +37,10 @@ where
 
             self.grant_done_waiters();
 
-            if self.has_terminating_workers() || self.connections.has_active_teardowns() {
+            if self.has_terminating_workers()
+                || self.connections.has_active_teardowns()
+                || self.clock_sync.is_in_flight()
+            {
                 self.reset_arrival_wait();
                 return;
             }
@@ -253,7 +256,10 @@ where
     fn grant_step_to(&mut self, step: ids::StepIndex, worker: ids::WorkerId) -> bool {
         if let Some((conn, reply)) = self.connections.pop_waiter(worker) {
             if reply.send(Ok(())).is_ok() {
-                self.connections.mark_active(conn, step);
+                if let Err(err) = self.connections.mark_active(conn, step) {
+                    self.record_fatal_error(err);
+                    return false;
+                }
                 return false;
             }
 

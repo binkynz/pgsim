@@ -112,6 +112,17 @@ pub(crate) enum CliError {
 }
 
 impl CliError {
+    /// Unwraps the underlying [`core_error::CoreError`] across `Core`, `InvalidTraceInput`,
+    /// `Proxy`, and `Sim` variants so classification stays uniform.
+    pub(crate) const fn as_core_error(&self) -> Option<&core_error::CoreError> {
+        match self {
+            Self::Core(err) | Self::InvalidTraceInput(err) => Some(err),
+            Self::Proxy(pgsim_proxy::error::ProxyError::Core(err)) => Some(err),
+            Self::Sim(err) => err.as_core_error(),
+            _ => None,
+        }
+    }
+
     /// Maps this error to the canonical CLI exit code contract.
     pub(crate) fn exit_code(&self) -> ExitCode {
         let code = match self {
@@ -125,16 +136,10 @@ impl CliError {
             {
                 EXIT_USAGE_OR_INPUT
             }
-            Self::Sim(err) if err.unknown_worker_id().is_some() => EXIT_USAGE_OR_INPUT,
-            Self::Core(err) if is_input_core_error(err) => EXIT_USAGE_OR_INPUT,
-            Self::Proxy(_)
-            | Self::Sim(_)
-            | Self::Core(_)
-            | Self::Io(_)
-            | Self::Json(_)
-            | Self::FileIo { .. }
-            | Self::UnexpectedOutcome { .. }
-            | Self::ChildProcess { .. } => EXIT_RUNTIME_ERROR,
+            _ => match self.as_core_error() {
+                Some(err) if is_input_core_error(err) => EXIT_USAGE_OR_INPUT,
+                _ => EXIT_RUNTIME_ERROR,
+            },
         };
 
         ExitCode::from(code)
@@ -142,22 +147,21 @@ impl CliError {
 
     /// Returns `true` when this error represents a choice or schedule replay divergence.
     pub(crate) const fn is_divergence(&self) -> bool {
-        match self {
-            Self::Sim(err) => err.is_schedule_diverged() || err.is_choice_diverged(),
-            Self::Proxy(pgsim_proxy::error::ProxyError::Core(
+        matches!(
+            self.as_core_error(),
+            Some(
                 core_error::CoreError::ChoiceDiverged { .. }
-                | core_error::CoreError::ScheduleDiverged { .. },
-            ))
-            | Self::Core(
-                core_error::CoreError::ChoiceDiverged { .. }
-                | core_error::CoreError::ScheduleDiverged { .. },
-            ) => true,
-            _ => false,
-        }
+                    | core_error::CoreError::ScheduleDiverged { .. }
+            )
+        )
     }
 
     /// Returns a stable `snake_case` error code string for JSON error envelopes.
     pub(crate) const fn error_code(&self) -> &'static str {
+        if let Some(core_err) = self.as_core_error() {
+            return core_error_code(core_err);
+        }
+
         match self {
             Self::Interrupted { .. } => "interrupted",
             Self::InvalidFaultSpec { .. } => "invalid_fault_spec",
@@ -168,15 +172,7 @@ impl CliError {
             Self::Io(_) => "io_error",
             Self::ChildProcess { .. } => "child_process_error",
             Self::UnexpectedOutcome { .. } => "unexpected_outcome",
-            Self::Proxy(err) => match err {
-                pgsim_proxy::error::ProxyError::Core(core_error::CoreError::ScheduleDiverged {
-                    ..
-                }) => "schedule_diverged",
-                pgsim_proxy::error::ProxyError::Core(core_error::CoreError::ChoiceDiverged {
-                    ..
-                }) => "choice_diverged",
-                _ => "proxy_error",
-            },
+            Self::Proxy(_) => "proxy_error",
             Self::Sim(err) => sim_error_code(err),
             Self::Core(err) | Self::InvalidTraceInput(err) => core_error_code(err),
         }
@@ -184,16 +180,6 @@ impl CliError {
 }
 
 const fn sim_error_code(err: &pgsim::error::SimError) -> &'static str {
-    if err.schedule_diverged_expected().is_some() {
-        return "schedule_diverged";
-    }
-    if err.choice_diverged_index().is_some() {
-        return "choice_diverged";
-    }
-    if err.unknown_worker_id().is_some() {
-        return "core_error";
-    }
-
     match err {
         pgsim::error::SimError::TraceLoadFailed(load_err) => trace_load_error_code(load_err),
         _ => "sim_error",
@@ -228,6 +214,10 @@ const fn core_error_code(err: &core_error::CoreError) -> &'static str {
         core_error::CoreError::ChoiceDiverged { .. } => "choice_diverged",
         core_error::CoreError::TraceCodec(_) => "invalid_trace",
         core_error::CoreError::UnsupportedTraceVersion { .. } => "unsupported_trace_version",
+        core_error::CoreError::InvalidTimestamp { .. } => "invalid_timestamp",
+        core_error::CoreError::ClockDeltaOverflow => "clock_delta_overflow",
+        core_error::CoreError::ClockOverflow => "clock_overflow",
+        core_error::CoreError::ClockNotVirtual => "clock_not_virtual",
         _ => "core_error",
     }
 }
@@ -247,6 +237,8 @@ const fn is_input_core_error(err: &core_error::CoreError) -> bool {
             | core_error::CoreError::InvalidYieldBudget { .. }
             | core_error::CoreError::InvalidYieldBudgetParse { .. }
             | core_error::CoreError::InvalidEstimatedSteps { .. }
+            | core_error::CoreError::InvalidTimestamp { .. }
+            | core_error::CoreError::ClockDeltaOverflow
     )
 }
 

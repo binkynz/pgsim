@@ -10,6 +10,7 @@
 mod readme {}
 
 pub mod choice;
+pub mod clock;
 pub mod coordinator;
 pub mod error;
 pub mod fault;

@@ -5,7 +5,7 @@ use std::{num::NonZeroUsize, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
-    core::{fault, policy, policy::pct, trace},
+    core::{clock, fault, policy, policy::pct, trace},
     sweep,
 };
 use pgsim_proxy::config as proxy_config;
@@ -78,9 +78,11 @@ impl SweepCmd {
         if self.include_tx_control {
             site = site.include_tx_control();
         }
+        let clock = parsed.clock.resolve()?;
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
             .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution);
+            .with_attribution(parsed.attribution)
+            .with_clock(clock);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;
@@ -110,7 +112,13 @@ impl SweepCmd {
                         };
                         let fault_plan = maybe_plan
                             .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), fault_policy));
-                        let spec = Self::run_spec(run_index, phase, &pct_args, fault_plan);
+                        let spec = Self::run_spec(
+                            run_index,
+                            phase,
+                            &pct_args,
+                            fault_plan,
+                            session.clock(),
+                        );
                         let session = &session;
 
                         async move { session.run_spec(spec).await }
@@ -171,6 +179,7 @@ impl SweepCmd {
             harness::HarnessPhase::Baseline,
             pct_args,
             fault_plan,
+            session.clock(),
         );
         let baseline = session.run_spec(spec).await?;
 
@@ -194,6 +203,7 @@ impl SweepCmd {
         phase: harness::HarnessPhase,
         pct_args: &args::ResolvedPctArgs,
         fault_injector: fault::FaultPlan,
+        clock: clock::ClockPolicy,
     ) -> harness::HarnessRunSpec<pct::Pct, fault::FaultPlan> {
         harness::HarnessRunSpec {
             meta: harness::HarnessRunMeta {
@@ -207,6 +217,7 @@ impl SweepCmd {
             fault_injector,
             choice_oracle: None,
             lock_observation: proxy_config::LockObservationMode::WaitOnly,
+            clock,
         }
     }
 

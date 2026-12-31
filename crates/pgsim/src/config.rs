@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{fault, ids, policy};
+use pgsim_core::{clock, fault, ids, policy};
 use pgsim_proxy::config as proxy_config;
 use pgwire_core::limits;
 
@@ -111,6 +111,13 @@ impl SimConfig {
         self
     }
 
+    /// Configures whether SQL time functions use wall-clock time or a deterministic virtual clock.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: clock::ClockPolicy) -> Self {
+        self.proxy.clock = clock;
+        self
+    }
+
     /// Sets the deterministic seed recorded in the output trace.
     #[must_use]
     pub const fn with_seed(mut self, seed: ids::Seed) -> Self {
@@ -129,6 +136,7 @@ impl SimConfig {
     #[must_use]
     pub const fn with_isolation_override(mut self, level: fault::IsolationLevel) -> Self {
         self.isolation_override = Some(level);
+        self.proxy.isolation_level = level;
         self
     }
 

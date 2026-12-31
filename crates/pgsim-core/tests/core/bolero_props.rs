@@ -365,6 +365,7 @@ fn bolero_ddmin_and_scenario_shrinker_terminate_and_preserve_causal_validity() {
 
             let initial =
                 shrink::ShrinkCandidate::new(workers.into_iter().collect(), faults, preempts)
+                    .unwrap()
                     .with_choices(choices);
 
             let mut oracle_idx = 0usize;
@@ -460,8 +461,11 @@ fn build_trace_events(input: &TraceGenInput, workers: &[ids::WorkerId]) -> Vec<t
                 worker_idx,
                 cycle_len_raw,
             } => {
+                if worker_count < 2 {
+                    continue;
+                }
                 let start = usize::from(*worker_idx) % worker_count;
-                let desired = (1 + usize::from(*cycle_len_raw % 3)).min(worker_count);
+                let desired = (2 + usize::from(*cycle_len_raw % 2)).min(worker_count);
                 let members: Vec<_> = (0..desired)
                     .map(|off| workers[(start + off) % worker_count])
                     .collect();
@@ -1058,7 +1062,8 @@ fn bolero_shrink_schedule_mode_and_sticky_policy() {
                     step: ov_step,
                     next_worker: ov_worker,
                 }],
-            );
+            )
+            .unwrap();
             let sticky_mode = shrink::ShrinkScheduleMode::StickyFromFirstWorker(expected_first);
             let (mut pol_a, recorded_mode) = sticky_mode.build_policy(
                 ids::Seed(input.seed),
@@ -1319,7 +1324,53 @@ fn bolero_coverage_explorer_corpus_and_mutator_no_overflow() {
                 } else {
                     &base
                 };
-                let child = mutator.apply_mutation(&mut rng, kind, target, Some(&alt));
+                let op = match kind {
+                    policy::coverage::MutationKind::ReseedSchedule => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::ReseedSchedule,
+                        )
+                    }
+                    policy::coverage::MutationKind::PerturbPreemptionBound => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::PerturbPreemptionBound,
+                        )
+                    }
+                    policy::coverage::MutationKind::PerturbYieldBudget => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::PerturbYieldBudget,
+                        )
+                    }
+                    policy::coverage::MutationKind::AddFault => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::AddFault,
+                        )
+                    }
+                    policy::coverage::MutationKind::RemoveFault => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::RemoveFault,
+                        )
+                    }
+                    policy::coverage::MutationKind::MutateFaultKind => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::MutateFaultKind,
+                        )
+                    }
+                    policy::coverage::MutationKind::MutateChoicePrefix => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::MutateChoicePrefix,
+                        )
+                    }
+                    policy::coverage::MutationKind::MutatePreemptionOverride => {
+                        policy::coverage::MutationOp::Single(
+                            policy::coverage::SingleMutationKind::MutatePreemptionOverride,
+                        )
+                    }
+                    policy::coverage::MutationKind::SpliceInputs => {
+                        policy::coverage::MutationOp::Splice(&alt)
+                    }
+                    other => panic!("unexpected mutation kind {other:?}"),
+                };
+                let child = mutator.apply_mutation(&mut rng, op, target);
 
                 if matches!(kind, policy::coverage::MutationKind::PerturbPreemptionBound) {
                     assert!(child.max_preemptions.get() <= input.max_bound);
@@ -1433,11 +1484,12 @@ struct AdvisoryKeyGen {
 
 impl AdvisoryKeyGen {
     fn into_key(self) -> policy::dpor::dependence::AdvisoryLockKey {
-        policy::dpor::dependence::AdvisoryLockKey {
-            classid: u32::from(self.classid % 2),
-            objid: u32::from(self.objid % 2),
-            objsubid: i16::from(1 + (self.objsubid_bit % 2)),
-        }
+        policy::dpor::dependence::AdvisoryLockKey::from_pg_locks(
+            u32::from(self.classid % 2),
+            u32::from(self.objid % 2),
+            i16::from(1 + (self.objsubid_bit % 2)),
+        )
+        .unwrap()
     }
 }
 
@@ -1457,6 +1509,16 @@ fn bolero_access_footprint_algebra() {
         .with_iterations(512)
         .for_each(|input| {
             let [m1, m2, m3] = input.modes.map(LockModeGen::into_mode);
+            let adv_m2 = if matches!(m2, dependence::PgLockMode::Share) {
+                dependence::AdvisoryLockMode::Share
+            } else {
+                dependence::AdvisoryLockMode::Exclusive
+            };
+            let adv_m3 = if matches!(m3, dependence::PgLockMode::Share) {
+                dependence::AdvisoryLockMode::Share
+            } else {
+                dependence::AdvisoryLockMode::Exclusive
+            };
             let [r1, r2, r3] = input
                 .relations
                 .map(|r| dependence::RelationOid(u32::from(r % 4)));
@@ -1464,7 +1526,7 @@ fn bolero_access_footprint_algebra() {
 
             assert_eq!(m1.table_lock_conflicts(m2), m2.table_lock_conflicts(m1));
             assert_eq!(m1.data_conflicts(m2), m2.data_conflicts(m1));
-            assert_eq!(m1.advisory_conflicts(m2), m2.advisory_conflicts(m1));
+            assert_eq!(adv_m2.conflicts(adv_m3), adv_m3.conflicts(adv_m2));
 
             if m1.is_pure_read() && m2.is_pure_read() {
                 assert!(!m1.data_conflicts(m2));
@@ -1482,9 +1544,9 @@ fn bolero_access_footprint_algebra() {
             let mut c = dependence::AccessFootprint::empty();
 
             a.record_lock(r1, m1);
-            a.record_advisory_lock(adv1, m2);
+            a.record_advisory_lock(adv1, adv_m2);
             b.record_lock(r2, m2);
-            b.record_advisory_lock(adv2, m3);
+            b.record_advisory_lock(adv2, adv_m3);
             c.record_lock(r3, m3);
 
             let ab = a.conflicts_with(&b);

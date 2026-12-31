@@ -159,6 +159,7 @@ impl<'a> ScenarioFuzz<'a> {
                 .max_preemptions(self.scenario.pct.max_preemptions)
                 .yield_budget(yield_budget),
             estimated_steps,
+            clock: self.scenario.config.proxy.clock,
         };
 
         let (shrunk, saved_path) = super::finalize_failing_run(

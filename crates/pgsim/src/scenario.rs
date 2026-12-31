@@ -6,6 +6,7 @@ use std::{
     fmt,
     future::Future,
     marker::PhantomData,
+    net::SocketAddr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
@@ -13,11 +14,12 @@ use std::{
     time::Duration,
 };
 
-use pgsim_core::{error as core_error, fault, ids, policy::pct, trace};
+use pgsim_core::{clock, error as core_error, fault, ids, policy::pct, trace};
 use pgsim_proxy::{
     config as proxy_config,
     pg_control::{self, ControlBackend as _},
 };
+use pgwire_core::limits;
 
 use crate::{
     check, config, error, explore as crate_explore, shrink as crate_shrink, sim, suite, trace_io,
@@ -153,10 +155,25 @@ impl<S> Scenario<S> {
         self
     }
 
+    /// Overrides the local address on which the proxy binds.
+    #[must_use]
+    pub const fn listen_addr(mut self, addr: SocketAddr) -> Self {
+        self.config.proxy.listen_addr = addr;
+        self
+    }
+
+    /// Configures wire framing limits enforced on every proxied connection.
+    #[must_use]
+    pub const fn frame_limits(mut self, limits: limits::FrameLimits) -> Self {
+        self.config.proxy.frame_limits = limits;
+        self
+    }
+
     /// Overrides the isolation level reported to fault-gating policies.
     #[must_use]
     pub const fn isolation(mut self, level: fault::IsolationLevel) -> Self {
         self.config.isolation_override = Some(level);
+        self.config.proxy.isolation_level = level;
         self
     }
 
@@ -187,6 +204,20 @@ impl<S> Scenario<S> {
     #[must_use]
     pub const fn attribution(mut self, mode: proxy_config::AttributionMode) -> Self {
         self.config.proxy.attribution = mode;
+        self
+    }
+
+    /// Configures whether SQL time functions use wall-clock time or a deterministic virtual clock.
+    #[must_use]
+    pub const fn clock(mut self, policy: clock::ClockPolicy) -> Self {
+        self.config.proxy.clock = policy;
+        self
+    }
+
+    /// Enables a deterministic virtual SQL clock configured by `config`.
+    #[must_use]
+    pub const fn virtual_clock(mut self, config: clock::VirtualClockConfig) -> Self {
+        self.config.proxy.clock = clock::ClockPolicy::Virtual(config);
         self
     }
 
@@ -439,9 +470,27 @@ impl Scenario<Ready> {
         only_workers: Option<&[ids::WorkerId]>,
         pct_options: pct::PctOptions,
     ) -> sim::SimBuilder<pct::Pct, fault::NoFaults> {
+        self.builder_for_workers_with_clock(
+            seed,
+            lock_observation,
+            only_workers,
+            pct_options,
+            self.config.proxy.clock,
+        )
+    }
+
+    pub(super) fn builder_for_workers_with_clock(
+        &self,
+        seed: ids::Seed,
+        lock_observation: proxy_config::LockObservationMode,
+        only_workers: Option<&[ids::WorkerId]>,
+        pct_options: pct::PctOptions,
+        clock_policy: clock::ClockPolicy,
+    ) -> sim::SimBuilder<pct::Pct, fault::NoFaults> {
         let mut cfg = self.config.clone();
         cfg.seed = seed;
         cfg.proxy.lock_observation = lock_observation;
+        cfg.proxy.clock = clock_policy;
 
         let mut builder = sim::SimBuilder::from_config(cfg);
 
@@ -539,6 +588,7 @@ pub(super) struct ShrinkContext {
     pub(super) fault_policy: fault::FaultPolicy,
     pub(super) pct_options: pct::PctOptions,
     pub(super) estimated_steps: ids::EstimatedSteps,
+    pub(super) clock: clock::ClockPolicy,
 }
 
 /// Shared invariant evaluator avoiding `SimOutcome` cloning when worker-error checking

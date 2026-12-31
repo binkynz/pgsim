@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{choice, error, fault, ids, policy};
+use crate::{choice, clock, error, fault, ids, policy};
 
 mod diff;
 mod event;
@@ -14,8 +14,8 @@ mod fingerprint;
 mod timeline;
 
 pub use diff::{
-    DistinctPair, EventDivergence, EventIndex, EventStreamDiff, ModifiedEvent, TraceDiff,
-    TraceDifferences,
+    DiffValidationError, DistinctPair, EventDivergence, EventIndex, EventStreamDiff, ModifiedEvent,
+    TraceDiff, TraceDifferences,
 };
 pub use event::TraceEvent;
 pub use fingerprint::{CheckpointLabel, MAX_CHECKPOINT_LABEL_BYTES, SqlFingerprint, StepMetadata};
@@ -33,6 +33,7 @@ pub struct Trace {
     workers: Vec<ids::WorkerId>,
     faults: Vec<fault::ScheduledFault>,
     events: Vec<TraceEvent>,
+    clock: Option<clock::VirtualClockConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +47,8 @@ struct TraceWire {
     workers: Vec<ids::WorkerId>,
     faults: Vec<fault::ScheduledFault>,
     events: Vec<TraceEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<clock::VirtualClockConfig>,
 }
 
 #[cfg(feature = "schema")]
@@ -76,6 +79,8 @@ struct RawTrace {
     workers: Vec<ids::WorkerId>,
     faults: Vec<fault::ScheduledFault>,
     events: Vec<TraceEvent>,
+    #[serde(default)]
+    clock: Option<clock::VirtualClockConfig>,
 }
 
 impl From<Trace> for TraceWire {
@@ -87,6 +92,7 @@ impl From<Trace> for TraceWire {
             workers: trace.workers,
             faults: trace.faults,
             events: trace.events,
+            clock: trace.clock,
         }
     }
 }
@@ -139,7 +145,21 @@ impl Trace {
             workers,
             faults,
             events,
+            clock: None,
         })
+    }
+
+    /// Attaches virtual clock configuration metadata to this trace.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: clock::VirtualClockConfig) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Returns the virtual clock configuration active during the recorded run, if any.
+    #[must_use]
+    pub const fn clock(&self) -> Option<clock::VirtualClockConfig> {
+        self.clock
     }
 
     /// Returns the trace format version (always [`TRACE_FORMAT_VERSION`]).
@@ -214,7 +234,8 @@ impl Trace {
                 | TraceEvent::WakeupObserved { .. }
                 | TraceEvent::DeadlockObserved { .. }
                 | TraceEvent::TeardownCompleted { .. }
-                | TraceEvent::ChoiceMade { .. } => None,
+                | TraceEvent::ChoiceMade { .. }
+                | TraceEvent::ClockAdvanced { .. } => None,
             })
             .collect()
     }
@@ -231,7 +252,8 @@ impl Trace {
                 | TraceEvent::FaultInjected { .. }
                 | TraceEvent::WakeupObserved { .. }
                 | TraceEvent::DeadlockObserved { .. }
-                | TraceEvent::TeardownCompleted { .. } => None,
+                | TraceEvent::TeardownCompleted { .. }
+                | TraceEvent::ClockAdvanced { .. } => None,
             })
             .collect()
     }
@@ -260,7 +282,12 @@ impl Trace {
             });
         }
 
-        Self::new(raw.seed, raw.mode, raw.workers, raw.faults, raw.events)
+        let trace = Self::new(raw.seed, raw.mode, raw.workers, raw.faults, raw.events)?;
+
+        Ok(match raw.clock {
+            Some(cfg) => trace.with_clock(cfg),
+            None => trace,
+        })
     }
 
     fn validate_event(
@@ -299,6 +326,13 @@ impl Trace {
                 }
 
                 *next_choice_index = expected.next().ok();
+            }
+            TraceEvent::ClockAdvanced { worker, .. } => {
+                if let Some(worker) = worker
+                    && !registered.contains(worker)
+                {
+                    return Err(error::CoreError::UnknownWorker(*worker));
+                }
             }
         }
 

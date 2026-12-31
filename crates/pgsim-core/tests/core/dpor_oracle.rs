@@ -654,7 +654,17 @@ impl AdvisoryOp {
             fp.record_lock(oid, rel_mode);
         }
 
-        fp.record_advisory_lock(self.key, self.mode);
+        if let Some(adv_mode) = match self.mode {
+            policy::dpor::dependence::PgLockMode::Share => {
+                Some(policy::dpor::dependence::AdvisoryLockMode::Share)
+            }
+            policy::dpor::dependence::PgLockMode::Exclusive => {
+                Some(policy::dpor::dependence::AdvisoryLockMode::Exclusive)
+            }
+            _ => None,
+        } {
+            fp.record_advisory_lock(self.key, adv_mode);
+        }
         fp
     }
 }
@@ -883,10 +893,10 @@ impl TxStepKind {
             Self::RelRead(r) => common::rel_fp(r.0, dependence::PgLockMode::AccessShare),
             Self::RelWrite(r, _) => common::rel_fp(r.0, dependence::PgLockMode::RowExclusive),
             Self::AdvXactRead(k) | Self::AdvSessionRead(k) => {
-                common::adv_fp(k, dependence::PgLockMode::Share)
+                common::adv_fp(k, dependence::AdvisoryLockMode::Share)
             }
             Self::AdvXactWrite(k, _) | Self::AdvSessionWrite(k, _) => {
-                common::adv_fp(k, dependence::PgLockMode::Exclusive)
+                common::adv_fp(k, dependence::AdvisoryLockMode::Exclusive)
             }
             Self::OpaqueWrite(_, _) => dependence::AccessFootprint::opaque(),
             Self::Commit => dependence::AccessFootprint::empty(),

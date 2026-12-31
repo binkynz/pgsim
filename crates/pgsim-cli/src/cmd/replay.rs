@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::ExitCode, time::Instant};
 use clap::{Args, ValueEnum};
 use pgsim::{
     core::{
-        choice, fault,
+        choice, clock, fault,
         policy::{self, pct, scripted},
         trace,
     },
@@ -84,6 +84,7 @@ pub(crate) async fn run_trace_on_session(
     recorded: &trace::Trace,
     fault_policy: fault::FaultPolicy,
     divergence: DivergenceMode,
+    clock_policy: clock::ClockPolicy,
 ) -> Result<harness::HarnessRunResult, error::CliError> {
     let workers = (!recorded.workers().is_empty()).then(|| recorded.workers().to_vec());
     let meta = harness::HarnessRunMeta {
@@ -104,6 +105,7 @@ pub(crate) async fn run_trace_on_session(
                     fault_injector: plan.fault_plan,
                     choice_oracle: Some(plan.choice_oracle),
                     lock_observation: plan.lock_observation,
+                    clock: clock_policy,
                 })
                 .await
         }
@@ -117,6 +119,7 @@ pub(crate) async fn run_trace_on_session(
                     fault_injector: plan.fault_plan,
                     choice_oracle: Some(plan.choice_oracle),
                     lock_observation: plan.lock_observation,
+                    clock: clock_policy,
                 })
                 .await
         }
@@ -245,6 +248,7 @@ impl ParsedReplayCmd {
     ) -> Result<ExitCode, error::CliError> {
         let recorded = trace_io::read_and_parse(&trace_path)?;
         let fault_policy = server.fault_policy.to_fault_policy();
+        let clock = server.clock.resolve_or_inherit(recorded.clock())?;
         let plan = build_replay_plan(&recorded, fault_policy, divergence);
         let run_cfg = server::ServerRunConfig {
             start: server::RuntimeStartSpec {
@@ -256,6 +260,7 @@ impl ParsedReplayCmd {
                 reset_sql: server.reset_sql,
                 lock_observation: plan.lock_observation,
                 attribution: server.attribution.to_attribution_mode(),
+                clock,
             },
             setup_sql: server.setup_sql,
             trace_out: server.trace_out,
@@ -284,6 +289,8 @@ impl ParsedReplayCmd {
     ) -> Result<ExitCode, error::CliError> {
         let started = Instant::now();
         let recorded = trace_io::read_and_parse(&trace_path)?;
+        let fault_policy = server.fault_policy.to_fault_policy();
+        let clock = server.clock.resolve_or_inherit(recorded.clock())?;
         let upstream = server.upstream.clone();
         let ext_harness = harness::ExternalHarness::new(command, server.upstream)
             .with_reset_sql(server.reset_sql)
@@ -294,8 +301,8 @@ impl ParsedReplayCmd {
             .await?;
 
         let session = harness::HarnessSession::new(ext_harness);
-        let fault_policy = server.fault_policy.to_fault_policy();
-        let run_result = run_trace_on_session(&session, &recorded, fault_policy, divergence).await;
+        let run_result =
+            run_trace_on_session(&session, &recorded, fault_policy, divergence, clock).await;
 
         let run = session.finish(run_result)?;
         let snapshot = harness::LastChildSnapshot {

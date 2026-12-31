@@ -279,15 +279,9 @@ impl SweepGenerator {
                 continue;
             }
 
-            let effective_isolation = site.isolation.unwrap_or(isolation);
-
             for kind in fault_kinds {
-                if !site.kind.allows(kind) {
-                    continue;
-                }
-
                 if matches!(
-                    policy.permits(kind, effective_isolation),
+                    policy.permits_at(kind, site, isolation),
                     fault::FaultPermission::Denied
                 ) {
                     continue;

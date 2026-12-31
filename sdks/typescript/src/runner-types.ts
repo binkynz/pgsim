@@ -104,6 +104,16 @@ export interface CommonRunnerOptions {
   readonly setupSql?: string;
   readonly resetSql?: string;
   readonly attribution?: AttributionMode;
+  /**
+   * Initial virtual UTC timestamp in microseconds since the Unix epoch.
+   * Accepts a safe integer `number` or a `bigint` in `MIN_SIM_TIMESTAMP_MICROS..=MAX_SIM_TIMESTAMP_MICROS`.
+   */
+  readonly clockInitialUs?: number | bigint;
+  /**
+   * Automatic virtual clock increment in microseconds applied after every completed step.
+   * Accepts a non-negative safe integer `number` or a `bigint` in `0n..=u64::MAX`.
+   */
+  readonly clockStepUs?: number | bigint;
   readonly traceOut?: string;
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;

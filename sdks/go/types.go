@@ -10,6 +10,22 @@ import (
 
 const asciiWhitespace = " \t\r\n\v\f"
 
+const (
+	// MinSimTimestampMicros is the minimum representable virtual clock timestamp
+	// (1970-01-01T00:00:00.000000Z) in microseconds since the Unix epoch.
+	MinSimTimestampMicros int64 = 0
+	// MaxSimTimestampMicros is the maximum representable virtual clock timestamp
+	// (9999-12-31T23:59:59.999999Z) in microseconds since the Unix epoch.
+	MaxSimTimestampMicros int64 = 253_402_300_799_999_999
+)
+
+func validateSimTimestampMicros(us int64) error {
+	if us < MinSimTimestampMicros || us > MaxSimTimestampMicros {
+		return fmt.Errorf("clock_initial_us must be in [%d, %d], got %d", MinSimTimestampMicros, MaxSimTimestampMicros, us)
+	}
+	return nil
+}
+
 func parsePortNumber(raw string, allowZero bool, sentinel error, context string) (uint16, error) {
 	if raw == "" {
 		return 0, fmt.Errorf("%w: invalid TCP port %q in %q", sentinel, raw, context)

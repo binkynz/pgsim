@@ -653,6 +653,12 @@
       "format": "uint",
       "minimum": 0
     },
+    "ClockDelta": {
+      "description": "Non-negative virtual clock advance increment measured in microseconds.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
     "CommandBucket": {
       "oneOf": [
         {
@@ -898,6 +904,33 @@
         },
         {
           "$ref": "#/$defs/ExplorationMode"
+        }
+      ]
+    },
+    "DistinctPair_Nullable_VirtualClockConfig": {
+      "type": "array",
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+        {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VirtualClockConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VirtualClockConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       ]
     },
@@ -2238,6 +2271,12 @@
         }
       ]
     },
+    "SimTimestamp": {
+      "type": "integer",
+      "format": "int64",
+      "maximum": 253402300799999999,
+      "minimum": 0
+    },
     "SiteIndex": {
       "description": "Zero-based per-worker index of an observed fault-injection site.",
       "type": "integer",
@@ -2604,6 +2643,16 @@
     "Trace": {
       "type": "object",
       "properties": {
+        "clock": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VirtualClockConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "events": {
           "type": "array",
           "items": {
@@ -2667,6 +2716,16 @@
         {
           "type": "object",
           "properties": {
+            "clock_diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DistinctPair_Nullable_VirtualClockConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "faults_diff": {
               "anyOf": [
                 {
@@ -2922,6 +2981,41 @@
             "worker",
             "domain_len",
             "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delta_us": {
+              "$ref": "#/$defs/ClockDelta"
+            },
+            "now_us": {
+              "$ref": "#/$defs/SimTimestamp"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "clock_advanced"
+            },
+            "worker": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkerId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "delta_us",
+            "now_us"
           ]
         }
       ]
@@ -3196,12 +3290,29 @@
         "choices"
       ]
     },
+    "VirtualClockConfig": {
+      "description": "Configuration for a deterministic virtual SQL clock.",
+      "type": "object",
+      "properties": {
+        "initial": {
+          "description": "Starting UTC timestamp exposed before the first advance.",
+          "$ref": "#/$defs/SimTimestamp",
+          "default": 1700000000000000
+        },
+        "step_advance": {
+          "description": "Optional automatic increment applied after every completed scheduling step.",
+          "$ref": "#/$defs/ClockDelta",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "WaitCycle": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/WorkerId"
       },
-      "minItems": 1
+      "minItems": 2
     },
     "WorkerId": {
       "description": "Stable identifier for a logical worker registered with the simulator.",

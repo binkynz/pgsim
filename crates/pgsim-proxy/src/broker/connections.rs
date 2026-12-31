@@ -305,21 +305,19 @@ struct WorkerSlot {
 
 /// Owns all live `(WorkerId, ConnectionId)` slots and enforces consistent PID/waiter indices.
 pub(super) struct ConnectionRegistry {
-    next_conn_id: u64,
+    next_conn_id: ids::ConnectionId,
     conns: BTreeMap<ids::ConnectionId, ConnectionSlot>,
     workers: BTreeMap<ids::WorkerId, WorkerSlot>,
     pid_index: BTreeMap<cancel::BackendPid, ids::ConnectionId>,
-    active_teardowns: usize,
 }
 
 impl ConnectionRegistry {
     pub(super) fn new() -> Self {
         Self {
-            next_conn_id: 1,
+            next_conn_id: ids::ConnectionId::new(1),
             conns: BTreeMap::new(),
             workers: BTreeMap::new(),
             pid_index: BTreeMap::new(),
-            active_teardowns: 0,
         }
     }
 
@@ -349,8 +347,11 @@ impl ConnectionRegistry {
     }
 
     fn alloc_conn_id(&mut self) -> ids::ConnectionId {
-        let conn_id = ids::ConnectionId::new(self.next_conn_id);
-        self.next_conn_id = self.next_conn_id.saturating_add(1);
+        let conn_id = self.next_conn_id;
+        let next_raw = conn_id.get().checked_add(1).unwrap_or(conn_id.get());
+
+        self.next_conn_id = ids::ConnectionId::new(next_raw);
+
         conn_id
     }
 
@@ -654,8 +655,8 @@ impl ConnectionRegistry {
             .any(|c| c.state.is_active_or_capturing())
     }
 
-    pub(super) const fn has_active_teardowns(&self) -> bool {
-        self.active_teardowns > 0
+    pub(super) fn has_active_teardowns(&self) -> bool {
+        self.conns.values().any(|c| c.state.is_terminating())
     }
 
     pub(super) fn take_tx_locks(
@@ -766,22 +767,36 @@ impl ConnectionRegistry {
         None
     }
 
-    pub(super) fn mark_active(&mut self, conn: ids::ConnectionId, step: ids::StepIndex) {
-        if let Some(slot) = self.conns.get_mut(&conn)
-            && let ConnState::Live { turn, .. } = &mut slot.state
-        {
-            debug_assert!(
-                !turn.holds_step(),
-                "cannot grant new step {step} on connection {conn} already holding a step"
-            );
-            if turn.holds_step() {
-                return;
-            }
-            *turn = ConnTurn::HoldingStep {
-                step,
-                phase: ActivePhase::Active,
-            };
+    pub(super) fn mark_active(
+        &mut self,
+        conn: ids::ConnectionId,
+        step: ids::StepIndex,
+    ) -> Result<(), error::ProxyError> {
+        let Some(slot) = self.conns.get_mut(&conn) else {
+            return Err(error::ProxyError::SessionClosed {
+                detail: "mark_active on missing connection slot",
+            });
+        };
+
+        let ConnState::Live { turn, .. } = &mut slot.state else {
+            return Err(error::ProxyError::SessionClosed {
+                detail: "mark_active on terminating connection slot",
+            });
+        };
+
+        if turn.holds_step() {
+            return Err(error::ProxyError::UnhandledSchedulerState {
+                context: "mark_active",
+                state: format!("connection {conn} already holds a step when granting {step}"),
+            });
         }
+
+        *turn = ConnTurn::HoldingStep {
+            step,
+            phase: ActivePhase::Active,
+        };
+
+        Ok(())
     }
 
     pub(super) fn mark_capturing_locks(&mut self, conn: ids::ConnectionId) {
@@ -872,7 +887,6 @@ impl ConnectionRegistry {
 
         let was_active = match std::mem::replace(&mut slot.state, ConnState::Terminating) {
             ConnState::Live { pid, turn, .. } => {
-                self.active_teardowns = self.active_teardowns.saturating_add(1);
                 if let Some(backend_pid) = pid
                     && self.pid_index.get(&backend_pid) == Some(&conn)
                 {
@@ -890,7 +904,7 @@ impl ConnectionRegistry {
         (was_active, has_live_siblings)
     }
 
-    /// Removes a connection after teardown finishes and decrements `active_teardowns`.
+    /// Removes a connection after teardown finishes.
     /// Returns `true` when `worker` has no remaining connections (including terminating ones).
     pub(super) fn finish_terminate(
         &mut self,
@@ -929,9 +943,7 @@ impl ConnectionRegistry {
                     self.pid_index.remove(backend_pid);
                 }
             }
-            ConnState::Terminating => {
-                self.active_teardowns = self.active_teardowns.saturating_sub(1);
-            }
+            ConnState::Terminating => {}
         }
 
         if let ConnectionBinding::Bound(worker) = removed.binding
@@ -1109,15 +1121,5 @@ impl ConnectionRegistry {
                 );
             }
         }
-
-        let terminating_count = self
-            .conns
-            .values()
-            .filter(|c| c.state.is_terminating())
-            .count();
-        debug_assert_eq!(
-            self.active_teardowns, terminating_count,
-            "active_teardowns counter out of sync with ConnState::Terminating count"
-        );
     }
 }

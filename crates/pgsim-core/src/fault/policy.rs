@@ -77,6 +77,28 @@ impl FaultPolicy {
 
         FaultPermission::Allowed
     }
+
+    /// Evaluates whether `kind` is both structurally valid at `site` and permitted under the
+    /// site's effective isolation level (preferring [`FaultSite::isolation`] over
+    /// `default_isolation`).
+    #[must_use]
+    pub const fn permits_at(
+        &self,
+        kind: fault::FaultKind,
+        site: &FaultSite,
+        default_isolation: fault::IsolationLevel,
+    ) -> FaultPermission {
+        if !site.kind.allows(kind) {
+            return FaultPermission::Denied;
+        }
+
+        let effective_isolation = match site.isolation {
+            Some(iso) => iso,
+            None => default_isolation,
+        };
+
+        self.permits(kind, effective_isolation)
+    }
 }
 
 impl Default for FaultPolicy {

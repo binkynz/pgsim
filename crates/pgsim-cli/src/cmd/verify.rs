@@ -117,6 +117,9 @@ pub(crate) struct VerifyCmd {
     /// How `pgsim-proxy` attributes accepted client connections to logical workers.
     #[arg(long, value_enum, default_value_t = args::AttributionModeArg::Explicit)]
     pub(crate) attribution: args::AttributionModeArg,
+    /// Virtual SQL clock flags (`--clock-initial-us`, `--clock-step-us`).
+    #[command(flatten)]
+    pub(crate) clock: args::ClockArgs,
     /// Divergence handling mode when scheduling steps or choices no longer match a trace.
     #[arg(long, value_enum, default_value_t = replay::DivergenceMode::Strict)]
     pub(crate) divergence: replay::DivergenceMode,
@@ -140,6 +143,10 @@ impl VerifyCmd {
         let stop_policy = stop_policy_from_flag(self.fail_fast);
         let loaded_suite =
             suite::TraceSuite::load_dir(&self.trace_dir).map_err(sim_error::SimError::from)?;
+        let resolved_clocks: Vec<_> = loaded_suite
+            .iter()
+            .map(|entry| self.clock.resolve_or_inherit(entry.trace().clock()))
+            .collect::<Result<_, _>>()?;
 
         let ext_harness = harness::ExternalHarness::new(command, self.upstream)
             .with_reset_sql(self.reset_sql)
@@ -150,13 +157,14 @@ impl VerifyCmd {
         let fault_policy = self.fault_policy.to_fault_policy();
         let mut report = VerifyReport::with_capacity(loaded_suite.len().get());
 
-        for entry in loaded_suite.iter() {
+        for (entry, clock) in loaded_suite.iter().zip(resolved_clocks) {
             let trace_started = Instant::now();
             let run_result = replay::run_trace_on_session(
                 &session,
                 entry.trace(),
                 fault_policy,
                 self.divergence,
+                clock,
             )
             .await;
             let trace_elapsed_ms = output::duration_ms(trace_started.elapsed());
@@ -380,8 +388,9 @@ mod tests {
         );
         assert_eq!(bad_trace.error_code(), "unsupported_trace_version");
 
-        let sim_div =
-            error::CliError::Sim(sim_error::SimError::ScheduleDiverged { expected: None });
+        let sim_div = error::CliError::Sim(sim_error::SimError::Core(
+            core_error::CoreError::ScheduleDiverged { expected: None },
+        ));
         assert!(sim_div.is_divergence());
         assert_eq!(sim_div.error_code(), "schedule_diverged");
 

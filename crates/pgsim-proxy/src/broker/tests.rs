@@ -1738,6 +1738,13 @@ async fn terminate_failure_drains_sibling_terminate_tasks() {
         ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
             Box::pin(async { Ok(()) })
         }
+
+        fn sync_virtual_clock(
+            &self,
+            _now: pgsim_core::clock::SimTimestamp,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     let w1 = ids::WorkerId(1);
@@ -1839,6 +1846,13 @@ async fn reconnect_during_termination_unblocks_and_dispatches_waiter() {
             &'a self,
             _sql: &'a str,
         ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn sync_virtual_clock(
+            &self,
+            _now: pgsim_core::clock::SimTimestamp,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
             Box::pin(async { Ok(()) })
         }
     }

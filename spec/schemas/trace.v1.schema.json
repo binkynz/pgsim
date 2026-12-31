@@ -3,6 +3,16 @@
   "title": "Trace",
   "type": "object",
   "properties": {
+    "clock": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VirtualClockConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "events": {
       "type": "array",
       "items": {
@@ -64,6 +74,12 @@
       "description": "Value drawn from a choice domain or queued as a forced prefix entry for [`ChoiceTape`].\n\nValidation against a specific [`ChoiceDomain`] (`0 <= value < domain.len()`) is enforced by\n[`ChoiceValue::new`], [`ChoiceDraw::new`], and [`ChoiceDecision::new`].",
       "type": "integer",
       "format": "uint",
+      "minimum": 0
+    },
+    "ClockDelta": {
+      "description": "Non-negative virtual clock advance increment measured in microseconds.",
+      "type": "integer",
+      "format": "uint64",
       "minimum": 0
     },
     "CommandBucket": {
@@ -369,6 +385,12 @@
       "format": "uint64",
       "minimum": 0
     },
+    "SimTimestamp": {
+      "type": "integer",
+      "format": "int64",
+      "maximum": 253402300799999999,
+      "minimum": 0
+    },
     "SiteIndex": {
       "description": "Zero-based per-worker index of an observed fault-injection site.",
       "type": "integer",
@@ -627,6 +649,41 @@
             "domain_len",
             "value"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delta_us": {
+              "$ref": "#/$defs/ClockDelta"
+            },
+            "now_us": {
+              "$ref": "#/$defs/SimTimestamp"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "clock_advanced"
+            },
+            "worker": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkerId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "delta_us",
+            "now_us"
+          ]
         }
       ]
     },
@@ -638,12 +695,29 @@
         "failed"
       ]
     },
+    "VirtualClockConfig": {
+      "description": "Configuration for a deterministic virtual SQL clock.",
+      "type": "object",
+      "properties": {
+        "initial": {
+          "description": "Starting UTC timestamp exposed before the first advance.",
+          "$ref": "#/$defs/SimTimestamp",
+          "default": 1700000000000000
+        },
+        "step_advance": {
+          "description": "Optional automatic increment applied after every completed scheduling step.",
+          "$ref": "#/$defs/ClockDelta",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "WaitCycle": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/WorkerId"
       },
-      "minItems": 1
+      "minItems": 2
     },
     "WorkerId": {
       "description": "Stable identifier for a logical worker registered with the simulator.",

@@ -21,8 +21,12 @@ from .types import (
     DivergenceMode,
     FaultPolicy,
     HostPort,
+    MAX_SIM_TIMESTAMP_MICROS,
     MAX_WORKER_ID,
+    MIN_SIM_TIMESTAMP_MICROS,
     WorkerId,
+    _MAX_U64,
+    _validate_non_bool_int_range,
 )
 
 PROTOCOL_VERSION: Final[int] = 1
@@ -56,6 +60,7 @@ _HELLO_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
 )
 _CHOICE_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "value"})
 _STATUS_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "workers", "step"})
+_CLOCK_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "now_us"})
 _ERROR_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"status", "message"})
 
 _READY_EVENT_KEYS: Final[frozenset[str]] = frozenset(
@@ -90,10 +95,13 @@ JsonValue: TypeAlias = (
 )
 
 __all__ = [
+    "AdvanceClockRequest",
     "CLI_SCHEMA_VERSION",
     "CheckpointRequest",
     "ChooseRequest",
     "ChoiceResponse",
+    "ClockNowRequest",
+    "ClockResponse",
     "CompletedEvent",
     "DEFAULT_CLOSE_TIMEOUT_SECONDS",
     "DEFAULT_MAX_LINE_BYTES",
@@ -133,6 +141,7 @@ __all__ = [
     "decode_response_line",
     "encode_request_line",
     "expect_choice",
+    "expect_clock",
     "expect_hello",
     "expect_ok",
     "expect_status",
@@ -364,6 +373,28 @@ class StatusRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ClockNowRequest:
+    """Query the current virtual clock timestamp."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdvanceClockRequest:
+    """Advance the virtual clock by ``delta_us`` microseconds."""
+
+    delta_us: int
+    worker: WorkerId | None = None
+
+    def __post_init__(self) -> None:
+        _validate_non_bool_int_range(
+            self.delta_us, "delta_us", minimum=0, maximum=_MAX_U64
+        )
+        if self.worker is not None and not isinstance(self.worker, WorkerId):
+            raise ValueError(
+                f"worker must be a WorkerId or None, got {self.worker!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class ShutdownRequest:
     """Request graceful proxy and Control RPC server shutdown."""
 
@@ -377,6 +408,8 @@ RpcRequest: TypeAlias = (
     | DoneRequest
     | ChooseRequest
     | StatusRequest
+    | ClockNowRequest
+    | AdvanceClockRequest
     | ShutdownRequest
 )
 
@@ -417,6 +450,21 @@ class StatusResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ClockResponse:
+    """Current virtual UTC timestamp in microseconds since the Unix epoch."""
+
+    now_us: int
+
+    def __post_init__(self) -> None:
+        _validate_non_bool_int_range(
+            self.now_us,
+            "now_us",
+            minimum=MIN_SIM_TIMESTAMP_MICROS,
+            maximum=MAX_SIM_TIMESTAMP_MICROS,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ErrorResponse:
     """Server error response (``{"status": "error", "message": ...}``)."""
 
@@ -424,7 +472,7 @@ class ErrorResponse:
 
 
 RpcResponse: TypeAlias = (
-    OkResponse | HelloResponse | ChoiceResponse | StatusResponse | ErrorResponse
+    OkResponse | HelloResponse | ChoiceResponse | StatusResponse | ClockResponse | ErrorResponse
 )
 
 
@@ -461,6 +509,17 @@ def encode_request_line(req: RpcRequest) -> bytes:
             }
         case StatusRequest():
             payload = {"op": "status"}
+        case ClockNowRequest():
+            payload = {"op": "clock_now"}
+        case AdvanceClockRequest():
+            if req.worker is not None:
+                payload = {
+                    "op": "advance_clock",
+                    "worker": req.worker.value,
+                    "delta_us": req.delta_us,
+                }
+            else:
+                payload = {"op": "advance_clock", "delta_us": req.delta_us}
         case ShutdownRequest():
             payload = {"op": "shutdown"}
         case _:
@@ -563,6 +622,18 @@ def decode_response_line(raw: bytes, max_line_bytes: int) -> RpcResponse:
             workers[wid] = _parse_worker_state(state, key)
         return StatusResponse(workers=MappingProxyType(workers), step=step)
 
+    if status == "clock":
+        _check_allowed_rpc_keys(decoded, _CLOCK_RESPONSE_KEYS, "clock")
+        now_us = decoded.get("now_us")
+        if (
+            not _is_non_bool_int(now_us)
+            or not isinstance(now_us, int)
+            or now_us < MIN_SIM_TIMESTAMP_MICROS
+            or now_us > MAX_SIM_TIMESTAMP_MICROS
+        ):
+            raise ControlRpcError(f"invalid now_us in clock response: {decoded!r}")
+        return ClockResponse(now_us=now_us)
+
     if status == "error":
         _check_allowed_rpc_keys(decoded, _ERROR_RESPONSE_KEYS, "error")
         message = decoded.get("message")
@@ -637,6 +708,18 @@ def expect_status(resp: RpcResponse) -> StatusResponse:
             status_code="unexpected_status",
         )
     return resp
+
+
+def expect_clock(resp: RpcResponse) -> int:
+    """Validate ``resp`` is a :class:`ClockResponse` and return ``now_us``."""
+    if isinstance(resp, ErrorResponse):
+        raise ControlRpcError(resp.message, status_code="error")
+    if not isinstance(resp, ClockResponse):
+        raise ControlRpcError(
+            f"expected 'clock' response, got {resp!r}",
+            status_code="unexpected_status",
+        )
+    return resp.now_us
 
 
 # ---------------------------------------------------------------------------

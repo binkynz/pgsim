@@ -13,10 +13,15 @@ from urllib.parse import quote
 APP_NAME_PREFIX: Final[str] = "pgsim:"
 DEFAULT_POSTGRES_PORT: Final[int] = 5432
 MAX_CHECKPOINT_LABEL_BYTES: Final[int] = 128
+MAX_SIM_TIMESTAMP_MICROS: Final[int] = 253_402_300_799_999_999
 MAX_WORKER_ID: Final[int] = 0xFFFF_FFFF
 MIN_LISTEN_PORT: Final[int] = 0
+MIN_SIM_TIMESTAMP_MICROS: Final[int] = 0
 MIN_TCP_PORT: Final[int] = 1
 MAX_TCP_PORT: Final[int] = 65535
+VIRTUAL_CLOCK_SEARCH_PATH_SQL: Final[str] = (
+    'SET search_path = pgsim_clock, "$user", public, pg_catalog;'
+)
 _MAX_U64: Final[int] = 0xFFFF_FFFF_FFFF_FFFF
 _MAX_ASCII_CONTROL_BYTE: Final[int] = 0x1F
 _DEL_CONTROL_BYTE: Final[int] = 0x7F
@@ -237,9 +242,11 @@ __all__ = [
     "IsolationLevel",
     "ListenAddress",
     "MAX_CHECKPOINT_LABEL_BYTES",
+    "MAX_SIM_TIMESTAMP_MICROS",
     "MAX_TCP_PORT",
     "MAX_WORKER_ID",
     "MIN_LISTEN_PORT",
+    "MIN_SIM_TIMESTAMP_MICROS",
     "MIN_TCP_PORT",
     "NonEmptyCommand",
     "PostgresEndpoint",
@@ -247,6 +254,7 @@ __all__ = [
     "SamplingStrategyInput",
     "SiteKind",
     "SqlFingerprint",
+    "VIRTUAL_CLOCK_SEARCH_PATH_SQL",
     "VerifyTraceStatus",
     "WorkerId",
 ]

@@ -64,9 +64,11 @@ impl FuzzCmd {
         let upstream = parsed.upstream.clone();
         let trace_out = parsed.trace_out;
 
+        let clock = parsed.clock.resolve()?;
         let ext_harness = harness::ExternalHarness::new(parsed.command, parsed.upstream)
             .with_reset_sql(parsed.reset_sql)
-            .with_attribution(parsed.attribution);
+            .with_attribution(parsed.attribution)
+            .with_clock(clock);
         ext_harness
             .run_setup_sql(parsed.setup_sql.as_deref())
             .await?;

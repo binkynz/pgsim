@@ -476,7 +476,8 @@ impl observer::Observer for CoverageCollector {
             trace::TraceEvent::Step { .. }
             | trace::TraceEvent::Checkpoint { .. }
             | trace::TraceEvent::WakeupObserved { .. }
-            | trace::TraceEvent::TeardownCompleted { .. } => {}
+            | trace::TraceEvent::TeardownCompleted { .. }
+            | trace::TraceEvent::ClockAdvanced { .. } => {}
         }
     }
 }

@@ -1,6 +1,7 @@
 import { ParseError } from "./errors.ts";
 import { ControlRpcClient } from "./rpc.ts";
 import {
+  VIRTUAL_CLOCK_SEARCH_PATH_SQL,
   choiceRange,
   parseCheckpointLabel,
   parseChoiceDomain,
@@ -130,6 +131,16 @@ export class Worker {
     return `SELECT set_config('application_name', '${this.applicationName}', false)`;
   }
 
+  /**
+   * SQL statement routing `NOW()` and `clock_timestamp()` to the `pgsim_clock` schema.
+   *
+   * SQL-standard `CURRENT_TIMESTAMP` binds directly to `pg_catalog.now()` in PostgreSQL's
+   * grammar and is not affected by `search_path`.
+   */
+  virtualClockSearchPathSql(): string {
+    return VIRTUAL_CLOCK_SEARCH_PATH_SQL;
+  }
+
   get url(): string {
     if (this.proxyEndpoint === undefined) {
       throw new ParseError("Worker has no proxy endpoint configured", "proxyEndpoint");
@@ -179,6 +190,25 @@ export class Worker {
 
   done(): Promise<void> {
     return this.rpc.done(this.id);
+  }
+
+  /**
+   * Query the current virtual clock timestamp in microseconds since the Unix epoch.
+   *
+   * Returns a `bigint` to preserve exact microsecond precision up to `MAX_SIM_TIMESTAMP_MICROS`.
+   */
+  clockNow(): Promise<bigint> {
+    return this.rpc.clockNow();
+  }
+
+  /**
+   * Advance the virtual clock by `deltaUs` microseconds on behalf of this worker and return
+   * the updated UTC timestamp in microseconds since the Unix epoch.
+   *
+   * Accepts a non-negative safe integer `number` or a `bigint` in `0n..=u64::MAX`.
+   */
+  advanceClock(deltaUs: number | bigint): Promise<bigint> {
+    return this.rpc.advanceClock(deltaUs, this.id);
   }
 
   async anyRange(start: number, stop: number): Promise<number> {

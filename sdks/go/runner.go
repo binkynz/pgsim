@@ -237,6 +237,19 @@ func appendAttributionArg(subcommand string, args []string, mode AttributionMode
 	return append(args, "--attribution", mode.String()), nil
 }
 
+func appendClockArgs(subcommand string, args []string, clockInitialUs *int64, clockStepUs *uint64) ([]string, error) {
+	if clockInitialUs != nil {
+		if err := validateSimTimestampMicros(*clockInitialUs); err != nil {
+			return nil, fmt.Errorf("pgsim %s: %w", subcommand, err)
+		}
+		args = append(args, "--clock-initial-us", strconv.FormatInt(*clockInitialUs, 10))
+	}
+	if clockStepUs != nil {
+		args = append(args, "--clock-step-us", strconv.FormatUint(*clockStepUs, 10))
+	}
+	return args, nil
+}
+
 func validateFaultKinds(subcommand string, kinds []FaultKind) error {
 	for _, kind := range kinds {
 		if !kind.Valid() {
@@ -287,6 +300,10 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 		args = append(args, "--divergence", opts.Divergence.String())
 	}
 	args, err = appendAttributionArg("explore", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendClockArgs("explore", args, opts.ClockInitialUs, opts.ClockStepUs)
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +361,10 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())
 	}
 	args, err = appendAttributionArg("sweep", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendClockArgs("sweep", args, opts.ClockInitialUs, opts.ClockStepUs)
 	if err != nil {
 		return nil, err
 	}
@@ -418,6 +439,10 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	args, err = appendClockArgs("fuzz", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
@@ -463,6 +488,10 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	if err != nil {
 		return nil, err
 	}
+	args, err = appendClockArgs("shrink", args, opts.ClockInitialUs, opts.ClockStepUs)
+	if err != nil {
+		return nil, err
+	}
 	return appendCommonRunnerArgs(args, common), nil
 }
 
@@ -481,6 +510,10 @@ func buildReplayArgs(tracePath string, command []string, opts ReplayOptions) ([]
 		return nil, err
 	}
 	args, err = appendAttributionArg("replay", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendClockArgs("replay", args, opts.ClockInitialUs, opts.ClockStepUs)
 	if err != nil {
 		return nil, err
 	}
@@ -509,6 +542,10 @@ func buildVerifyArgs(traceDir string, command []string, opts VerifyOptions) ([]s
 		return nil, err
 	}
 	args, err = appendAttributionArg("verify", args, opts.Attribution)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendClockArgs("verify", args, opts.ClockInitialUs, opts.ClockStepUs)
 	if err != nil {
 		return nil, err
 	}
