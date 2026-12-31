@@ -6,7 +6,8 @@ use pgwire_core::{error, frame, limits};
 fn verify_raw_frame_decode_bounds() {
     let tag: u8 = kani::any();
     let length: u32 = kani::any();
-    let max_bytes: usize = kani::any();
+    let max_bytes_raw: u16 = kani::any();
+    let max_bytes = usize::from(max_bytes_raw);
     kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
 
     let Ok(max_frame_bytes) = limits::MaxFrameBytes::new(max_bytes) else {
@@ -15,9 +16,9 @@ fn verify_raw_frame_decode_bounds() {
 
     let lim = limits::FrameLimits::new(max_frame_bytes, limits::MaxPipelineDepth::DEFAULT);
 
-    let mut src = BytesMut::with_capacity(frame::TAGGED_HEADER_LEN);
-    src.extend_from_slice(&[tag]);
-    src.extend_from_slice(&length.to_be_bytes());
+    let len_bytes = length.to_be_bytes();
+    let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+    let mut src = BytesMut::from(&header[..]);
 
     let res = frame::RawFrame::decode(&mut src, lim);
 
@@ -52,7 +53,8 @@ fn verify_startup_packet_direct_tls_and_bounds() {
     let b1: u8 = kani::any();
     let b2: u8 = kani::any();
     let b3: u8 = kani::any();
-    let max_bytes: usize = kani::any();
+    let max_bytes_raw: u16 = kani::any();
+    let max_bytes = usize::from(max_bytes_raw);
     kani::assume(max_bytes >= limits::MIN_FRAME_BYTES && max_bytes <= 1024);
 
     let Ok(max_frame_bytes) = limits::MaxFrameBytes::new(max_bytes) else {
@@ -61,8 +63,8 @@ fn verify_startup_packet_direct_tls_and_bounds() {
 
     let lim = limits::FrameLimits::new(max_frame_bytes, limits::MaxPipelineDepth::DEFAULT);
 
-    let mut src = BytesMut::with_capacity(frame::LENGTH_FIELD_LEN);
-    src.extend_from_slice(&[b0, b1, b2, b3]);
+    let header = [b0, b1, b2, b3];
+    let mut src = BytesMut::from(&header[..]);
 
     let res = frame::StartupPacket::decode(&mut src, lim);
 

@@ -22,10 +22,6 @@ use super::wait_helpers;
 
 /// Upper bound waiting for any single stress simulation or replay run.
 const STRESS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll interval for the deadlock peer barrier table.
-const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(5);
-/// Maximum wait for the deadlock peer to lock its first row.
-const SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Returns `true` if `trace` records a step immediately switching from `from` to `to`.
 fn trace_switched_between(recorded: &trace::Trace, from: ids::WorkerId, to: ids::WorkerId) -> bool {
@@ -522,37 +518,6 @@ async fn pct_yield_budget_prevents_skip_locked_and_advisory_spin_starvation() {
     .unwrap();
 }
 
-async fn wait_for_deadlock_peer(base_url: &str, self_id: i32, peer_id: i32) {
-    let sync = pgsim_testdb::TestDb::connect_url(base_url).await.unwrap();
-    sync.execute(
-        "INSERT INTO sc_dl_ready (worker) VALUES ($1) ON CONFLICT DO NOTHING",
-        &[&self_id],
-    )
-    .await
-    .unwrap();
-
-    let deadline = tokio::time::Instant::now() + SYNC_WAIT_TIMEOUT;
-    loop {
-        let ready: bool = sync
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM sc_dl_ready WHERE worker = $1)",
-                &[&peer_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        if ready {
-            return;
-        }
-
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for deadlock peer {peer_id} (self={self_id})"
-        );
-        tokio::time::sleep(SYNC_POLL_INTERVAL).await;
-    }
-}
-
 #[tokio::test]
 async fn scenario_explore_captures_deadlock_shrinks_saves_and_replays() {
     pgsim_testdb::TestPostgres::with_db(|db| async move {
@@ -564,7 +529,6 @@ async fn scenario_explore_captures_deadlock_shrinks_saves_and_replays() {
             let url = base_url.clone();
             move |worker: pgsim::worker::WorkerHandle| {
                 let conn_url = worker.connection_url(&url).unwrap();
-                let sync_url = url.clone();
                 async move {
                     let client = pgsim_testdb::TestDb::connect_url(&conn_url).await.unwrap();
 
@@ -578,15 +542,6 @@ async fn scenario_explore_captures_deadlock_shrinks_saves_and_replays() {
                         ))
                         .await
                         .map_err(|e| format!("first lock: {e}"))?;
-
-                    let has_peer = worker
-                        .status()
-                        .await?
-                        .workers
-                        .contains_key(&ids::WorkerId(peer_num as u32));
-                    if has_peer {
-                        wait_for_deadlock_peer(&sync_url, worker_num, peer_num).await;
-                    }
 
                     // Lock-order inversion: may block on peer and hit deadlock (40P01).
                     if let Err(err) = client
@@ -618,11 +573,10 @@ async fn scenario_explore_captures_deadlock_shrinks_saves_and_replays() {
             .unwrap()
             .seed(501_u64)
             .setup_sql(
-                "CREATE TABLE IF NOT EXISTS sc_dl_items (id int PRIMARY KEY, val int NOT NULL); \
-                 CREATE TABLE IF NOT EXISTS sc_dl_ready (worker int PRIMARY KEY);",
+                "CREATE TABLE IF NOT EXISTS sc_dl_items (id int PRIMARY KEY, val int NOT NULL);",
             )
             .reset_sql(
-                "TRUNCATE TABLE sc_dl_items, sc_dl_ready; \
+                "TRUNCATE TABLE sc_dl_items; \
                  INSERT INTO sc_dl_items VALUES (1, 0), (2, 0);",
             )
             .worker_at(1_u32, build_worker(1, 2))

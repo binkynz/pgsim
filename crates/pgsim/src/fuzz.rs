@@ -157,8 +157,8 @@ impl FuzzOutcome {
         }
     }
 
-    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
-    /// trace otherwise.
+    /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
+    /// trace, or the initial failing trace otherwise.
     #[must_use]
     pub fn failing_trace(&self) -> Option<&trace::Trace> {
         match self {
@@ -167,6 +167,7 @@ impl FuzzOutcome {
                 outcome, shrunk, ..
             } => shrunk
                 .as_deref()
+                .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
                 .and_then(shrink::ShrinkOutcome::trace)
                 .or_else(|| Some(outcome.trace())),
         }
@@ -195,6 +196,7 @@ impl FuzzOutcome {
 
         let has_shrunk_trace = shrunk
             .as_deref()
+            .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
             .and_then(shrink::ShrinkOutcome::trace)
             .is_some();
         let faults_text = diagnostics::format_display_list(&input.faults);

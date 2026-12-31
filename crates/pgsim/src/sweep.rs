@@ -133,8 +133,8 @@ impl SweepOutcome {
         }
     }
 
-    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
-    /// trace otherwise.
+    /// Returns the minimized trace when `auto_shrink()` produced a strictly smaller reproducing
+    /// trace, or the initial failing trace otherwise.
     #[must_use]
     pub fn failing_trace(&self) -> Option<&trace::Trace> {
         match self {
@@ -146,6 +146,7 @@ impl SweepOutcome {
                 outcome, shrunk, ..
             } => shrunk
                 .as_deref()
+                .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
                 .and_then(shrink::ShrinkOutcome::trace)
                 .or_else(|| Some(outcome.trace())),
         }
@@ -169,6 +170,7 @@ impl SweepOutcome {
             } => {
                 let has_shrunk_trace = shrunk
                     .as_deref()
+                    .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
                     .and_then(shrink::ShrinkOutcome::trace)
                     .is_some();
                 let seed = outcome.trace().seed();
@@ -198,6 +200,7 @@ impl SweepOutcome {
             } => {
                 let has_shrunk_trace = shrunk
                     .as_deref()
+                    .filter(|s| s.reproduced() && s.final_size() < s.initial_size())
                     .and_then(shrink::ShrinkOutcome::trace)
                     .is_some();
                 let seed = outcome.trace().seed();

@@ -39,6 +39,16 @@ pub const TAGGED_HEADER_LEN: usize = 5;
 /// Byte size of the `CancelRequest` fixed header (`Int32` length + `Int32` code + `Int32` pid).
 pub const CANCEL_REQUEST_HEADER_LEN: usize = 12;
 
+/// Freezes the leading `len` bytes of `src` without promoting to shared storage when `src`
+/// holds exactly one frame.
+fn take_frozen(src: &mut BytesMut, len: usize) -> Bytes {
+    if src.len() == len {
+        std::mem::take(src).freeze()
+    } else {
+        src.split_to(len).freeze()
+    }
+}
+
 /// Owned, validated tagged PostgreSQL v3 wire frame.
 ///
 /// Guarantees a valid 5-byte tag+length header matching the remaining payload length.
@@ -87,7 +97,7 @@ impl RawFrame {
             return Ok(None);
         }
 
-        let raw = src.split_to(total_len).freeze();
+        let raw = take_frozen(src, total_len);
 
         Ok(Some(Self { raw }))
     }
@@ -477,7 +487,7 @@ impl StartupPacket {
                     });
                 }
 
-                let raw = src.split_to(len_usize).freeze();
+                let raw = take_frozen(src, len_usize);
 
                 Ok(Some(Self {
                     raw,
@@ -492,7 +502,7 @@ impl StartupPacket {
                     });
                 }
 
-                let raw = src.split_to(len_usize).freeze();
+                let raw = take_frozen(src, len_usize);
 
                 Ok(Some(Self {
                     raw,
@@ -515,7 +525,7 @@ impl StartupPacket {
                     return Err(error::WireError::InvalidCancelRequestKeyLength { len: key_len });
                 }
 
-                let raw = src.split_to(len_usize).freeze();
+                let raw = take_frozen(src, len_usize);
                 let secret = cancel::CancelKey::from_validated_request(
                     raw.slice(CANCEL_REQUEST_HEADER_LEN..),
                 );
@@ -531,7 +541,7 @@ impl StartupPacket {
             protocol_code => {
                 let version = version::ProtocolVersion::from_wire_code(protocol_code)?;
                 StartupParams::parse(&src[STARTUP_HEADER_LEN..len_usize])?;
-                let raw = src.split_to(len_usize).freeze();
+                let raw = take_frozen(src, len_usize);
 
                 Ok(Some(Self {
                     raw,

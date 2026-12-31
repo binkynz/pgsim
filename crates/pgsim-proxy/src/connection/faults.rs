@@ -191,7 +191,11 @@ pub(super) async fn emit_frames(
     }
 }
 
-/// Emits `emit` onto `client_writer` and reports `disposition` to the broker.
+/// Emits `emit` onto `client_writer` after reporting `disposition` to the broker.
+///
+/// Reporting completion before forwarding `ReadyForQuery` prevents a client that immediately
+/// closes its socket on an injected SQLSTATE from racing ahead of step metadata recording and
+/// `pg_locks` capture.
 pub(super) async fn apply_backend_continue(
     peer: connection::PeerIdentity,
     broker: &broker::BrokerHandle,
@@ -200,8 +204,6 @@ pub(super) async fn apply_backend_continue(
     emit: pipeline::FrameEmit,
     disposition: Option<pipeline::UnitDisposition>,
 ) -> Result<(), error::ProxyError> {
-    emit_frames(client_writer, emit, current).await?;
-
     match disposition {
         Some(pipeline::UnitDisposition::BrokerGranted(completion)) => {
             if let Err(err) = broker
@@ -218,7 +220,7 @@ pub(super) async fn apply_backend_continue(
         None => {}
     }
 
-    Ok(())
+    emit_frames(client_writer, emit, current).await
 }
 
 /// Applies the broker's fault decision for a [`pipeline::CommitSiteEvent`].
@@ -234,10 +236,6 @@ pub(super) async fn apply_commit_site_action(
 
     match action {
         fault::FaultAction::PassThrough => {
-            for pending in pass_through_frames {
-                client_writer.write_frame(&pending).await?;
-            }
-
             match disposition {
                 pipeline::UnitDisposition::BrokerGranted(completion) => {
                     if let Err(err) = broker
@@ -252,6 +250,10 @@ pub(super) async fn apply_commit_site_action(
                     broker.record_wire_signals(signals).await;
                 }
                 pipeline::UnitDisposition::Ungranted(_) => {}
+            }
+
+            for pending in pass_through_frames {
+                client_writer.write_frame(&pending).await?;
             }
 
             Ok(CommitResolution::Continue)
