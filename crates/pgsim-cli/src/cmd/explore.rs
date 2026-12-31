@@ -40,7 +40,7 @@ pub(crate) struct ExploreCmd {
     /// Maximum number of choice-tree runs yielded by the outer explorer (must be >= 1).
     #[arg(long, default_value_t = choice::DEFAULT_MAX_CHOICE_RUNS)]
     pub(crate) max_choice_runs: NonZeroUsize,
-    /// Optional preemption bound for the inner lock-driven DPOR explorer.
+    /// Optional preemption bound for the inner lock-driven DPOR explorer (omitted is unbounded).
     #[arg(long)]
     pub(crate) max_preemptions: Option<u32>,
     /// Maximum number of DPOR schedules explored per choice tape (must be >= 1).
@@ -49,10 +49,12 @@ pub(crate) struct ExploreCmd {
     /// Maximum scheduling steps permitted per DPOR execution (must be >= 1).
     #[arg(long, default_value_t = dpor::DEFAULT_MAX_DPOR_STEPS)]
     pub(crate) max_steps: NonZeroUsize,
-    /// Behavior when a DPOR execution diverges from its forced prefix.
+    /// Behavior when a DPOR execution diverges from the schedule prefix being replayed.
     #[arg(long, value_enum, default_value_t = ExploreDivergenceArg::FailFast)]
     pub(crate) divergence: ExploreDivergenceArg,
-    /// Automatically run 4-stage `ddmin` shrinking when a failure is found.
+    /// Minimize the failing trace by dropping faults, preemptions, choices, and workers. Uses
+    /// `YieldBudget::DEFAULT` and `FaultPolicy::strict()`; pass `--trace-out` to persist the
+    /// minimized file (overwrites only when strictly smaller).
     #[arg(long)]
     pub(crate) auto_shrink: bool,
     /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).

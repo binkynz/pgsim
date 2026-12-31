@@ -97,7 +97,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p pgwire-core -p pgsim-core --all-features
+      - run: cargo test --manifest-path verification/kani/Cargo.toml
       - run: cargo test --manifest-path verification/stateright/Cargo.toml
+
+  kani:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - run: cargo kani --manifest-path verification/kani/Cargo.toml
 
   test-pg:
     runs-on: ubuntu-latest

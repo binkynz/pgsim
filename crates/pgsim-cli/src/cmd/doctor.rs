@@ -12,9 +12,12 @@ use crate::{error, output};
 
 /// Arguments for `pgsim doctor`.
 #[derive(Debug, Args)]
+#[command(after_help = "\
+Checks PostgreSQL settings (`autovacuum`, `max_parallel_workers_per_gather`, `deadlock_timeout`)
+and `pg_stat_activity` visibility. Exits 0 when healthy and 1 when unhealthy.")]
 pub(crate) struct DoctorCmd {
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
 }
 

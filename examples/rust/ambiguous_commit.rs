@@ -24,6 +24,8 @@ const FIXED_INSERT_SQL: &str = "\
     INSERT INTO ex_ac_ledger (idempotency_key, amount) VALUES ('order-1', 100) \
     ON CONFLICT (idempotency_key) DO NOTHING";
 
+/// Treats `SO_LINGER(0)` TCP `RST` disconnects (which `tokio-postgres` surfaces as a closed
+/// error or wrapping a `std::io::Error` source) as ambiguous commit failures.
 fn is_connection_reset(err: &tokio_postgres::Error) -> bool {
     err.is_closed()
         || std::error::Error::source(err).is_some_and(|src| {

@@ -13,6 +13,13 @@ use crate::{args, error, server};
 
 /// Arguments for `pgsim proxy`.
 #[derive(Debug, Args)]
+#[command(after_help = "\
+Example:
+  pgsim proxy --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --seed 42 \\
+    --fault 1:0:ambiguous_commit --trace-out run.trace
+
+Emits NDJSON `{\"event\":\"ready\",...}` on stdout and waits for clients to connect and send
+Control RPC `shutdown` (or SIGINT/SIGTERM). Defaults to 127.0.0.1:6432 and 127.0.0.1:6433.")]
 pub(crate) struct ProxyCmd {
     /// Shared listener, upstream, fault policy, and trace output flags.
     #[command(flatten)]
@@ -21,6 +28,10 @@ pub(crate) struct ProxyCmd {
     #[command(flatten)]
     pub(crate) pct: args::PctArgs,
     /// Optional repeatable fault schedule in `<worker:site:kind>` format.
+    ///
+    /// `<worker>` accepts `1` or `w1`; `<site>` is a 0-based per-worker site index; `<kind>` is
+    /// one of `ambiguous_commit`, `serialization_failure`, `deadlock_detected`,
+    /// `lock_not_available`, `statement_timeout`, `read_only_transaction`, or `disconnect`.
     #[arg(long = "fault")]
     pub(crate) faults: Vec<args::FaultSpecArg>,
 }

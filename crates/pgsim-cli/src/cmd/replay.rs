@@ -24,6 +24,13 @@ pub(crate) enum DivergenceMode {
 
 /// Arguments for `pgsim replay`.
 #[derive(Debug, Args)]
+#[command(after_help = "\
+Note: `replay` starts a proxy/RPC server (it does not accept `-- <cmd>`). It emits NDJSON
+`{\"event\":\"ready\",...}` on stdout and blocks until a client/harness connects and sends
+Control RPC `shutdown` (or SIGINT/SIGTERM). Defaults to 127.0.0.1:6432 and 127.0.0.1:6433.
+
+Example:
+  pgsim replay min.trace --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --divergence strict")]
 pub(crate) struct ReplayCmd {
     /// Path to the `.trace` v1 JSON file to replay.
     pub(crate) trace_path: PathBuf,

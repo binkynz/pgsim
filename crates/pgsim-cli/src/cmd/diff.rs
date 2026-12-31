@@ -9,6 +9,7 @@ use crate::{error, output, trace_io};
 
 /// Arguments for `pgsim diff`.
 #[derive(Debug, Args)]
+#[command(after_help = "Exits 0 when both traces are identical and 1 when they differ.")]
 pub(crate) struct DiffCmd {
     /// Path to the left (baseline) `.trace` v1 JSON file.
     pub(crate) left_path: PathBuf,

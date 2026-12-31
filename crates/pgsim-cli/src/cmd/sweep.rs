@@ -24,7 +24,8 @@ pub(crate) struct SweepCmd {
     /// Isolation-level gating policy for SQLSTATE `40001` injection.
     #[arg(long, value_enum, default_value_t = args::FaultPolicyArg::Strict)]
     pub(crate) fault_policy: args::FaultPolicyArg,
-    /// Maximum number of single-fault runs executed after filtering and expansion.
+    /// Maximum number of single-fault runs executed after filtering and expansion (omitted runs
+    /// exhaustively; `0` runs the clean baseline only).
     #[arg(long)]
     pub(crate) max_faults: Option<usize>,
     /// Repeatable worker ID filter accepting `1` or `w1` (defaults to all workers).
@@ -33,7 +34,8 @@ pub(crate) struct SweepCmd {
     /// Repeatable wire boundary site-kind filter (defaults to all site kinds).
     #[arg(long = "site-kind", value_enum)]
     pub(crate) site_kinds: Vec<args::SiteKindArg>,
-    /// Repeatable hexadecimal SQL fingerprint filter (accepts optional `0x` prefix).
+    /// Repeatable hexadecimal SQL fingerprint filter (accepts optional `0x` prefix; traces emit
+    /// 16-char lowercase hex, inspect with `pgsim inspect`).
     #[arg(long = "fingerprint")]
     pub(crate) fingerprints: Vec<trace::SqlFingerprint>,
     /// Downsampling strategy applied when `--max-faults` trims the expanded fault list.
@@ -42,7 +44,8 @@ pub(crate) struct SweepCmd {
     /// Include pure transaction-control executable queries (e.g., `BEGIN`, `COMMIT`) in the sweep.
     #[arg(long)]
     pub(crate) include_tx_control: bool,
-    /// Automatically run 4-stage `ddmin` shrinking when a failure is found.
+    /// Minimize the failing trace by dropping faults, preemptions, choices, and workers. Pass
+    /// `--trace-out` to persist the minimized file (overwrites only when strictly smaller).
     #[arg(long)]
     pub(crate) auto_shrink: bool,
     /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).

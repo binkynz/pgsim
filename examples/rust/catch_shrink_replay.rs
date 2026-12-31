@@ -1,5 +1,5 @@
-//! End-to-end showcase of the 6-step pgsim developer loop:
-//! Catch -> Shrink -> Save -> Inspect -> Replay -> Fix & Re-verify.
+//! End-to-end showcase of the pgsim developer loop (matches `README.md`):
+//! 1. Catch -> 2. Shrink -> 3. Save (plus inspect) -> 4. Replay -> 5. Fix & 6. Re-verify.
 //!
 //! Run with:
 //! ```sh
@@ -35,6 +35,8 @@ impl Drop for TempTraceGuard {
     }
 }
 
+/// Treats `SO_LINGER(0)` TCP `RST` disconnects (which `tokio-postgres` surfaces as a closed
+/// error or wrapping a `std::io::Error` source) as ambiguous commit failures.
 fn is_connection_reset(err: &tokio_postgres::Error) -> bool {
     err.is_closed()
         || std::error::Error::source(err).is_some_and(|src| {
@@ -100,7 +102,7 @@ async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
 
     let buggy = build_scenario(&db, BUGGY_RESET_SQL, BUGGY_INSERT_SQL)?;
 
-    // Step 1: Catch + Auto-Shrink + Save
+    // Steps 1-3: Catch + Auto-Shrink + Save
     let sweep = buggy
         .sweep()
         .faults(FaultKind::AmbiguousCommit)
@@ -128,14 +130,14 @@ async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
         .into());
     }
     println!(
-        "1. Catch + shrink + save: size {} -> {} ({} evals), saved to {}",
+        "1-3. Catch + shrink + save: size {} -> {} ({} evals), saved to {}",
         shrunk.initial_size(),
         shrunk.final_size(),
         shrunk.evaluations(),
         trace_path.display()
     );
 
-    // Step 2: Inspect saved redacted trace
+    // Inspect saved redacted trace (`.worker()` assigns 1-based WorkerIds: 1 = charger, 2 = noise).
     let trace = trace_io::load_trace(&trace_path)?;
     if trace.workers().contains(&WorkerId(2)) {
         return Err(format!(
@@ -158,22 +160,23 @@ async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
         })
         .collect();
     println!(
-        "2. Inspect trace: seed={}, workers={:?}, faults={}, steps={}, checkpoints={checkpoints:?}",
+        "     Inspect trace: seed={}, workers={:?}, faults={}, steps={}, checkpoints={checkpoints:?}",
         trace.seed(),
         trace.workers(),
         trace.faults().len(),
         steps
     );
 
-    // Step 3: Replay bug in 1 shot without searching
+    // Step 4: Replay bug in 1 shot without searching (`replay()` does not expose `.check(...)`,
+    // so we inspect final database rows directly after the replay completes).
     let _ = buggy.replay(&trace).await?;
     let buggy_rows = count_ledger_rows(db.database_url()).await?;
     if buggy_rows != 2 {
         return Err(format!("expected buggy replay to write 2 rows, got {buggy_rows}").into());
     }
-    println!("3. Replay buggy scenario: reproduced duplicate write ({buggy_rows} rows) on run #1");
+    println!("4. Replay buggy scenario: reproduced duplicate write ({buggy_rows} rows) on run #1");
 
-    // Step 4: Fix & Re-verify using the exact same saved trace
+    // Steps 5-6: Fix & Re-verify using the exact same saved trace
     let fixed = build_scenario(&db, FIXED_RESET_SQL, FIXED_INSERT_SQL)?;
     let _ = fixed
         .replay(&trace)
@@ -183,7 +186,7 @@ async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
     if fixed_rows != 1 {
         return Err(format!("expected fixed replay to write 1 row, got {fixed_rows}").into());
     }
-    println!("4. Re-verify fixed scenario: invariant holds ({fixed_rows} row) on saved trace");
+    println!("5-6. Re-verify fixed scenario: invariant holds ({fixed_rows} row) on saved trace");
 
     Ok(())
 }

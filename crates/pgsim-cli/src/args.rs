@@ -210,9 +210,18 @@ impl PctArgs {
 
 /// Shared flags for subcommands executing an external harness command per simulation run.
 #[derive(Debug, Clone, Args)]
+#[command(after_help = "\
+Environment variables passed to the harness command after `--`:
+  PGSIM_PROXY_URL      Proxy PostgreSQL URL (contains credentials verbatim)
+  PGSIM_PROXY_ADDR     Bound TCP host:port of the PostgreSQL proxy listener
+  PGSIM_RPC_ADDR       Bound TCP host:port of the NDJSON Control RPC listener
+  PGSIM_UPSTREAM_URL   Original upstream PostgreSQL URL (contains credentials verbatim)
+  PGSIM_RUN_INDEX      Zero-based monotonic run index within this command
+  PGSIM_PHASE          baseline | fault | shrink | explore | fuzz
+  PGSIM_WORKERS        Comma-separated active worker IDs during shrink (unset otherwise)")]
 pub(crate) struct ExternalHarnessArgs {
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
     /// Optional SQL executed on the control connection before each run.
     #[arg(long)]
@@ -254,7 +263,7 @@ pub(crate) struct ServerListenArgs {
     #[arg(long, default_value = "127.0.0.1:6433")]
     pub(crate) rpc_listen: SocketAddr,
     /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
     /// Optional SQL executed on the control connection before listeners start.
     #[arg(long)]
@@ -283,6 +292,26 @@ mod tests {
         assert!(WorkerIdArg::from_str("W1").is_err());
         assert!(WorkerIdArg::from_str("+1").is_err());
         assert!(WorkerIdArg::from_str("w+1").is_err());
+    }
+
+    #[test]
+    fn help_output_hides_database_url_env_values() {
+        use clap::CommandFactory as _;
+
+        let mut cmd = crate::Cli::command();
+        for sub in [
+            "doctor", "proxy", "replay", "sweep", "shrink", "explore", "fuzz",
+        ] {
+            let subcmd = cmd.find_subcommand_mut(sub).unwrap();
+            let arg = subcmd
+                .get_arguments()
+                .find(|a| a.get_id() == "upstream")
+                .unwrap();
+            assert!(
+                arg.is_hide_env_values_set(),
+                "subcommand `{sub}` must set hide_env_values on --upstream"
+            );
+        }
     }
 
     fn assert_cli_parse_error(args: &[&str], needle: &str) {

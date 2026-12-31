@@ -1,5 +1,11 @@
-use pgsim_core::policy::dpor::dependence;
+use std::num::NonZeroUsize;
 
+use pgsim_core::{
+    coordinator, ids,
+    policy::dpor::{self, dependence},
+};
+
+#[cfg(kani)]
 fn mode_from_index(idx: u8) -> dependence::PgLockMode {
     match idx {
         0 => dependence::PgLockMode::AccessShare,
@@ -13,6 +19,7 @@ fn mode_from_index(idx: u8) -> dependence::PgLockMode {
     }
 }
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(4)]
 fn verify_pg_lock_conflict_symmetry_and_pure_read_commutativity() {
@@ -38,6 +45,7 @@ fn verify_pg_lock_conflict_symmetry_and_pure_read_commutativity() {
     }
 }
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
 fn verify_access_footprint_symmetry_monotonicity_and_opaque() {
@@ -104,6 +112,7 @@ fn verify_access_footprint_symmetry_monotonicity_and_opaque() {
     assert!(absorbed.conflicts_with(&empty));
 }
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
 fn verify_advisory_lock_conflict_symmetry_and_canonical_footprint() {
@@ -192,4 +201,103 @@ fn verify_advisory_lock_conflict_symmetry_and_canonical_footprint() {
     merged.merge(&opaque);
     assert!(merged.is_opaque());
     assert!(merged.conflicts_with(&empty));
+}
+
+/// Verifies that an over-preemption-bound race backtrack does not suppress ancestor fallback
+/// backtracking in [`dpor::DporExplorer`].
+fn check_unschedulable_backtrack_triggers_ancestor_fallback(bound_raw: u32) {
+    use pgsim_core::policy::Policy as _;
+
+    let Some(max_runs) = NonZeroUsize::new(4) else {
+        return;
+    };
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let w3 = ids::WorkerId(3);
+    let cfg =
+        dpor::DporConfig::new(max_runs).with_max_preemptions(Some(ids::PreemptionBound(bound_raw)));
+    let mut explorer = dpor::DporExplorer::new(cfg);
+
+    let Some(mut run) = explorer.next_run() else {
+        return;
+    };
+    let (Ok(e0), Ok(e12), Ok(e3)) = (
+        coordinator::NonEmptyWorkers::new([w1, w2, w3]),
+        coordinator::NonEmptyWorkers::new([w2, w3]),
+        coordinator::NonEmptyWorkers::new([w3]),
+    ) else {
+        return;
+    };
+
+    let mut read_r0 = dependence::AccessFootprint::empty();
+    read_r0.record_lock(
+        dependence::RelationOid(0),
+        dependence::PgLockMode::AccessShare,
+    );
+    let mut write_r1 = dependence::AccessFootprint::empty();
+    write_r1.record_lock(
+        dependence::RelationOid(1),
+        dependence::PgLockMode::AccessExclusive,
+    );
+
+    // Record trace [w1, w2, w2, w3] where step 2 (w2) races with step 3 (w3) on rel 1.
+    // Because `w1` is not enabled at [w1] (`e12 = [w2, w3]`), only the switch w2 -> w3 at step 3
+    // counts as a preemption (cost 1):
+    // - bound == 0: direct backtrack [w1, w2, w3] is over budget, so fallback schedules ancestor
+    //   [w1, w3] (cost 0).
+    // - bound >= 1: direct backtrack [w1, w2, w3] is schedulable (cost 1 <= bound).
+    assert_eq!(run.pick(ids::StepIndex(0), &e0, None), Ok(w1));
+    run.record_step_access(ids::StepIndex(0), w1, read_r0.clone());
+
+    assert_eq!(run.pick(ids::StepIndex(1), &e12, Some(w1)), Ok(w2));
+    run.record_step_access(ids::StepIndex(1), w2, read_r0);
+
+    assert_eq!(run.pick(ids::StepIndex(2), &e12, Some(w2)), Ok(w2));
+    run.record_step_access(ids::StepIndex(2), w2, write_r1.clone());
+
+    assert_eq!(run.pick(ids::StepIndex(3), &e3, Some(w2)), Ok(w3));
+    run.record_step_access(ids::StepIndex(3), w3, write_r1);
+
+    explorer.finish_run(run.build_trace(&[]));
+    assert_eq!(explorer.runs_completed(), 1);
+
+    let next_run = explorer.next_run();
+    assert!(
+        next_run.is_some(),
+        "expected fallback or direct backtrack run for bound={bound_raw}"
+    );
+    let Some(mut next_run) = next_run else {
+        return;
+    };
+
+    if bound_raw == 0 {
+        assert_eq!(next_run.pick(ids::StepIndex(0), &e0, None), Ok(w1));
+        assert_eq!(next_run.pick(ids::StepIndex(1), &e12, Some(w1)), Ok(w3));
+    } else {
+        assert_eq!(next_run.pick(ids::StepIndex(0), &e0, None), Ok(w1));
+        assert_eq!(next_run.pick(ids::StepIndex(1), &e12, Some(w1)), Ok(w2));
+        assert_eq!(next_run.pick(ids::StepIndex(2), &e12, Some(w2)), Ok(w3));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn verify_dpor_unschedulable_backtrack_does_not_suppress_fallback() {
+    let bound_raw: u32 = kani::any();
+    kani::assume(bound_raw <= 2);
+
+    check_unschedulable_backtrack_triggers_ancestor_fallback(bound_raw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpor_fallback_smoke() {
+        for bound in 0..=2 {
+            check_unschedulable_backtrack_triggers_ancestor_fallback(bound);
+        }
+    }
 }

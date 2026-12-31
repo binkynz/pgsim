@@ -1,5 +1,8 @@
-use pgsim_core::{choice, error, ids};
+#[cfg(kani)]
+use pgsim_core::error;
+use pgsim_core::{choice, ids};
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(2)]
 fn verify_choice_domain_and_value_bounds() {
@@ -28,6 +31,7 @@ fn verify_choice_domain_and_value_bounds() {
     }
 }
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
 fn verify_choice_tape_respects_domain_bounds() {
@@ -77,6 +81,7 @@ fn verify_choice_tape_respects_domain_bounds() {
     }
 }
 
+#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(8)]
 fn verify_choice_tree_respects_max_depth_and_max_runs() {
@@ -132,5 +137,79 @@ fn verify_choice_tree_respects_max_depth_and_max_runs() {
         let expected = 3usize.min(max_runs);
 
         assert_eq!(executed, expected);
+    }
+}
+
+fn check_fallback_choices(seed_raw: u64, diverge_kind: u8) {
+    use choice::ChoiceOracle as _;
+
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let d2 = match choice::ChoiceDomain::new(2) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let d3 = match choice::ChoiceDomain::new(3) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let seed = ids::Seed(seed_raw);
+    let decisions = match (
+        choice::ChoiceDecision::new(choice::ChoiceIndex(0), w1, d2, choice::ChoiceValue(1)),
+        choice::ChoiceDecision::new(choice::ChoiceIndex(1), w1, d3, choice::ChoiceValue(2)),
+    ) {
+        (Ok(a), Ok(b)) => vec![a, b],
+        _ => return,
+    };
+
+    let mut fallback = choice::FallbackChoices::new(decisions, seed);
+    let mut expected_seeded = choice::SeededChoices::new(seed);
+
+    // Draw 0 always replays the recorded script strictly.
+    assert_eq!(fallback.choose(w1, d2), Ok(choice::ChoiceValue(1)));
+
+    // Draw 1 diverges on worker mismatch, domain mismatch, or script exhaustion after replay.
+    match diverge_kind % 3 {
+        0 => {
+            // Worker mismatch at draw 1.
+            assert_eq!(fallback.choose(w2, d3), expected_seeded.choose(w2, d3));
+        }
+        1 => {
+            // Domain mismatch at draw 1.
+            assert_eq!(fallback.choose(w1, d2), expected_seeded.choose(w1, d2));
+        }
+        _ => {
+            // Replay draw 1, then diverge on script exhaustion at draw 2.
+            assert_eq!(fallback.choose(w1, d3), Ok(choice::ChoiceValue(2)));
+            assert_eq!(fallback.choose(w1, d3), expected_seeded.choose(w1, d3));
+        }
+    }
+
+    // Subsequent draws stay permanently on SeededChoices without reverting.
+    assert_eq!(fallback.choose(w1, d2), expected_seeded.choose(w1, d2));
+    assert_eq!(fallback.choose(w1, d3), expected_seeded.choose(w1, d3));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn verify_fallback_choices_replays_then_falls_back_permanently() {
+    let seed_raw: u64 = kani::any();
+    let diverge_kind: u8 = kani::any();
+
+    check_fallback_choices(seed_raw, diverge_kind);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_choices_smoke() {
+        for seed in [0u64, 7, 42, u64::MAX] {
+            for kind in 0u8..3u8 {
+                check_fallback_choices(seed, kind);
+            }
+        }
     }
 }

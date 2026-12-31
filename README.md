@@ -24,7 +24,7 @@ Catch ──► Shrink ──► Save ──► Replay ──► Fix ──► R
 3. **Save:** Write a redacted `.trace` v1 file (omitting raw SQL, auth payloads, and parameter values) with `.save_trace(path)` / `--trace-out`.
 4. **Replay:** Reproduce the exact failure on run #1 without searching via `scenario.replay(&trace)` or `pgsim replay`.
 5. **Fix:** Add row locking, `SERIALIZABLE` retry, idempotency keys, or error recovery in your application.
-6. **Re-verify:** Replay the saved trace against the fixed code (`ReplayDivergence::Fallback` when query shapes change) to prove the invariant holds.
+6. **Re-verify:** Replay the saved trace against the fixed code (`ReplayDivergence::Fallback` when query shapes change) to confirm the saved counterexample no longer reproduces (follow with `explore()`/`sweep()`/`fuzz()` to re-check other schedules).
 
 Run the full loop live:
 

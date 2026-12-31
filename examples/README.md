@@ -26,6 +26,8 @@ Five canonical scenarios implemented in Python (`scenarios.py`), TypeScript (`sc
 | `04-timeout-recovery` | `sweep` (`statement_timeout`) | Ignores `57014` on first write, causing `25P02` | `ROLLBACK` + bounded retry |
 | `05-failover-readonly` | `sweep` (`read_only_transaction`) | Unhandled `25006` on stale replica connection | `ROLLBACK`, reconnect, + idempotent retry |
 
+Both `SERIALIZABLE` with `40001` retry (Rust `write_skew`) and `READ COMMITTED` with `ORDER BY doctor_id FOR UPDATE` (polyglot `02-write-skew`) are valid fixes for write skew.
+
 `pgsim explore` automatically synchronizes worker arrivals in `WaitAndRelationLocks` mode, so no out-of-band lock gate table is needed. `pgsim sweep` skips pure transaction-control statements (`BEGIN`/`COMMIT`/`ROLLBACK`) by default so injected faults hit real application queries (pass `--include-tx-control` to opt in).
 
 ## 4-Command CLI Walkthrough
@@ -47,8 +49,11 @@ pgsim inspect fail.trace
 pgsim shrink fail.trace --reset-sql "$RESET_SQL" --trace-out min.trace -- \
   python3 examples/python/scenarios.py --scenario 01-lost-update --mode buggy
 
-# 4. Replay the minimized trace deterministically (run #1, no search)
-pgsim replay min.trace --upstream "$DATABASE_URL" --reset-sql "$RESET_SQL"
+# 4. Start a replay server for the minimized trace (run #1, no search).
+# Unlike explore/shrink, `replay` takes no `-- <cmd>`: it emits {"event":"ready",...}
+# and blocks until a client/harness connects (e.g., via ProxySidecar.replay or
+# PGSIM_PROXY_URL + PGSIM_RPC_ADDR) and sends Control RPC `shutdown` (or SIGINT).
+pgsim replay min.trace --reset-sql "$RESET_SQL"
 ```
 
 ## Polyglot Test Suites

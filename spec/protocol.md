@@ -6,14 +6,16 @@ This document summarizes the language-neutral contracts enforced across `pgsim`,
 
 - `DATABASE_URL` — fallback for `--upstream` on `doctor`, `proxy`, `replay`, `sweep`, `shrink`, `explore`, and `fuzz`.
 - `PGSIM_PROXY_ADDR` — bound TCP address (`host:port` or `[ipv6]:port`) of the PostgreSQL proxy listener.
-- `PGSIM_PROXY_URL` — upstream URL rewritten to route through `PGSIM_PROXY_ADDR`.
+- `PGSIM_PROXY_URL` — upstream URL rewritten to route through `PGSIM_PROXY_ADDR` (contains credentials verbatim for connecting to PostgreSQL).
 - `PGSIM_RPC_ADDR` — bound TCP address of the NDJSON Control RPC listener.
-- `PGSIM_UPSTREAM_URL` — original upstream PostgreSQL connection URL.
+- `PGSIM_UPSTREAM_URL` — original upstream PostgreSQL connection URL (contains credentials verbatim for connecting to PostgreSQL).
 - `PGSIM_RUN_INDEX` — monotonic zero-based run index within the current CLI command.
 - `PGSIM_PHASE` — one of `baseline`, `fault`, `shrink`, `explore`, or `fuzz`.
 - `PGSIM_WORKERS` — optional comma-separated `u32` worker IDs during `shrink` (removed for non-subset runs).
 - `PGSIM_BIN` — SDK override for the `pgsim` binary path.
 - `PGSIM_TEST_DATABASE_URL` — enables live SDK integration tests.
+
+In `Debug`, error, and diagnostic messages (and `--help` output via `hide_env_values = true`), URLs redact `UserInfo`, `password`/`sslpassword` query parameters, libpq key=value secrets, and malformed URLs.
 
 ## Exit Codes
 
@@ -28,7 +30,7 @@ This document summarizes the language-neutral contracts enforced across `pgsim`,
 
 ## Control RPC (NDJSON, protocol v1)
 
-Requests are single-line UTF-8 JSON objects tagged by `"op"` (max 64 KiB per request line); responses are tagged by `"status"`.
+Requests are single-line UTF-8 JSON objects tagged by `"op"` (max 64 KiB per request line plus 2-byte `\r\n` allowance); responses are tagged by `"status"`. Idle persistent connections wait indefinitely for the first byte, then enforce a 30s line-completion deadline (`DEFAULT_RPC_IO_TIMEOUT`), with matching 30s write and client timeouts.
 
 - `hello` negotiates `protocol_version: 1` and returns capabilities (`checkpoint`, `reset_sql`, `replay`).
 - `register`, `checkpoint`, `parked`, `unparked`, `done`, `choose` (`domain_len >= 1`), `status`, `shutdown`.

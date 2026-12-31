@@ -29,6 +29,8 @@ See [`spec/protocol.md`](../../spec/protocol.md) and [`spec/schemas/`](../../spe
 
 ## Usage
 
+`proxy` and `replay` default to `127.0.0.1:6432` and `127.0.0.1:6433` (which can collide with PgBouncer); pass `:0` for ephemeral ports.
+
 ```sh
 pgsim doctor --upstream postgres://postgres@127.0.0.1:5432/postgres
 
@@ -86,4 +88,6 @@ pgsim fuzz \
   -- python3 harness.py
 ```
 
-When `--auto-shrink` is passed to `sweep`, `explore`, or `fuzz`, a failing run attaches a `shrunk` summary under `data` and atomically overwrites `--trace-out` with the minimized trace when captured.
+When `--auto-shrink` is passed to `sweep`, `explore`, or `fuzz`, a failing run attaches a `shrunk` summary under `data` and atomically overwrites `--trace-out` only when a strictly smaller reproducing trace is found (`final_size < initial_size`); otherwise the original failing trace is retained (including when `data.shrunk.outcome` is `"not_reproduced"`).
+
+Shrinking a `bounded_exhaustive` (DPOR) trace uses `ShrinkScheduleMode::StickyFromFirstWorker` and writes `mode: "scripted"`, while other modes use `CoveragePct` and write `mode: "pct"`. Re-shrinking a previously shrunk trace therefore drops back from `WaitAndRelationLocks` to `WaitOnly` lock observation.

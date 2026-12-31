@@ -85,10 +85,14 @@ async fn run_choice_part(db: &pgsim_testdb::TestDb) -> BoxResult<()> {
         choices, reason, ..
     } = explored
     {
-        println!(
-            "Part A (any_choice explore): caught -> {reason} (choice={:?})",
-            choices.first().map(|decision| decision.value())
-        );
+        let chosen = choices
+            .first()
+            .and_then(|decision| match decision.value().get() {
+                0 => Some(ChargeMode::Once),
+                1 => Some(ChargeMode::DoubleCharge),
+                _ => None,
+            });
+        println!("Part A (any_choice explore): caught -> {reason} (choice={chosen:?})");
     }
 
     Ok(())

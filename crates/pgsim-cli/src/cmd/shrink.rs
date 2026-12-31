@@ -18,6 +18,11 @@ use crate::{args, error, harness, output, trace_io};
 
 /// Arguments for `pgsim shrink`.
 #[derive(Debug, Args)]
+#[command(after_help = "\
+Minimizes the failing trace by dropping faults, preemptions, choices, and workers.
+`bounded_exhaustive`/DPOR traces use `ShrinkScheduleMode::StickyFromFirstWorker` (saving
+`mode: \"scripted\"`), while other modes use `CoveragePct` (`mode: \"pct\"`); re-shrinking a
+previously shrunk trace therefore drops back to `WaitOnly` lock observation.")]
 pub(crate) struct ShrinkCmd {
     /// Path to the failing `.trace` v1 JSON file to minimize.
     pub(crate) trace_path: PathBuf,

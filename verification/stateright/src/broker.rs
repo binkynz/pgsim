@@ -210,7 +210,19 @@ pub enum BrokerAction {
     MarkDone(WorkerIdx),
     /// Deliver a previously captured (potentially stale / PID-reused) `BlockingPidsPolled`.
     StalePollResponse(PendingPoll),
-    /// Transition the broker into fatal `Draining` mode.
+    /// Begin an asynchronous `DrainWaiter` poll for `worker` (sets `drain_in_flight`).
+    StartDrainWaiter(WorkerIdx),
+    /// Complete an in-flight `DrainWaiter` poll, clearing `drain_in_flight` and optionally
+    /// re-polling after delay if the worker remains blocked.
+    FinishDrainWaiter {
+        /// Polled blocked worker.
+        worker: WorkerIdx,
+        /// Whether the worker remained blocked and requires a delayed re-poll.
+        reblocked: bool,
+    },
+    /// Emit the deferred `Stop` effect after transitioning into fatal `Draining` mode.
+    EmitStop,
+    /// Transition the broker into fatal `Draining` mode and enqueue a `Stop` effect.
     EnterDraining,
 }
 
@@ -236,8 +248,14 @@ pub struct AbstractBrokerState {
     conns: BTreeMap<ConnId, ConnSlot>,
     pid_index: BTreeMap<Pid, ConnId>,
     pending_polls: BTreeSet<PendingPoll>,
+    drain_in_flight: BTreeSet<WorkerIdx>,
+    stop_pending: bool,
+    stop_emitted: bool,
     actions_taken: usize,
     granted_during_teardown: bool,
+    granted_during_drain: bool,
+    accepted_work_while_draining: bool,
+    sibling_terminated_while_draining: bool,
     last_poll_effect: Option<PollEffect>,
 }
 
@@ -250,7 +268,13 @@ struct BrokerStateKey<'a> {
     conns: &'a BTreeMap<ConnId, ConnSlot>,
     pid_index: &'a BTreeMap<Pid, ConnId>,
     pending_polls: &'a BTreeSet<PendingPoll>,
+    drain_in_flight: &'a BTreeSet<WorkerIdx>,
+    stop_pending: bool,
+    stop_emitted: bool,
     granted_during_teardown: bool,
+    granted_during_drain: bool,
+    accepted_work_while_draining: bool,
+    sibling_terminated_while_draining: bool,
     last_poll_effect: Option<PollEffect>,
 }
 
@@ -264,7 +288,13 @@ impl AbstractBrokerState {
             conns: &self.conns,
             pid_index: &self.pid_index,
             pending_polls: &self.pending_polls,
+            drain_in_flight: &self.drain_in_flight,
+            stop_pending: self.stop_pending,
+            stop_emitted: self.stop_emitted,
             granted_during_teardown: self.granted_during_teardown,
+            granted_during_drain: self.granted_during_drain,
+            accepted_work_while_draining: self.accepted_work_while_draining,
+            sibling_terminated_while_draining: self.sibling_terminated_while_draining,
             last_poll_effect: self.last_poll_effect,
         }
     }
@@ -349,7 +379,10 @@ impl AbstractBrokerState {
     }
 
     fn grant_ready_waiters(&mut self) {
-        if self.health != Health::Healthy || self.has_active_teardowns() {
+        if self.health != Health::Healthy
+            || self.has_active_teardowns()
+            || !self.drain_in_flight.is_empty()
+        {
             return;
         }
 
@@ -586,6 +619,48 @@ impl AbstractBrokerState {
         }
         true
     }
+
+    fn apply_start_drain_waiter(&mut self, worker: WorkerIdx) -> bool {
+        if self.health != Health::Healthy
+            || self.has_active_teardowns()
+            || self.drain_in_flight.contains(&worker)
+        {
+            return false;
+        }
+
+        let has_blocked = self
+            .conns
+            .values()
+            .any(|c| c.worker == worker && matches!(c.phase, ConnPhase::Blocked(_)));
+        if !has_blocked {
+            return false;
+        }
+
+        self.drain_in_flight.insert(worker)
+    }
+
+    fn apply_finish_drain_waiter(&mut self, worker: WorkerIdx, reblocked: bool) -> bool {
+        if !self.drain_in_flight.remove(&worker) {
+            return false;
+        }
+
+        if self.health != Health::Healthy {
+            return true;
+        }
+
+        if !reblocked {
+            for slot in self.conns.values_mut() {
+                if slot.worker == worker
+                    && let ConnPhase::Blocked(step) = slot.phase
+                {
+                    slot.phase = ConnPhase::Active(step);
+                }
+            }
+        }
+
+        self.grant_ready_waiters();
+        true
+    }
 }
 
 fn ghost_poll_valid(state: &AbstractBrokerState, poll: PendingPoll) -> bool {
@@ -668,8 +743,14 @@ impl Model for BrokerModel {
             conns: BTreeMap::new(),
             pid_index: BTreeMap::new(),
             pending_polls: BTreeSet::new(),
+            drain_in_flight: BTreeSet::new(),
+            stop_pending: false,
+            stop_emitted: false,
             actions_taken: 0,
             granted_during_teardown: false,
+            granted_during_drain: false,
+            accepted_work_while_draining: false,
+            sibling_terminated_while_draining: false,
             last_poll_effect: None,
         }]
     }
@@ -681,30 +762,34 @@ impl Model for BrokerModel {
 
         if state.health == Health::Healthy {
             actions.push(BrokerAction::EnterDraining);
+        } else if state.stop_pending && !state.stop_emitted {
+            actions.push(BrokerAction::EmitStop);
+        }
 
-            for idx in 0..WORKER_COUNT as u8 {
-                let worker = WorkerIdx(idx);
-                let w = state.workers[worker.as_index()];
-                if !w.is_done() && state.worker_conn_count(worker) < MAX_CONNS_PER_WORKER {
-                    for pid in 0..PID_POOL {
-                        actions.push(BrokerAction::Attach {
-                            worker,
-                            pid: Pid(pid),
-                        });
-                    }
+        for idx in 0..WORKER_COUNT as u8 {
+            let worker = WorkerIdx(idx);
+            let w = state.workers[worker.as_index()];
+            // Emit `Attach` in both `Healthy` and `Draining` so `apply_attach`'s draining guard
+            // is actively exercised during exploration.
+            if !w.is_done() && state.worker_conn_count(worker) < MAX_CONNS_PER_WORKER {
+                for pid in 0..PID_POOL {
+                    actions.push(BrokerAction::Attach {
+                        worker,
+                        pid: Pid(pid),
+                    });
                 }
-                if !w.is_done() && !w.is_done_pending() {
-                    actions.push(BrokerAction::MarkDone(worker));
-                }
+            }
+            if state.health == Health::Healthy && !w.is_done() && !w.is_done_pending() {
+                actions.push(BrokerAction::MarkDone(worker));
             }
         }
 
         for (&conn_id, slot) in &state.conns {
             match slot.phase {
                 ConnPhase::Idle => {
-                    if state.health == Health::Healthy
-                        && !state.workers[slot.worker.as_index()].is_done()
-                    {
+                    // Emit `RequestStep` in both `Healthy` and `Draining` so its draining guard
+                    // is actively exercised during exploration.
+                    if !state.workers[slot.worker.as_index()].is_done() {
                         actions.push(BrokerAction::RequestStep(conn_id));
                     }
                     actions.push(BrokerAction::Detach(conn_id));
@@ -749,6 +834,29 @@ impl Model for BrokerModel {
         for &poll in &state.pending_polls {
             actions.push(BrokerAction::StalePollResponse(poll));
         }
+
+        for idx in 0..WORKER_COUNT as u8 {
+            let worker = WorkerIdx(idx);
+            if state.drain_in_flight.contains(&worker) {
+                actions.push(BrokerAction::FinishDrainWaiter {
+                    worker,
+                    reblocked: false,
+                });
+                actions.push(BrokerAction::FinishDrainWaiter {
+                    worker,
+                    reblocked: true,
+                });
+            } else if !state.has_active_teardowns()
+                && state
+                    .conns
+                    .values()
+                    .any(|c| c.worker == worker && matches!(c.phase, ConnPhase::Blocked(_)))
+            {
+                // Emit `StartDrainWaiter` in both `Healthy` and `Draining` so its draining guard
+                // is actively exercised during exploration.
+                actions.push(BrokerAction::StartDrainWaiter(worker));
+            }
+        }
     }
 
     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
@@ -757,6 +865,7 @@ impl Model for BrokerModel {
         next.last_poll_effect = None;
 
         let prev_active_steps = last_state.active_step_pairs();
+        let was_draining = last_state.health == Health::Draining;
 
         let ok = match action {
             BrokerAction::Attach { worker, pid } => next.apply_attach(worker, pid),
@@ -767,7 +876,13 @@ impl Model for BrokerModel {
             BrokerAction::ObserveBlocked(conn_id) => next.apply_observe_blocked(conn_id),
             BrokerAction::Detach(conn_id) => next.apply_detach(conn_id),
             BrokerAction::StartTerminate(conn_id) => next.apply_start_terminate(conn_id),
-            BrokerAction::FinishTerminate(conn_id) => next.apply_finish_terminate(conn_id),
+            BrokerAction::FinishTerminate(conn_id) => {
+                let applied = next.apply_finish_terminate(conn_id);
+                if applied && was_draining {
+                    next.sibling_terminated_while_draining = true;
+                }
+                applied
+            }
             BrokerAction::MarkDone(worker) => next.apply_mark_done(worker),
             BrokerAction::StalePollResponse(poll) => {
                 let applied = next.apply_stale_poll(poll);
@@ -776,9 +891,23 @@ impl Model for BrokerModel {
                 }
                 applied
             }
+            BrokerAction::StartDrainWaiter(worker) => next.apply_start_drain_waiter(worker),
+            BrokerAction::FinishDrainWaiter { worker, reblocked } => {
+                next.apply_finish_drain_waiter(worker, reblocked)
+            }
+            BrokerAction::EmitStop => {
+                if next.health == Health::Draining && next.stop_pending && !next.stop_emitted {
+                    next.stop_pending = false;
+                    next.stop_emitted = true;
+                    true
+                } else {
+                    false
+                }
+            }
             BrokerAction::EnterDraining => {
                 if next.health == Health::Healthy {
                     next.health = Health::Draining;
+                    next.stop_pending = true;
                     true
                 } else {
                     false
@@ -797,6 +926,19 @@ impl Model for BrokerModel {
         if newly_granted && next.has_active_teardowns() {
             next.granted_during_teardown = true;
         }
+        if newly_granted && !next.drain_in_flight.is_empty() {
+            next.granted_during_drain = true;
+        }
+        if was_draining
+            && matches!(
+                action,
+                BrokerAction::Attach { .. }
+                    | BrokerAction::RequestStep(_)
+                    | BrokerAction::StartDrainWaiter(_)
+            )
+        {
+            next.accepted_work_while_draining = true;
+        }
 
         Some(next)
     }
@@ -805,6 +947,15 @@ impl Model for BrokerModel {
         vec![
             Property::<Self>::always("teardown barrier prevents step grant", |_, state| {
                 !state.granted_during_teardown
+            }),
+            Property::<Self>::always("drain in flight prevents step grant", |_, state| {
+                !state.granted_during_drain
+            }),
+            Property::<Self>::always("stop effect emitted only while draining", |_, state| {
+                !state.stop_emitted || state.health == Health::Draining
+            }),
+            Property::<Self>::always("no new work accepted while draining", |_, state| {
+                !state.accepted_work_while_draining
             }),
             Property::<Self>::always("single active step per worker", |_, state| {
                 (0..WORKER_COUNT as u8).all(|w| state.worker_active_step_count(WorkerIdx(w)) <= 1)
@@ -888,6 +1039,21 @@ impl Model for BrokerModel {
                     )
                 })
             }),
+            Property::<Self>::sometimes("drain_in_flight reachable", |_, state| {
+                !state.drain_in_flight.is_empty()
+            }),
+            Property::<Self>::sometimes("stop pending while draining", |_, state| {
+                state.health == Health::Draining && state.stop_pending && !state.stop_emitted
+            }),
+            Property::<Self>::sometimes(
+                "sibling terminating finishes after EnterDraining Stop",
+                |_, state| {
+                    state.health == Health::Draining
+                        && state.stop_emitted
+                        && state.sibling_terminated_while_draining
+                        && !state.has_active_teardowns()
+                },
+            ),
         ]
     }
 }
@@ -909,5 +1075,44 @@ mod tests {
         );
         assert!(checker.unique_state_count() > 500);
         checker.assert_properties();
+    }
+
+    #[test]
+    fn draining_rejects_new_work_actions() {
+        let model = BrokerModel::new(6);
+        let mut s = model.init_states().pop().unwrap();
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: WorkerIdx(0),
+                    pid: Pid(0),
+                },
+            )
+            .unwrap();
+        let conn_id = *s.conns.keys().next().unwrap();
+        s = model.next_state(&s, BrokerAction::EnterDraining).unwrap();
+
+        assert!(
+            model
+                .next_state(
+                    &s,
+                    BrokerAction::Attach {
+                        worker: WorkerIdx(0),
+                        pid: Pid(1),
+                    },
+                )
+                .is_none()
+        );
+        assert!(
+            model
+                .next_state(&s, BrokerAction::RequestStep(conn_id))
+                .is_none()
+        );
+        assert!(
+            model
+                .next_state(&s, BrokerAction::StartDrainWaiter(WorkerIdx(0)))
+                .is_none()
+        );
     }
 }

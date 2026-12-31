@@ -19,7 +19,22 @@ mod trace_io;
 #[command(
     name = "pgsim",
     version,
-    about = "Deterministic simulation testing for real PostgreSQL"
+    about = "Deterministic simulation testing for real PostgreSQL",
+    after_help = "\
+Examples:
+  pgsim doctor
+  pgsim explore --reset-sql \"TRUNCATE accounts;\" --trace-out fail.trace -- ./harness
+  pgsim inspect fail.trace
+  pgsim shrink fail.trace --reset-sql \"TRUNCATE accounts;\" --trace-out min.trace -- ./harness
+  pgsim replay min.trace --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0
+
+Exit codes:
+  0    Success, identical traces (`diff`), or healthy server (`doctor`)
+  1    Domain failure (bug found, `diff` mismatch, `shrink` not reproduced, `doctor` unhealthy)
+  2    Usage, flag, or `.trace` parse error
+  3    Runtime/infrastructure error or strict replay divergence
+  130  Terminated by SIGINT
+  143  Terminated by SIGTERM"
 )]
 pub(crate) struct Cli {
     /// Emit pretty-printed indented JSON (default when stdout is a TTY).

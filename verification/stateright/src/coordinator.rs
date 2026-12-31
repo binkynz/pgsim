@@ -1,12 +1,12 @@
-//! Stateright models over `pgsim_core::coordinator::Coordinator` with both `Pct` and
-//! `RoundRobin` policies and full worker lifecycle transitions.
+//! Stateright models over `pgsim_core::coordinator::Coordinator` with `Pct`, `RoundRobin`,
+//! and `ShrinkSchedulePolicy::Sticky` policies and full worker lifecycle transitions.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
 };
 
-use pgsim_core::{coordinator, ids, lock_graph, observer, policy};
+use pgsim_core::{coordinator, ids, lock_graph, observer, policy, shrink};
 use stateright::{Model, Property};
 
 /// Scheduling policy exercised by [`CoordinatorModel`].
@@ -17,12 +17,15 @@ pub enum PolicyKind {
     Pct,
     /// Deterministic round-robin policy.
     RoundRobin,
+    /// Deterministic sticky override policy used when shrinking DPOR traces.
+    Sticky,
 }
 
 #[derive(Debug, Clone)]
 enum SimCoord {
     Pct(Box<coordinator::Coordinator<policy::pct::Pct, observer::Noop>>),
     RoundRobin(coordinator::Coordinator<policy::round_robin::RoundRobin, observer::Noop>),
+    Sticky(coordinator::Coordinator<shrink::ShrinkSchedulePolicy, observer::Noop>),
 }
 
 impl SimCoord {
@@ -33,6 +36,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.register_worker(worker),
             Self::RoundRobin(c) => c.register_worker(worker),
+            Self::Sticky(c) => c.register_worker(worker),
         }
     }
 
@@ -40,6 +44,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.worker_state(worker),
             Self::RoundRobin(c) => c.worker_state(worker),
+            Self::Sticky(c) => c.worker_state(worker),
         }
     }
 
@@ -47,6 +52,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.lock_graph(),
             Self::RoundRobin(c) => c.lock_graph(),
+            Self::Sticky(c) => c.lock_graph(),
         }
     }
 
@@ -54,6 +60,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.drain_queue(),
             Self::RoundRobin(c) => c.drain_queue(),
+            Self::Sticky(c) => c.drain_queue(),
         }
     }
 
@@ -61,6 +68,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.current_step(),
             Self::RoundRobin(c) => c.current_step(),
+            Self::Sticky(c) => c.current_step(),
         }
     }
 
@@ -68,6 +76,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.last_worker(),
             Self::RoundRobin(c) => c.last_worker(),
+            Self::Sticky(c) => c.last_worker(),
         }
     }
 
@@ -75,6 +84,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.next_decision(),
             Self::RoundRobin(c) => c.next_decision(),
+            Self::Sticky(c) => c.next_decision(),
         }
     }
 
@@ -82,6 +92,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.complete_step(worker),
             Self::RoundRobin(c) => c.complete_step(worker),
+            Self::Sticky(c) => c.complete_step(worker),
         }
     }
 
@@ -92,6 +103,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_blocked(obs),
             Self::RoundRobin(c) => c.mark_blocked(obs),
+            Self::Sticky(c) => c.mark_blocked(obs),
         }
     }
 
@@ -99,6 +111,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_parked(worker),
             Self::RoundRobin(c) => c.mark_parked(worker),
+            Self::Sticky(c) => c.mark_parked(worker),
         }
     }
 
@@ -106,6 +119,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_runnable(worker),
             Self::RoundRobin(c) => c.mark_runnable(worker),
+            Self::Sticky(c) => c.mark_runnable(worker),
         }
     }
 
@@ -116,6 +130,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_terminating(worker),
             Self::RoundRobin(c) => c.mark_terminating(worker),
+            Self::Sticky(c) => c.mark_terminating(worker),
         }
     }
 
@@ -126,6 +141,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_terminated(worker),
             Self::RoundRobin(c) => c.mark_terminated(worker),
+            Self::Sticky(c) => c.mark_terminated(worker),
         }
     }
 
@@ -136,6 +152,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.record_wakeup_ready(worker),
             Self::RoundRobin(c) => c.record_wakeup_ready(worker),
+            Self::Sticky(c) => c.record_wakeup_ready(worker),
         }
     }
 
@@ -146,6 +163,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.record_wakeup_reblocked(obs),
             Self::RoundRobin(c) => c.record_wakeup_reblocked(obs),
+            Self::Sticky(c) => c.record_wakeup_reblocked(obs),
         }
     }
 
@@ -153,6 +171,7 @@ impl SimCoord {
         match self {
             Self::Pct(c) => c.mark_done(worker),
             Self::RoundRobin(c) => c.mark_done(worker),
+            Self::Sticky(c) => c.mark_done(worker),
         }
     }
 }
@@ -248,7 +267,7 @@ impl SimState {
                         pct.consecutive_steps(),
                     )
                 }
-                SimCoord::RoundRobin(_) => (Vec::new(), Vec::new(), None, 0),
+                SimCoord::RoundRobin(_) | SimCoord::Sticky(_) => (Vec::new(), Vec::new(), None, 0),
             };
 
         SnapshotKey {
@@ -480,6 +499,17 @@ impl Model for CoordinatorModel {
             PolicyKind::RoundRobin => SimCoord::RoundRobin(coordinator::Coordinator::new(
                 policy::round_robin::RoundRobin::new(),
             )),
+            PolicyKind::Sticky => {
+                let mut overrides = BTreeMap::new();
+                if self.worker_count >= 2 {
+                    overrides.insert(ids::StepIndex(1), ids::WorkerId(1));
+                }
+                let policy = shrink::ShrinkSchedulePolicy::Sticky {
+                    first_worker: workers.first().copied(),
+                    preemption_overrides: overrides,
+                };
+                SimCoord::Sticky(coordinator::Coordinator::new(policy))
+            }
         };
 
         for &worker in workers.iter().take(self.initial_registered as usize) {
@@ -812,8 +842,29 @@ mod tests {
     }
 
     #[test]
-    fn exhaustive_three_worker_pct_and_rr_safety() {
-        for policy_kind in [PolicyKind::Pct, PolicyKind::RoundRobin] {
+    fn exhaustive_two_worker_sticky_coordinator_invariants() {
+        let model = CoordinatorModel::new(
+            PolicyKind::Sticky,
+            2,
+            8,
+            ids::Seed(11),
+            ids::YieldBudget::new(2).unwrap(),
+        )
+        .with_initial_registered(1);
+
+        let checker = model.checker().spawn_bfs().join();
+
+        eprintln!(
+            "2-worker Sticky CoordinatorModel explored {} unique states",
+            checker.unique_state_count()
+        );
+        assert!(checker.unique_state_count() > 500);
+        assert_safety_and_reachability(&checker);
+    }
+
+    #[test]
+    fn exhaustive_three_worker_pct_rr_and_sticky_safety() {
+        for policy_kind in [PolicyKind::Pct, PolicyKind::RoundRobin, PolicyKind::Sticky] {
             let model = CoordinatorModel::new(
                 policy_kind,
                 3,

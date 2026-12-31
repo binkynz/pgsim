@@ -23,7 +23,8 @@ pub(crate) struct FuzzCmd {
     /// Number of initial clean zero-fault seed runs before mutations begin.
     #[arg(long, default_value_t = policy::coverage::DEFAULT_INITIAL_SEEDS)]
     pub(crate) initial_seeds: usize,
-    /// Maximum number of scheduled faults injected in a single mutated run.
+    /// Maximum number of scheduled faults injected in a single mutated run (`0` disables fault
+    /// mutation).
     #[arg(long, default_value_t = policy::coverage::DEFAULT_MAX_FAULTS_PER_RUN.get())]
     pub(crate) max_faults: usize,
     /// Repeatable fault classes eligible for mutation (defaults to all built-in fault kinds).
@@ -38,7 +39,8 @@ pub(crate) struct FuzzCmd {
     /// Upper bound on mutated consecutive-step yield budgets (must be >= 1).
     #[arg(long, default_value_t = ids::YieldBudget::DEFAULT)]
     pub(crate) yield_budget: ids::YieldBudget,
-    /// Automatically run 4-stage `ddmin` shrinking when a failure is found.
+    /// Minimize the failing trace by dropping faults, preemptions, choices, and workers. Pass
+    /// `--trace-out` to persist the minimized file (overwrites only when strictly smaller).
     #[arg(long)]
     pub(crate) auto_shrink: bool,
     /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).

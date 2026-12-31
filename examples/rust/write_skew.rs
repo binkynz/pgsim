@@ -92,6 +92,7 @@ async fn run_variant(
         .reset_sql(RESET_SQL)
         .workers(nz!(2), move |worker| async move {
             let client = worker.connect().await?;
+            // `.workers(nz!(2), ...)` assigns 1-based WorkerIds (1 and 2), matching doctor IDs.
             let doctor_id = i32::try_from(worker.id().0)?;
 
             try_go_off_call(&client, doctor_id, strategy).await?;
