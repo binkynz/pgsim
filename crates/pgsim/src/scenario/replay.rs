@@ -1,0 +1,113 @@
+//! Deterministic trace-replay builder implementing [`std::future::IntoFuture`] for
+//! [`super::Scenario`].
+
+use std::{
+    future::{Future, IntoFuture},
+    pin::Pin,
+};
+
+use pgsim_core::{
+    choice,
+    policy::{pct, scripted},
+    trace,
+};
+
+use crate::{check, error, sim};
+
+/// Controls how [`super::Scenario::replay`] reacts when execution diverges from the recorded trace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReplayDivergence {
+    /// Fail immediately with a schedule-divergence error.
+    #[default]
+    Strict,
+    /// Fall back to deterministic PCT scheduling seeded from the trace when a scripted step is
+    /// unavailable or the script is exhausted.
+    Fallback,
+}
+
+/// Configurable trace-replay builder returned by [`super::Scenario::replay`].
+pub struct ScenarioReplay<'a> {
+    scenario: &'a super::Scenario<super::Ready>,
+    recorded: &'a trace::Trace,
+    divergence: ReplayDivergence,
+    worker_errors: check::WorkerErrors,
+}
+
+impl<'a> ScenarioReplay<'a> {
+    pub(super) const fn new(
+        scenario: &'a super::Scenario<super::Ready>,
+        recorded: &'a trace::Trace,
+    ) -> Self {
+        Self {
+            scenario,
+            recorded,
+            divergence: ReplayDivergence::Strict,
+            worker_errors: check::WorkerErrors::Fail,
+        }
+    }
+
+    /// Selects strict fail-fast replay or deterministic PCT fallback on schedule divergence.
+    #[must_use]
+    pub const fn divergence(mut self, divergence: ReplayDivergence) -> Self {
+        self.divergence = divergence;
+        self
+    }
+
+    /// Configures how worker errors are handled (defaults to [`check::WorkerErrors::Fail`]).
+    #[must_use]
+    pub const fn worker_errors(mut self, handling: check::WorkerErrors) -> Self {
+        self.worker_errors = handling;
+        self
+    }
+
+    /// Allows worker errors to be inspected in [`sim::SimOutcome::worker_results`] instead of
+    /// returning [`error::SimError::WorkerFailed`].
+    #[must_use]
+    pub const fn allow_worker_errors(mut self) -> Self {
+        self.worker_errors = check::WorkerErrors::Allow;
+        self
+    }
+
+    async fn execute(self) -> Result<sim::SimOutcome, error::SimError> {
+        self.scenario.run_setup_sql_once().await?;
+
+        let steps = self.recorded.to_scripted_steps();
+        let oracle = choice::SparseChoices::new(&self.recorded.to_choice_decisions());
+        let fault_plan = self.recorded.to_fault_plan(self.scenario.fault_policy);
+        let workers = self.recorded.workers().to_vec();
+        let seed = self.recorded.seed();
+        let lock_obs = self.scenario.config.proxy.lock_observation;
+
+        let base = self
+            .scenario
+            .builder_for_workers(seed, lock_obs, Some(&workers), self.scenario.pct)
+            .fault_injector(fault_plan)
+            .choice_oracle(oracle);
+
+        let outcome = match self.divergence {
+            ReplayDivergence::Strict => {
+                base.policy(seed, scripted::Scripted::new(steps))
+                    .run()
+                    .await?
+            }
+            ReplayDivergence::Fallback => {
+                let fallback = pct::Pct::new(self.scenario.pct.to_pct_config(seed));
+                base.policy(seed, scripted::Scripted::with_fallback(steps, fallback))
+                    .run()
+                    .await?
+            }
+        };
+
+        super::Scenario::check_workers(outcome, self.worker_errors)
+    }
+}
+
+impl<'a> IntoFuture for ScenarioReplay<'a> {
+    type Output = Result<sim::SimOutcome, error::SimError>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.execute())
+    }
+}

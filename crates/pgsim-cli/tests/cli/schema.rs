@@ -1,394 +1,224 @@
-//! JSON Schema conformance tests for CLI envelopes and `.trace` v1 documents.
+//! Generated JSON Schema drift checks and golden vector round-trip tests.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    time::Duration,
-};
+use std::collections::BTreeMap;
 
 use pgsim::{
     core::{choice, fault, ids, lock_graph, observer, policy, shrink, trace},
     wire::{backend, sqlstate},
 };
-use serde_json::{Value, json};
+use pgsim_proxy::rpc;
+use serde_json::Value;
 
 use crate::output;
 
-const CLI_SCHEMA_JSON: &str = include_str!("../../../../spec/schemas/cli-output.v1.schema.json");
+const RPC_VECTORS_JSON: &str = include_str!("../../../../spec/vectors/rpc-framing.json");
+const CLI_VECTORS_JSON: &str = include_str!("../../../../spec/vectors/cli-envelopes.json");
 const TRACE_SCHEMA_JSON: &str = include_str!("../../../../spec/schemas/trace.v1.schema.json");
+const RPC_SCHEMA_JSON: &str = include_str!("../../../../spec/schemas/control-rpc.v1.schema.json");
+const CLI_SCHEMA_JSON: &str = include_str!("../../../../spec/schemas/cli-output.v1.schema.json");
 
-struct SchemaRegistry<'a> {
-    cli: &'a Value,
-    trace: &'a Value,
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum ControlRpcSchema {
+    Request(rpc::RpcRequest),
+    Response(rpc::RpcResponse),
 }
 
-impl<'a> SchemaRegistry<'a> {
-    fn resolve_ref(&self, current_doc: &'a Value, ref_str: &str) -> &'a Value {
-        if let Some(pointer) = ref_str.strip_prefix('#') {
-            return follow_pointer(current_doc, pointer);
-        }
+#[cfg(feature = "schema")]
+fn assert_schema_matches(relative_path: &str, schema: schemars::Schema) {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema_path = manifest_dir.join("../..").join(relative_path);
+    let mut rendered = serde_json::to_string_pretty(&schema).unwrap();
+    rendered.push('\n');
 
-        if let Some(rest) = ref_str.strip_prefix("./trace.v1.schema.json") {
-            return match rest.strip_prefix('#') {
-                Some(pointer) => follow_pointer(self.trace, pointer),
-                None if rest.is_empty() => self.trace,
-                None => panic!("unsupported cross-schema $ref: {ref_str}"),
-            };
+    if std::env::var_os("PGSIM_UPDATE_SCHEMAS").is_some() {
+        if let Some(parent) = schema_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
         }
-
-        panic!("unsupported $ref: {ref_str}");
+        std::fs::write(&schema_path, &rendered).unwrap();
+        return;
     }
 
-    fn validate_cli(&self, value: &Value) -> Result<(), String> {
-        self.validate(self.cli, self.cli, value, "$").map(|_| ())
+    let checked_in = std::fs::read_to_string(&schema_path).unwrap_or_else(|err| {
+        panic!("failed to read {relative_path}: {err} (run with PGSIM_UPDATE_SCHEMAS=1)")
+    });
+
+    assert_eq!(
+        checked_in, rendered,
+        "schema drift detected in {relative_path}; regenerate with \
+         `PGSIM_UPDATE_SCHEMAS=1 cargo test -p pgsim-cli --all-features --test cli schema`"
+    );
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn checked_in_json_schemas_match_schemars_output() {
+    assert_schema_matches(
+        "spec/schemas/trace.v1.schema.json",
+        schemars::schema_for!(trace::Trace),
+    );
+    assert_schema_matches(
+        "spec/schemas/control-rpc.v1.schema.json",
+        schemars::schema_for!(ControlRpcSchema),
+    );
+    assert_schema_matches(
+        "spec/schemas/cli-output.v1.schema.json",
+        schemars::schema_for!(output::CliOutputSchema),
+    );
+}
+
+fn assert_round_trip<T>(name: &str, payload: &Value)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let decoded: T = serde_json::from_value(payload.clone())
+        .unwrap_or_else(|err| panic!("vector `{name}` failed to deserialize: {err}"));
+    let reencoded = serde_json::to_value(&decoded)
+        .unwrap_or_else(|err| panic!("vector `{name}` failed to serialize: {err}"));
+
+    assert_eq!(&reencoded, payload, "vector `{name}` round-trip mismatch");
+}
+
+#[test]
+fn rpc_framing_vectors_round_trip_through_rust_types() {
+    let doc: Value = serde_json::from_str(RPC_VECTORS_JSON).unwrap();
+
+    assert_eq!(
+        doc["protocol_version"].as_u64(),
+        Some(u64::from(rpc::PROTOCOL_VERSION))
+    );
+
+    for entry in doc["requests"].as_array().unwrap() {
+        assert_round_trip::<rpc::RpcRequest>(entry["name"].as_str().unwrap(), &entry["payload"]);
     }
 
-    fn validate_trace(&self, value: &Value) -> Result<(), String> {
-        self.validate(self.trace, self.trace, value, "$")
-            .map(|_| ())
-    }
-
-    fn validate(
-        &self,
-        doc: &'a Value,
-        schema: &'a Value,
-        value: &Value,
-        path: &str,
-    ) -> Result<BTreeSet<String>, String> {
-        let Some(obj) = schema.as_object() else {
-            return Err(format!("{path}: schema is not an object: {schema}"));
-        };
-
-        let mut evaluated = BTreeSet::new();
-
-        if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
-            let target_doc = if ref_str.starts_with("./trace.v1.schema.json") {
-                self.trace
-            } else {
-                doc
-            };
-            let target = self.resolve_ref(doc, ref_str);
-            evaluated.extend(self.validate(target_doc, target, value, path)?);
-        }
-
-        if let Some(expected) = obj.get("const")
-            && value != expected
-        {
-            return Err(format!("{path}: expected const {expected}, got {value}"));
-        }
-
-        if let Some(allowed) = obj.get("enum").and_then(Value::as_array)
-            && !allowed.iter().any(|item| item == value)
-        {
-            return Err(format!(
-                "{path}: value {value} not in enum {}",
-                Value::Array(allowed.clone())
-            ));
-        }
-
-        if let Some(ty) = obj.get("type").and_then(Value::as_str) {
-            validate_type(ty, value, path)?;
-        }
-
-        if let Some(pattern) = obj.get("pattern").and_then(Value::as_str)
-            && let Some(s) = value.as_str()
-            && !matches_known_pattern(pattern, s)
-        {
-            return Err(format!(
-                "{path}: string {s:?} does not match pattern {pattern:?}"
-            ));
-        }
-
-        if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64)
-            && let Some(s) = value.as_str()
-            && (s.chars().count() as u64) < min_len
-        {
-            return Err(format!("{path}: string {s:?} shorter than {min_len}"));
-        }
-
-        if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
-            && let Some(s) = value.as_str()
-            && (s.chars().count() as u64) > max_len
-        {
-            return Err(format!("{path}: string {s:?} longer than {max_len}"));
-        }
-
-        if let Some(num) = value.as_f64() {
-            if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
-                && num < min
-            {
-                return Err(format!("{path}: {num} < minimum {min}"));
-            }
-            if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
-                && num > max
-            {
-                return Err(format!("{path}: {num} > maximum {max}"));
-            }
-        }
-
-        if let Some(map) = value.as_object() {
-            evaluated.extend(self.validate_object(doc, obj, map, path)?);
-        }
-
-        if let Some(arr) = value.as_array() {
-            self.validate_array(doc, obj, arr, path)?;
-        }
-
-        if let Some(variants) = obj.get("oneOf").and_then(Value::as_array) {
-            let mut matched_eval = None;
-            let mut matched = 0usize;
-            let mut errors = Vec::new();
-            for (idx, sub) in variants.iter().enumerate() {
-                match self.validate(doc, sub, value, path) {
-                    Ok(sub_eval) => {
-                        matched += 1;
-                        matched_eval = Some(sub_eval);
-                    }
-                    Err(err) => errors.push(format!("branch[{idx}]: {err}")),
-                }
-            }
-            if matched != 1 {
-                return Err(format!(
-                    "{path}: expected exactly 1 oneOf match, got {matched}; errors: {}",
-                    errors.join(" | ")
-                ));
-            }
-            if let Some(sub_eval) = matched_eval {
-                evaluated.extend(sub_eval);
-            }
-        }
-
-        if let Some(all) = obj.get("allOf").and_then(Value::as_array) {
-            for sub in all {
-                evaluated.extend(self.validate(doc, sub, value, path)?);
-            }
-        }
-
-        if let Some(cond) = obj.get("if") {
-            match self.validate(doc, cond, value, path) {
-                Ok(if_eval) => {
-                    evaluated.extend(if_eval);
-                    if let Some(then_schema) = obj.get("then") {
-                        evaluated.extend(self.validate(doc, then_schema, value, path)?);
-                    }
-                }
-                Err(_) => {
-                    if let Some(else_schema) = obj.get("else") {
-                        evaluated.extend(self.validate(doc, else_schema, value, path)?);
-                    }
-                }
-            }
-        }
-
-        if let Some(uneval) = obj.get("unevaluatedProperties")
-            && let Some(map) = value.as_object()
-        {
-            if uneval == &Value::Bool(false) {
-                for key in map.keys() {
-                    if !evaluated.contains(key) {
-                        return Err(format!("{path}: unexpected unevaluated property {key:?}"));
-                    }
-                }
-            } else {
-                panic!("unsupported unevaluatedProperties schema: {uneval}");
-            }
-        }
-
-        Ok(evaluated)
-    }
-
-    fn validate_object(
-        &self,
-        doc: &'a Value,
-        schema_obj: &'a serde_json::Map<String, Value>,
-        map: &serde_json::Map<String, Value>,
-        path: &str,
-    ) -> Result<BTreeSet<String>, String> {
-        let mut evaluated = BTreeSet::new();
-
-        if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
-            for key in req.iter().filter_map(Value::as_str) {
-                if !map.contains_key(key) {
-                    return Err(format!("{path}: missing required key {key:?}"));
-                }
-            }
-        }
-
-        if let Some(min_props) = schema_obj.get("minProperties").and_then(Value::as_u64)
-            && (map.len() as u64) < min_props
-        {
-            return Err(format!("{path}: {} < minProperties {min_props}", map.len()));
-        }
-
-        if let Some(max_props) = schema_obj.get("maxProperties").and_then(Value::as_u64)
-            && (map.len() as u64) > max_props
-        {
-            return Err(format!("{path}: {} > maxProperties {max_props}", map.len()));
-        }
-
-        let props = schema_obj.get("properties").and_then(Value::as_object);
-        let prop_names_schema = schema_obj.get("propertyNames");
-        let addl = schema_obj.get("additionalProperties");
-
-        for (key, val) in map {
-            let child_path = format!("{path}.{key}");
-            if let Some(name_schema) = prop_names_schema {
-                self.validate(doc, name_schema, &Value::String(key.clone()), &child_path)?;
-            }
-
-            if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
-                evaluated.insert(key.clone());
-                self.validate(doc, prop_schema, val, &child_path)?;
-            } else if let Some(addl_schema) = addl {
-                if addl_schema == &Value::Bool(false) {
-                    return Err(format!("{path}: unexpected additional property {key:?}"));
-                }
-                if addl_schema.is_object() {
-                    evaluated.insert(key.clone());
-                    self.validate(doc, addl_schema, val, &child_path)?;
-                }
-            }
-        }
-
-        Ok(evaluated)
-    }
-
-    fn validate_array(
-        &self,
-        doc: &'a Value,
-        schema_obj: &'a serde_json::Map<String, Value>,
-        arr: &[Value],
-        path: &str,
-    ) -> Result<(), String> {
-        if let Some(min_items) = schema_obj.get("minItems").and_then(Value::as_u64)
-            && (arr.len() as u64) < min_items
-        {
-            return Err(format!("{path}: len {} < minItems {min_items}", arr.len()));
-        }
-
-        if let Some(max_items) = schema_obj.get("maxItems").and_then(Value::as_u64)
-            && (arr.len() as u64) > max_items
-        {
-            return Err(format!("{path}: len {} > maxItems {max_items}", arr.len()));
-        }
-
-        if schema_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
-            for i in 0..arr.len() {
-                for j in (i + 1)..arr.len() {
-                    if arr[i] == arr[j] {
-                        return Err(format!(
-                            "{path}: duplicate item {} at [{i}] and [{j}]",
-                            arr[i]
-                        ));
-                    }
-                }
-            }
-        }
-
-        if let Some(item_schema) = schema_obj.get("items") {
-            for (idx, item) in arr.iter().enumerate() {
-                self.validate(doc, item_schema, item, &format!("{path}[{idx}]"))?;
-            }
-        }
-
-        Ok(())
+    for entry in doc["responses"].as_array().unwrap() {
+        assert_round_trip::<rpc::RpcResponse>(entry["name"].as_str().unwrap(), &entry["payload"]);
     }
 }
 
-fn follow_pointer<'a>(doc: &'a Value, pointer: &str) -> &'a Value {
-    if pointer.is_empty() {
-        return doc;
+#[test]
+fn cli_envelope_vectors_round_trip_through_rust_types() {
+    let doc: Value = serde_json::from_str(CLI_VECTORS_JSON).unwrap();
+
+    assert_eq!(
+        doc["schema_version"].as_u64(),
+        Some(u64::from(output::CLI_SCHEMA_VERSION))
+    );
+
+    for entry in doc["envelopes"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let payload = &entry["payload"];
+        let command = payload["command"].as_str().unwrap();
+        let outcome = payload["outcome"].as_str().unwrap();
+
+        match (command, outcome) {
+            ("doctor", "healthy" | "unhealthy") => {
+                assert_round_trip::<output::CommandEnvelope<output::DoctorOutputJson>>(
+                    name, payload,
+                );
+            }
+            ("inspect", "ok") => {
+                assert_round_trip::<output::CommandEnvelope<trace::Trace>>(name, payload);
+            }
+            ("diff", "identical" | "different") => {
+                assert_round_trip::<output::CommandEnvelope<output::DiffOutputJson>>(name, payload);
+            }
+            ("sweep", "all_passed") => {
+                assert_round_trip::<output::CommandEnvelope<output::SweepAllPassedData>>(
+                    name, payload,
+                );
+            }
+            ("sweep", "baseline_failed") => {
+                assert_round_trip::<output::CommandEnvelope<output::SweepBaselineFailedData>>(
+                    name, payload,
+                );
+            }
+            ("sweep", "failure_found") => {
+                assert_round_trip::<output::CommandEnvelope<output::SweepFailureFoundData>>(
+                    name, payload,
+                );
+            }
+            ("shrink", "reproduced") => {
+                assert_round_trip::<output::CommandEnvelope<output::ShrinkReproducedData>>(
+                    name, payload,
+                );
+            }
+            ("shrink", "not_reproduced") => {
+                assert_round_trip::<output::CommandEnvelope<output::ShrinkNotReproducedData>>(
+                    name, payload,
+                );
+            }
+            ("explore", "all_passed") => {
+                assert_round_trip::<output::CommandEnvelope<output::ExploreAllPassedData>>(
+                    name, payload,
+                );
+            }
+            ("explore", "failure_found") => {
+                assert_round_trip::<output::CommandEnvelope<output::ExploreFailureFoundData>>(
+                    name, payload,
+                );
+            }
+            ("fuzz", "all_passed") => {
+                assert_round_trip::<output::CommandEnvelope<output::FuzzAllPassedData>>(
+                    name, payload,
+                );
+            }
+            ("fuzz", "failure_found") => {
+                assert_round_trip::<output::CommandEnvelope<output::FuzzFailureFoundData>>(
+                    name, payload,
+                );
+            }
+            (_, "error") => {
+                assert_round_trip::<output::ErrorEnvelopeJson>(name, payload);
+            }
+            other => panic!("unexpected cli vector ({name}): {other:?}"),
+        }
     }
 
-    let mut cursor = doc;
-    for raw_seg in pointer.trim_start_matches('/').split('/') {
-        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
-        cursor = cursor
-            .get(&seg)
-            .unwrap_or_else(|| panic!("invalid JSON pointer segment {seg:?} in {pointer:?}"));
+    for entry in doc["server_events"].as_array().unwrap() {
+        assert_round_trip::<output::ServerEventEnvelopeJson>(
+            entry["name"].as_str().unwrap(),
+            &entry["payload"],
+        );
     }
-
-    cursor
 }
 
-fn validate_type(ty: &str, value: &Value, path: &str) -> Result<(), String> {
-    let ok = match ty {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "integer" => {
-            value.is_i64()
-                || value.is_u64()
-                || value
-                    .as_f64()
-                    .is_some_and(|n| n.is_finite() && n.fract() == 0.0)
-        }
-        other => panic!("unsupported JSON Schema type {other:?}"),
-    };
-
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{path}: expected type {ty}, got {value}"))
-    }
-}
-
-fn matches_known_pattern(pattern: &str, s: &str) -> bool {
-    match pattern {
-        "^[0-9a-f]{16}$" => {
-            s.len() == 16
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }
-        "^[0-9A-Z]{5}$" => {
-            s.len() == 5
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
-        }
-        "^(0|[1-9][0-9]*)$" => {
-            s == "0"
-                || (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
-        }
-        r"^[^\u0000-\u001f\u007f]+$" => !s.is_empty() && s.bytes().all(|b| b > 0x1f && b != 0x7f),
-        other => panic!("unsupported JSON Schema pattern {other:?}"),
-    }
-}
-
-fn sample_rich_trace() -> trace::Trace {
+#[test]
+fn wire_json_uses_consistent_tags_and_normalized_field_names() {
     let w1 = ids::WorkerId(1);
     let w2 = ids::WorkerId(2);
     let fp = trace::SqlFingerprint::from_sql("UPDATE accounts SET balance = 10 WHERE id = 1");
     let mut meta = trace::StepMetadata::new();
     meta.commands = vec![
         observer::CommandBucket::Begin,
-        observer::CommandBucket::Commit,
-        observer::CommandBucket::Rollback,
-        observer::CommandBucket::Savepoint,
-        observer::CommandBucket::Release,
-        observer::CommandBucket::Other,
-        observer::CommandBucket::Insert(observer::RowCountBucket::Zero),
-        observer::CommandBucket::Update(observer::RowCountBucket::One),
-        observer::CommandBucket::Delete(observer::RowCountBucket::Many),
-        observer::CommandBucket::Merge(observer::RowCountBucket::Zero),
-        observer::CommandBucket::Select(observer::RowCountBucket::One),
-        observer::CommandBucket::Copy(observer::RowCountBucket::Many),
+        observer::CommandBucket::Insert(observer::RowCountBucket::One),
     ];
     meta.tx_status = Some(backend::TransactionStatus::InTransaction);
     meta.sqlstate = Some(sqlstate::SqlState::SERIALIZATION_FAILURE);
     meta.sql_fingerprint = Some(fp);
     meta.blocked_by = vec![w2];
 
-    let cycle = lock_graph::WaitCycle::new(vec![w1, w2]).unwrap();
-    let d2 = choice::ChoiceDomain::new(2).unwrap();
-    let decision =
-        choice::ChoiceDecision::new(choice::ChoiceIndex(0), w1, d2, choice::ChoiceValue(1))
-            .unwrap();
-    let label = trace::CheckpointLabel::new("after_update").unwrap();
+    let decision = choice::ChoiceDecision::new(
+        choice::ChoiceIndex(0),
+        w1,
+        choice::ChoiceDomain::new(4).unwrap(),
+        choice::ChoiceValue(2),
+    )
+    .unwrap();
+    let choice_val = serde_json::to_value(decision).unwrap();
+    assert_eq!(choice_val["domain_len"], 4);
+    assert!(choice_val.get("domain").is_none());
 
-    trace::Trace::new(
+    let site = fault::FaultSite::new(w1, ids::SiteIndex(3), fault::SiteKind::ExecutableQuery);
+    let site_val = serde_json::to_value(&site).unwrap();
+    assert_eq!(site_val["site_index"], 3);
+    assert!(site_val.get("index").is_none());
+
+    let cycle = lock_graph::WaitCycle::new(vec![w1, w2]).unwrap();
+    let tr = trace::Trace::new(
         ids::Seed(42),
         policy::ExplorationMode::BoundedExhaustive,
         vec![w1, w2],
@@ -403,528 +233,586 @@ fn sample_rich_trace() -> trace::Trace {
                 worker: w1,
                 meta: Some(meta),
             },
-            trace::TraceEvent::Checkpoint {
-                step: ids::StepIndex(1),
-                worker: w1,
-                label,
-            },
-            trace::TraceEvent::FaultInjected {
-                step: ids::StepIndex(2),
-                worker: w1,
-                site_index: ids::SiteIndex(2),
-                kind: fault::FaultKind::AmbiguousCommit,
-            },
-            trace::TraceEvent::WakeupObserved {
-                step: ids::StepIndex(3),
-                worker: w2,
-            },
             trace::TraceEvent::DeadlockObserved {
-                step: ids::StepIndex(4),
+                step: ids::StepIndex(1),
                 cycle,
             },
-            trace::TraceEvent::TeardownCompleted {
-                step: ids::StepIndex(5),
-                worker: w1,
-            },
             trace::TraceEvent::ChoiceMade {
-                step: ids::StepIndex(6),
+                step: ids::StepIndex(2),
                 decision,
             },
         ],
     )
-    .unwrap()
-}
+    .unwrap();
 
-fn sample_next_commands() -> output::NextCommandsJson {
-    output::NextCommandsJson {
-        inspect: "pgsim inspect fail.trace".to_owned(),
-        replay: "pgsim replay fail.trace --upstream postgres://pg@127.0.0.1:5432/db".to_owned(),
-        shrink: "pgsim shrink fail.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd"
-            .to_owned(),
-    }
-}
+    let tr_val = serde_json::to_value(&tr).unwrap();
+    assert_eq!(tr_val["events"][0]["type"], "step");
+    assert_eq!(tr_val["events"][0]["meta"]["commands"][0]["kind"], "begin");
+    assert_eq!(tr_val["events"][0]["meta"]["commands"][1]["kind"], "insert");
+    assert_eq!(tr_val["events"][0]["meta"]["commands"][1]["rows"], "one");
+    assert_eq!(tr_val["events"][1]["type"], "deadlock_observed");
+    assert_eq!(tr_val["events"][2]["type"], "choice_made");
+    assert_eq!(tr_val["events"][2]["domain_len"], 4);
 
-fn sample_harness_diag() -> output::HarnessDiagnosticsJson {
-    output::HarnessDiagnosticsJson {
-        harness_stdout_tail: Some("stdout tail\n".to_owned()),
-        harness_stderr_tail: Some("stderr tail\n".to_owned()),
-        harness_exit_code: Some(1),
-    }
-}
+    let same = serde_json::to_value(tr.diff(&tr)).unwrap();
+    assert_eq!(same["status"], "identical");
+    assert_eq!(same["event_count"], 3);
 
-fn sample_decision() -> choice::ChoiceDecision {
-    choice::ChoiceDecision::new(
-        choice::ChoiceIndex(0),
-        ids::WorkerId(1),
-        choice::ChoiceDomain::new(4).unwrap(),
-        choice::ChoiceValue(2),
+    let mut shorter_events = tr.events().to_vec();
+    shorter_events.pop();
+    let shorter = trace::Trace::new(
+        ids::Seed(42),
+        policy::ExplorationMode::BoundedExhaustive,
+        vec![w1, w2],
+        tr.faults().to_vec(),
+        shorter_events,
     )
-    .unwrap()
+    .unwrap();
+    let diff = serde_json::to_value(tr.diff(&shorter)).unwrap();
+    assert_eq!(diff["status"], "different");
+    assert_eq!(diff["first_event_divergence"]["kind"], "left_extra");
+
+    let fuzz_data = output::FuzzAllPassedData {
+        runs_executed: 5,
+        runs_attempted: 6,
+        corpus_size: 2,
+        coverage_features: 11,
+        observed_site_count: 0,
+        faults_fired: Vec::new(),
+        deadlocks: Vec::new(),
+        choices: Vec::new(),
+    };
+    let fuzz_val = serde_json::to_value(&fuzz_data).unwrap();
+    assert_eq!(fuzz_val["coverage_features"], 11);
+    assert!(fuzz_val.get("total_features").is_none());
+
+    let _ = shrink::PreemptionPoint {
+        step: ids::StepIndex(0),
+        next_worker: w1,
+    };
+    let _ = BTreeMap::<ids::StepIndex, ids::WorkerId>::new();
 }
 
-fn sample_scheduled_fault() -> fault::ScheduledFault {
-    fault::ScheduledFault {
-        worker: ids::WorkerId(1),
-        site_index: ids::SiteIndex(3),
-        kind: fault::FaultKind::SerializationFailure,
+/// Validates a JSON value against a checked-in Draft 2020-12 schema emitted by `schemars`.
+///
+/// Panics on any unknown schema keyword, pattern, or format so new constraints are never skipped.
+fn validate_against_schema(
+    root: &Value,
+    schema: &Value,
+    instance: &Value,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(b) = schema.as_bool() {
+        return if b {
+            Ok(())
+        } else {
+            Err(format!("{path}: rejected by boolean schema false"))
+        };
+    }
+
+    let obj = schema
+        .as_object()
+        .ok_or_else(|| format!("{path}: schema must be object or boolean, got {schema}"))?;
+
+    for (key, value) in obj {
+        match key.as_str() {
+            "$schema" | "$defs" | "title" | "description" | "default" => {}
+            "$ref" => {
+                let target_ref = value
+                    .as_str()
+                    .ok_or_else(|| format!("{path}: $ref must be string"))?;
+                let target = resolve_json_pointer(root, target_ref)?;
+                validate_against_schema(root, target, instance, path)?;
+            }
+            "anyOf" => {
+                let branches = value
+                    .as_array()
+                    .ok_or_else(|| format!("{path}: anyOf must be array"))?;
+                if !branches
+                    .iter()
+                    .any(|branch| validate_against_schema(root, branch, instance, path).is_ok())
+                {
+                    return Err(format!("{path}: matched no anyOf branch"));
+                }
+            }
+            "oneOf" => {
+                let branches = value
+                    .as_array()
+                    .ok_or_else(|| format!("{path}: oneOf must be array"))?;
+                let matches = branches
+                    .iter()
+                    .filter(|branch| validate_against_schema(root, branch, instance, path).is_ok())
+                    .count();
+                if matches != 1 {
+                    return Err(format!(
+                        "{path}: expected exactly 1 oneOf match, got {matches}"
+                    ));
+                }
+            }
+            "const" => {
+                if instance != value {
+                    return Err(format!("{path}: expected const {value}, got {instance}"));
+                }
+            }
+            "enum" => {
+                let allowed = value
+                    .as_array()
+                    .ok_or_else(|| format!("{path}: enum must be array"))?;
+                if !allowed.iter().any(|candidate| candidate == instance) {
+                    return Err(format!("{path}: value {instance} not in enum {allowed:?}"));
+                }
+            }
+            "type" => validate_type(value, instance, path)?,
+            "format" => {
+                if let Some(num) = instance.as_number() {
+                    validate_number_format(value, num, path)?;
+                }
+            }
+            "minimum" => {
+                if let Some(num) = instance.as_f64() {
+                    let min = value
+                        .as_f64()
+                        .ok_or_else(|| format!("{path}: minimum must be number"))?;
+                    if num < min {
+                        return Err(format!("{path}: value {num} < minimum {min}"));
+                    }
+                }
+            }
+            "minLength" => {
+                if let Some(s) = instance.as_str() {
+                    let min = value
+                        .as_u64()
+                        .ok_or_else(|| format!("{path}: minLength must be uint"))?
+                        as usize;
+                    if s.chars().count() < min {
+                        return Err(format!("{path}: string shorter than minLength {min}"));
+                    }
+                }
+            }
+            "maxLength" => {
+                if let Some(s) = instance.as_str() {
+                    let max = value
+                        .as_u64()
+                        .ok_or_else(|| format!("{path}: maxLength must be uint"))?
+                        as usize;
+                    if s.chars().count() > max {
+                        return Err(format!("{path}: string longer than maxLength {max}"));
+                    }
+                }
+            }
+            "pattern" => {
+                if let Some(s) = instance.as_str() {
+                    let pat = value
+                        .as_str()
+                        .ok_or_else(|| format!("{path}: pattern must be string"))?;
+                    if !match_known_pattern(pat, s) {
+                        return Err(format!("{path}: `{s}` does not match pattern `{pat}`"));
+                    }
+                }
+            }
+            "minItems" => {
+                if let Some(arr) = instance.as_array() {
+                    let min = value
+                        .as_u64()
+                        .ok_or_else(|| format!("{path}: minItems must be uint"))?
+                        as usize;
+                    if arr.len() < min {
+                        return Err(format!("{path}: array len {} < minItems {min}", arr.len()));
+                    }
+                }
+            }
+            "maxItems" => {
+                if let Some(arr) = instance.as_array() {
+                    let max = value
+                        .as_u64()
+                        .ok_or_else(|| format!("{path}: maxItems must be uint"))?
+                        as usize;
+                    if arr.len() > max {
+                        return Err(format!("{path}: array len {} > maxItems {max}", arr.len()));
+                    }
+                }
+            }
+            "prefixItems" => {
+                if let Some(arr) = instance.as_array() {
+                    let schemas = value
+                        .as_array()
+                        .ok_or_else(|| format!("{path}: prefixItems must be array"))?;
+                    for (idx, (item_schema, item)) in schemas.iter().zip(arr.iter()).enumerate() {
+                        validate_against_schema(
+                            root,
+                            item_schema,
+                            item,
+                            &format!("{path}[{idx}]"),
+                        )?;
+                    }
+                }
+            }
+            "items" => {
+                if let Some(arr) = instance.as_array() {
+                    let start = obj
+                        .get("prefixItems")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    for (idx, item) in arr.iter().enumerate().skip(start) {
+                        validate_against_schema(root, value, item, &format!("{path}[{idx}]"))?;
+                    }
+                }
+            }
+            "required" => {
+                if let Some(map) = instance.as_object() {
+                    let req = value
+                        .as_array()
+                        .ok_or_else(|| format!("{path}: required must be array"))?;
+                    for field in req {
+                        let name = field
+                            .as_str()
+                            .ok_or_else(|| format!("{path}: required entry must be string"))?;
+                        if !map.contains_key(name) {
+                            return Err(format!("{path}: missing required property `{name}`"));
+                        }
+                    }
+                }
+            }
+            "dependentRequired" => {
+                if let Some(map) = instance.as_object() {
+                    let deps = value
+                        .as_object()
+                        .ok_or_else(|| format!("{path}: dependentRequired must be object"))?;
+                    for (trigger, required_list) in deps {
+                        if map.contains_key(trigger) {
+                            let req = required_list
+                                .as_array()
+                                .ok_or_else(|| format!("{path}: dependentRequired list"))?;
+                            for field in req {
+                                let name = field.as_str().ok_or_else(|| {
+                                    format!("{path}: dependentRequired entry must be string")
+                                })?;
+                                if !map.contains_key(name) {
+                                    return Err(format!(
+                                        "{path}: property `{trigger}` requires `{name}`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "properties" => {
+                if let Some(map) = instance.as_object() {
+                    let props = value
+                        .as_object()
+                        .ok_or_else(|| format!("{path}: properties must be object"))?;
+                    for (prop_name, prop_schema) in props {
+                        if let Some(prop_val) = map.get(prop_name) {
+                            validate_against_schema(
+                                root,
+                                prop_schema,
+                                prop_val,
+                                &format!("{path}.{prop_name}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            "propertyNames" => {
+                if let Some(map) = instance.as_object() {
+                    for prop_name in map.keys() {
+                        validate_against_schema(
+                            root,
+                            value,
+                            &Value::String(prop_name.clone()),
+                            &format!("{path}.<key:{prop_name}>"),
+                        )?;
+                    }
+                }
+            }
+            "patternProperties" => {
+                if let Some(map) = instance.as_object() {
+                    let pats = value
+                        .as_object()
+                        .ok_or_else(|| format!("{path}: patternProperties must be object"))?;
+                    for (pat, pat_schema) in pats {
+                        for (prop_name, prop_val) in map {
+                            if match_known_pattern(pat, prop_name) {
+                                validate_against_schema(
+                                    root,
+                                    pat_schema,
+                                    prop_val,
+                                    &format!("{path}.{prop_name}"),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            "additionalProperties" => {
+                if let Some(map) = instance.as_object() {
+                    let props = obj.get("properties").and_then(Value::as_object);
+                    let pats = obj.get("patternProperties").and_then(Value::as_object);
+                    for (prop_name, prop_val) in map {
+                        let known_prop = props.is_some_and(|p| p.contains_key(prop_name));
+                        let matched_pat = pats
+                            .is_some_and(|p| p.keys().any(|k| match_known_pattern(k, prop_name)));
+                        if !known_prop && !matched_pat {
+                            validate_against_schema(
+                                root,
+                                value,
+                                prop_val,
+                                &format!("{path}.{prop_name}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            unknown => panic!("unsupported JSON Schema keyword `{unknown}` at {path}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Result<&'a Value, String> {
+    let path = pointer
+        .strip_prefix("#/")
+        .ok_or_else(|| format!("unsupported $ref `{pointer}`"))?;
+    let mut cur = root;
+
+    for raw_segment in path.split('/') {
+        let segment = raw_segment.replace("~1", "/").replace("~0", "~");
+        cur = cur
+            .get(&segment)
+            .ok_or_else(|| format!("unresolvable $ref `{pointer}` at segment `{segment}`"))?;
+    }
+
+    Ok(cur)
+}
+
+fn matches_single_type(ty: &str, instance: &Value) -> bool {
+    match ty {
+        "null" => instance.is_null(),
+        "boolean" => instance.is_boolean(),
+        "object" => instance.is_object(),
+        "array" => instance.is_array(),
+        "string" => instance.is_string(),
+        "number" => instance.is_number(),
+        "integer" => instance.is_i64() || instance.is_u64(),
+        other => panic!("unsupported JSON Schema type `{other}`"),
+    }
+}
+
+fn validate_type(type_schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
+    match type_schema {
+        Value::String(ty) if matches_single_type(ty, instance) => Ok(()),
+        Value::Array(types)
+            if types
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|ty| matches_single_type(ty, instance)) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "{path}: value {instance} does not match type {type_schema}"
+        )),
+    }
+}
+
+fn validate_number_format(
+    format: &Value,
+    num: &serde_json::Number,
+    path: &str,
+) -> Result<(), String> {
+    let fmt = format
+        .as_str()
+        .ok_or_else(|| format!("{path}: format must be string"))?;
+    let ok = match fmt {
+        "uint" | "uint64" => num.as_u64().is_some(),
+        "uint32" => num.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+        "int32" => num.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+        other => panic!("unsupported JSON Schema format `{other}` at {path}"),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{path}: number {num} failed format `{fmt}`"))
+    }
+}
+
+fn match_known_pattern(pattern: &str, value: &str) -> bool {
+    match pattern {
+        "^(0|[1-9][0-9]*)$" => {
+            value == "0"
+                || (matches!(value.as_bytes().first(), Some(b'1'..=b'9'))
+                    && value.bytes().all(|b| b.is_ascii_digit()))
+        }
+        "^[0-9A-Z]{5}$" => {
+            value.len() == 5
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        }
+        "^[0-9a-f]{16}$" => {
+            value.len() == 16
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }
+        "^[^\\u0000-\\u001f\\u007f]+$" => {
+            !value.is_empty() && !value.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        }
+        other => panic!("unsupported JSON Schema pattern `{other}`"),
     }
 }
 
 #[test]
-fn all_cli_and_trace_envelopes_conform_to_json_schemas() {
-    let cli_schema: Value = serde_json::from_str(CLI_SCHEMA_JSON).unwrap();
+fn golden_vectors_validate_against_checked_in_json_schemas() {
     let trace_schema: Value = serde_json::from_str(TRACE_SCHEMA_JSON).unwrap();
-    let reg = SchemaRegistry {
-        cli: &cli_schema,
-        trace: &trace_schema,
-    };
+    let rpc_schema: Value = serde_json::from_str(RPC_SCHEMA_JSON).unwrap();
+    let cli_schema: Value = serde_json::from_str(CLI_SCHEMA_JSON).unwrap();
+    let rpc_doc: Value = serde_json::from_str(RPC_VECTORS_JSON).unwrap();
+    let cli_doc: Value = serde_json::from_str(CLI_VECTORS_JSON).unwrap();
 
-    let elapsed = Duration::from_millis(123);
-    let fp = trace::SqlFingerprint::from_sql("INSERT INTO items VALUES (1)");
-    let rich_trace = sample_rich_trace();
-    let rich_trace_val = serde_json::to_value(&rich_trace).unwrap();
-    reg.validate_trace(&rich_trace_val).unwrap();
+    for entry in rpc_doc["requests"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        validate_against_schema(&rpc_schema, &rpc_schema, &entry["payload"], name)
+            .unwrap_or_else(|err| panic!("rpc request vector `{name}` failed schema: {err}"));
+    }
 
-    // Verify fingerprint serialized as 16-char lowercase hex.
-    let fp_val = serde_json::to_value(fp).unwrap();
-    let fp_str = fp_val.as_str().unwrap();
-    assert_eq!(fp_str.len(), 16);
-    assert!(
-        fp_str
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    );
+    for entry in rpc_doc["responses"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        validate_against_schema(&rpc_schema, &rpc_schema, &entry["payload"], name)
+            .unwrap_or_else(|err| panic!("rpc response vector `{name}` failed schema: {err}"));
+    }
 
-    let scheduled = sample_scheduled_fault();
-    let cycle = lock_graph::WaitCycle::new(vec![ids::WorkerId(1), ids::WorkerId(2)]).unwrap();
-    let decision = sample_decision();
+    for entry in cli_doc["envelopes"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let payload = &entry["payload"];
+        validate_against_schema(&cli_schema, &cli_schema, payload, name)
+            .unwrap_or_else(|err| panic!("cli envelope vector `{name}` failed schema: {err}"));
 
-    // 1. Doctor
-    let doctor_env = output::CommandEnvelope::new(
-        "doctor",
-        "healthy",
-        elapsed,
-        output::DoctorOutputJson {
-            healthy: true,
-            detected_isolation: fault::IsolationLevel::RepeatableRead,
-            checks: vec![output::DoctorCheckJson {
-                name: "connection".to_owned(),
-                status: output::DoctorStatusLabel::Pass,
-                detail: "connected".to_owned(),
-            }],
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&doctor_env).unwrap())
-        .unwrap();
+        if name == "inspect_ok" {
+            validate_against_schema(&trace_schema, &trace_schema, &payload["data"], name)
+                .unwrap_or_else(|err| panic!("inspect_ok trace failed trace schema: {err}"));
+        }
+    }
 
-    // 2. Inspect
-    let inspect_env = output::CommandEnvelope::new(
-        "inspect",
-        "ok",
-        elapsed,
-        output::InspectOutputJson::from_trace(&rich_trace),
-    );
-    reg.validate_cli(&serde_json::to_value(&inspect_env).unwrap())
-        .unwrap();
+    for entry in cli_doc["server_events"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let payload = &entry["payload"];
+        validate_against_schema(&cli_schema, &cli_schema, payload, name)
+            .unwrap_or_else(|err| panic!("server event vector `{name}` failed schema: {err}"));
 
-    // 3. Diff (Identical & Different)
-    let diff_same = output::CommandEnvelope::new(
-        "diff",
-        "identical",
-        elapsed,
-        output::DiffOutputJson {
-            diff: rich_trace.diff(&rich_trace),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&diff_same).unwrap())
-        .unwrap();
+        if name == "completed" {
+            validate_against_schema(&trace_schema, &trace_schema, &payload["trace"], name)
+                .unwrap_or_else(|err| panic!("completed.trace failed trace schema: {err}"));
+        }
+    }
+}
 
-    let other_trace = trace::Trace::new(
-        ids::Seed(99),
-        policy::ExplorationMode::Scripted,
-        vec![ids::WorkerId(1)],
-        Vec::new(),
-        vec![trace::TraceEvent::WakeupObserved {
-            step: ids::StepIndex(0),
-            worker: ids::WorkerId(1),
-        }],
-    )
-    .unwrap();
-    let diff_changed = output::CommandEnvelope::new(
-        "diff",
-        "different",
-        elapsed,
-        output::DiffOutputJson {
-            diff: rich_trace.diff(&other_trace),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&diff_changed).unwrap())
-        .unwrap();
+#[test]
+fn schema_and_serde_reject_unknown_fields_and_non_canonical_keys() {
+    let trace_schema: Value = serde_json::from_str(TRACE_SCHEMA_JSON).unwrap();
+    let rpc_schema: Value = serde_json::from_str(RPC_SCHEMA_JSON).unwrap();
+    let cli_schema: Value = serde_json::from_str(CLI_SCHEMA_JSON).unwrap();
 
-    let prefix_trace = trace::Trace::new(
-        ids::Seed(42),
-        policy::ExplorationMode::BoundedExhaustive,
-        vec![ids::WorkerId(1), ids::WorkerId(2)],
-        vec![fault::ScheduledFault {
-            worker: ids::WorkerId(1),
-            site_index: ids::SiteIndex(2),
-            kind: fault::FaultKind::AmbiguousCommit,
-        }],
-        rich_trace.events()[..2].to_vec(),
-    )
-    .unwrap();
-    let diff_left_extra = output::CommandEnvelope::new(
-        "diff",
-        "different",
-        elapsed,
-        output::DiffOutputJson {
-            diff: rich_trace.diff(&prefix_trace),
-        },
-    );
-    let diff_left_extra_val = serde_json::to_value(&diff_left_extra).unwrap();
-    assert!(
-        diff_left_extra_val["diff"]["different"]["first_event_divergence"]
-            .get("left_extra")
-            .is_some()
-    );
-    reg.validate_cli(&diff_left_extra_val).unwrap();
-
-    let diff_right_extra = output::CommandEnvelope::new(
-        "diff",
-        "different",
-        elapsed,
-        output::DiffOutputJson {
-            diff: prefix_trace.diff(&rich_trace),
-        },
-    );
-    let diff_right_extra_val = serde_json::to_value(&diff_right_extra).unwrap();
-    assert!(
-        diff_right_extra_val["diff"]["different"]["first_event_divergence"]
-            .get("right_extra")
-            .is_some()
-    );
-    reg.validate_cli(&diff_right_extra_val).unwrap();
-
-    // 4. Sweep (all_passed, baseline_failed, & failure_found)
-    let sweep_baseline_fail = output::CommandEnvelope::new(
-        "sweep",
-        "baseline_failed",
-        elapsed,
-        output::SweepOutputJson::BaselineFailed {
-            faults_tested: 0,
-            reason: "baseline violated invariant".to_owned(),
-            observed_site_count: 3,
-            faults_fired: Vec::new(),
-            deadlocks: Vec::new(),
-            coverage_features: 5,
-            harness: sample_harness_diag(),
-            saved_trace: Some(output::SavedTraceJson {
-                trace_out: "baseline.trace".to_owned(),
-                next_commands: Some(sample_next_commands()),
-            }),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&sweep_baseline_fail).unwrap())
-        .unwrap();
-    let sweep_pass = output::CommandEnvelope::new(
-        "sweep",
-        "all_passed",
-        elapsed,
-        output::SweepOutputJson::AllPassed {
-            faults_tested: 4,
-            observed_site_count: 5,
-            faults_fired: Vec::new(),
-            deadlocks: Vec::new(),
-            coverage_features: 12,
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&sweep_pass).unwrap())
-        .unwrap();
-
-    let sweep_fail = output::CommandEnvelope::new(
-        "sweep",
-        "failure_found",
-        elapsed,
-        output::SweepOutputJson::FailureFound {
-            faults_tested: 2,
-            reason: "invariant violated".to_owned(),
-            fault: scheduled.clone(),
-            triggered_fault: Some(output::TriggeredFaultJson {
-                worker: ids::WorkerId(1),
-                site_index: ids::SiteIndex(3),
-                kind: fault::FaultKind::SerializationFailure,
-                site_kind: Some(fault::SiteKind::ExecutableQuery),
-                sql_fingerprint: Some(fp),
-                isolation: Some(fault::IsolationLevel::Serializable),
-            }),
-            observed_site_count: 5,
-            faults_fired: vec![scheduled.clone()],
-            deadlocks: vec![cycle.clone()],
-            coverage_features: 15,
-            harness: sample_harness_diag(),
-            saved_trace: Some(output::SavedTraceJson {
-                trace_out: "fail.trace".to_owned(),
-                next_commands: Some(sample_next_commands()),
-            }),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&sweep_fail).unwrap())
-        .unwrap();
-
-    // 5. Shrink
-    let shrink_env = output::CommandEnvelope::new(
-        "shrink",
-        "reproduced",
-        elapsed,
-        output::ShrinkOutputJson::Reproduced {
-            initial_size: 8,
-            final_size: 3,
-            evaluations: 14,
-            workers: vec![ids::WorkerId(1)],
-            faults: vec![scheduled.clone()],
-            preemptions: vec![shrink::PreemptionPoint {
-                step: ids::StepIndex(2),
-                next_worker: ids::WorkerId(1),
-            }],
-            choices: vec![decision],
-            saved_trace: Some(output::SavedTraceJson {
-                trace_out: "min.trace".to_owned(),
-                next_commands: Some(sample_next_commands()),
-            }),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&shrink_env).unwrap())
-        .unwrap();
-
-    let shrink_not_reproduced = output::CommandEnvelope::new(
-        "shrink",
-        "not_reproduced",
-        elapsed,
-        output::ShrinkOutputJson::NotReproduced {
-            initial_size: 8,
-            evaluations: 1,
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&shrink_not_reproduced).unwrap())
-        .unwrap();
-
-    // 6. Explore (all_passed & failure_found)
-    let explore_pass = output::CommandEnvelope::new(
-        "explore",
-        "all_passed",
-        elapsed,
-        output::ExploreOutputJson::AllPassed {
-            runs_executed: 6,
-            pruned_branches: 2,
-            diverged_branches: 1,
-            choices: Vec::new(),
-            observed_site_count: 0,
-            deadlocks: Vec::new(),
-            coverage_features: 0,
-        },
-    );
-    let explore_pass_val = serde_json::to_value(&explore_pass).unwrap();
-    reg.validate_cli(&explore_pass_val).unwrap();
-    assert_eq!(explore_pass_val["pruned_branches"], json!(2));
-    assert_eq!(explore_pass_val["diverged_branches"], json!(1));
-
-    let explore_fail = output::CommandEnvelope::new(
-        "explore",
-        "failure_found",
-        elapsed,
-        output::ExploreOutputJson::FailureFound {
-            runs_executed: 4,
-            run_index: 3,
-            reason: "assertion failed".to_owned(),
-            choices: vec![decision],
-            observed_site_count: 7,
-            deadlocks: vec![cycle.clone()],
-            coverage_features: 9,
-            harness: sample_harness_diag(),
-            saved_trace: Some(output::SavedTraceJson {
-                trace_out: "explore.trace".to_owned(),
-                next_commands: Some(sample_next_commands()),
-            }),
-        },
-    );
-    let explore_fail_val = serde_json::to_value(&explore_fail).unwrap();
-    reg.validate_cli(&explore_fail_val).unwrap();
-    assert!(explore_fail_val.get("pruned_branches").is_none());
-    assert!(explore_fail_val.get("diverged_branches").is_none());
-
-    // 7. Fuzz (all_passed & failure_found)
-    let fuzz_pass = output::CommandEnvelope::new(
-        "fuzz",
-        "all_passed",
-        elapsed,
-        output::FuzzOutputJson::AllPassed {
-            runs_executed: 20,
-            runs_attempted: 24,
-            corpus_size: 5,
-            total_features: 42,
-            observed_site_count: 0,
-            faults_fired: Vec::new(),
-            deadlocks: Vec::new(),
-            choices: Vec::new(),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&fuzz_pass).unwrap())
-        .unwrap();
-
-    let mut overrides = BTreeMap::new();
-    overrides.insert(ids::StepIndex(3), ids::WorkerId(2));
-    let genome = policy::coverage::EvolutionInput::new(
-        ids::Seed(7),
-        ids::PreemptionBound(2),
-        ids::YieldBudget::DEFAULT,
-        vec![scheduled.clone()],
-        vec![choice::ChoiceValue(1)],
-        overrides,
-    );
-    let fuzz_fail = output::CommandEnvelope::new(
-        "fuzz",
-        "failure_found",
-        elapsed,
-        output::FuzzOutputJson::FailureFound {
-            runs_executed: 8,
-            runs_attempted: 10,
-            total_features: 19,
-            run_index: 7,
-            reason: "lost update".to_owned(),
-            input: Box::new(genome),
-            observed_site_count: 4,
-            faults_fired: vec![scheduled.clone()],
-            deadlocks: vec![cycle.clone()],
-            choices: vec![decision],
-            harness: sample_harness_diag(),
-            saved_trace: Some(output::SavedTraceJson {
-                trace_out: "fuzz.trace".to_owned(),
-                next_commands: Some(sample_next_commands()),
-            }),
-        },
-    );
-    reg.validate_cli(&serde_json::to_value(&fuzz_fail).unwrap())
-        .unwrap();
-
-    // 8. ErrorEnvelopeJson
-    let err_env = output::ErrorEnvelopeJson::new("explore", "schedule_diverged", "diverged");
-    reg.validate_cli(&serde_json::to_value(&err_env).unwrap())
-        .unwrap();
-
-    // 9. ServerEventEnvelopeJson (Ready, Completed, Error)
-    let ready = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Ready {
-        protocol_version: 1,
-        pgsim_version: "0.1.0-dev".to_owned(),
-        proxy_listen: "127.0.0.1:6432".parse::<SocketAddr>().unwrap(),
-        rpc_listen: "127.0.0.1:6433".parse::<SocketAddr>().unwrap(),
-    });
-    reg.validate_cli(&serde_json::to_value(&ready).unwrap())
-        .unwrap();
-
-    let completed = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Completed {
-        trace: rich_trace,
-        observed_sites: vec![
-            fault::FaultSite::new(
-                ids::WorkerId(1),
-                ids::SiteIndex(0),
-                fault::SiteKind::ExecutableQuery,
-            )
-            .with_fingerprint(Some(fp))
-            .with_isolation(Some(fault::IsolationLevel::ReadCommitted))
-            .with_tx_control(fault::TxControlSite::TxControl),
-        ],
-        faults_fired: vec![scheduled],
-        deadlocks: vec![cycle],
-        choices: vec![decision],
-        coverage_features: 11,
-        duration_ms: 45,
-    });
-    let completed_val = serde_json::to_value(&completed).unwrap();
-    reg.validate_cli(&completed_val).unwrap();
-    assert_eq!(
-        completed_val["observed_sites"][0]["tx_control"],
-        "tx_control"
-    );
-
-    let srv_err = output::ServerEventEnvelopeJson::new(output::ServerEventJson::Error {
-        error: output::ErrorDetailJson {
-            code: "schedule_diverged".to_owned(),
-            message: "expected w1".to_owned(),
-        },
-    });
-    reg.validate_cli(&serde_json::to_value(&srv_err).unwrap())
-        .unwrap();
-
-    // Negative checks verifying our validator enforces key wire-format v1 constraints.
-    let bad_fp = json!({
+    // Extra property on Trace must fail both schema and serde.
+    let bad_trace = serde_json::json!({
         "format_version": 1,
         "seed": 1,
         "mode": "pct",
         "workers": [1],
         "faults": [],
-        "events": [{ "step": { "step": 0, "worker": 1, "meta": { "sql_fingerprint": "0xDEADBEEF" } } }]
+        "events": [],
+        "extra": true
     });
-    assert!(reg.validate_trace(&bad_fp).is_err());
+    assert!(
+        validate_against_schema(&trace_schema, &trace_schema, &bad_trace, "bad_trace").is_err()
+    );
+    assert!(serde_json::from_value::<trace::Trace>(bad_trace).is_err());
 
-    let bad_mode = json!({
-        "format_version": 1,
-        "seed": 1,
-        "mode": "Pct",
-        "workers": [],
-        "faults": [],
-        "events": []
+    // Extra property on ChoiceDecision must fail both schema and serde.
+    let bad_choice = serde_json::json!({
+        "index": 0,
+        "worker": 1,
+        "domain_len": 2,
+        "value": 0,
+        "extra": true
     });
-    assert!(reg.validate_trace(&bad_mode).is_err());
+    let choice_def = &cli_schema["$defs"]["ChoiceDecision"];
+    assert!(validate_against_schema(&cli_schema, choice_def, &bad_choice, "bad_choice").is_err());
+    assert!(serde_json::from_value::<choice::ChoiceDecision>(bad_choice).is_err());
 
-    let mut bad_null_branch = explore_fail_val;
-    bad_null_branch
-        .as_object_mut()
-        .unwrap()
-        .insert("pruned_branches".to_owned(), Value::Null);
-    assert!(reg.validate_cli(&bad_null_branch).is_err());
+    // Extra property on ModifiedEvent and TraceDifferences must fail schema and serde.
+    let modified_def = &cli_schema["$defs"]["ModifiedEvent"];
+    let bad_modified = serde_json::json!({
+        "index": 0,
+        "left": { "type": "wakeup_observed", "step": 0, "worker": 1 },
+        "right": { "type": "teardown_completed", "step": 0, "worker": 1 },
+        "extra": true
+    });
+    assert!(
+        validate_against_schema(&cli_schema, modified_def, &bad_modified, "bad_modified").is_err()
+    );
+    assert!(serde_json::from_value::<trace::ModifiedEvent>(bad_modified).is_err());
 
-    let doctor_val = serde_json::to_value(&doctor_env).unwrap();
-    let mut doctor_extra = doctor_val.clone();
-    doctor_extra
-        .as_object_mut()
-        .unwrap()
-        .insert("unexpected_field".to_owned(), json!(true));
-    assert!(reg.validate_cli(&doctor_extra).is_err());
+    let diff_def = &cli_schema["$defs"]["TraceDifferences"];
+    let bad_diff = serde_json::json!({
+        "seed_diff": [1, 2],
+        "mode_diff": null,
+        "workers_diff": null,
+        "faults_diff": null,
+        "left_event_count": 0,
+        "right_event_count": 0,
+        "first_event_divergence": null,
+        "extra": true
+    });
+    assert!(validate_against_schema(&cli_schema, diff_def, &bad_diff, "bad_diff").is_err());
+    assert!(serde_json::from_value::<trace::TraceDifferences>(bad_diff).is_err());
 
-    let mut doctor_cross_cmd = doctor_val;
-    doctor_cross_cmd
-        .as_object_mut()
-        .unwrap()
-        .insert("faults_tested".to_owned(), json!(1));
-    assert!(reg.validate_cli(&doctor_cross_cmd).is_err());
+    // Non-canonical map keys must fail both schema and serde.
+    for bad_key in ["00", "01", "+1"] {
+        let mut workers = serde_json::Map::new();
+        workers.insert(bad_key.to_owned(), serde_json::json!("runnable"));
+        let status = serde_json::json!({
+            "status": "status",
+            "workers": workers,
+            "step": 0
+        });
+        assert!(validate_against_schema(&rpc_schema, &rpc_schema, &status, "status").is_err());
+        assert!(serde_json::from_value::<rpc::RpcResponse>(status).is_err());
 
-    let mut fuzz_extra_input = serde_json::to_value(&fuzz_fail).unwrap();
-    fuzz_extra_input["input"]
-        .as_object_mut()
-        .unwrap()
-        .insert("extra".to_owned(), json!(1));
-    assert!(reg.validate_cli(&fuzz_extra_input).is_err());
+        let mut overrides = serde_json::Map::new();
+        overrides.insert(bad_key.to_owned(), serde_json::json!(1));
+        let evo = serde_json::json!({
+            "seed": 1,
+            "max_preemptions": 2,
+            "yield_budget": 16,
+            "faults": [],
+            "choice_prefix": [],
+            "preemption_overrides": overrides
+        });
+        let evo_def = &cli_schema["$defs"]["EvolutionInput"];
+        assert!(validate_against_schema(&cli_schema, evo_def, &evo, "evo").is_err());
+        assert!(serde_json::from_value::<policy::coverage::EvolutionInput>(evo).is_err());
+    }
 
-    let mut bad_fault_site_extra = completed_val.clone();
-    bad_fault_site_extra["observed_sites"][0]
-        .as_object_mut()
-        .unwrap()
-        .insert("extra".to_owned(), json!("nope"));
-    assert!(reg.validate_cli(&bad_fault_site_extra).is_err());
-
-    let mut bad_tx_control = completed_val.clone();
-    bad_tx_control["observed_sites"][0]["tx_control"] = json!("TxControl");
-    assert!(reg.validate_cli(&bad_tx_control).is_err());
-
-    let mut bad_site_kind = completed_val.clone();
-    bad_site_kind["observed_sites"][0]["kind"] = json!("ExecutableQuery");
-    assert!(reg.validate_cli(&bad_site_kind).is_err());
-
-    let mut bad_isolation = completed_val.clone();
-    bad_isolation["observed_sites"][0]["isolation"] = json!("ReadCommitted");
-    assert!(reg.validate_cli(&bad_isolation).is_err());
-
-    let mut bad_fault_kind = completed_val;
-    bad_fault_kind["faults_fired"][0]["kind"] = json!("SerializationFailure");
-    assert!(reg.validate_cli(&bad_fault_kind).is_err());
+    // next_commands without trace_out must fail schema on SweepFailureFoundData.
+    let sweep_fail_def = &cli_schema["$defs"]["SweepFailureFoundData"];
+    let orphan_next = serde_json::json!({
+        "faults_tested": 1,
+        "reason": "boom",
+        "fault": { "worker": 1, "site_index": 0, "kind": "disconnect" },
+        "observed_site_count": 1,
+        "faults_fired": [],
+        "deadlocks": [],
+        "coverage_features": 1,
+        "next_commands": {
+            "inspect": "pgsim inspect a.trace",
+            "replay": "pgsim replay a.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "shrink": "pgsim shrink a.trace --upstream postgres://pg@127.0.0.1:5432/db -- cmd"
+        }
+    });
+    assert!(
+        validate_against_schema(&cli_schema, sweep_fail_def, &orphan_next, "orphan_next").is_err()
+    );
 }

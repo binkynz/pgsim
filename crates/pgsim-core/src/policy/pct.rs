@@ -13,6 +13,52 @@ use rand_chacha::{ChaCha8Rng, rand_core::Rng};
 
 use crate::{coordinator, error, ids, policy};
 
+/// Reusable PCT tuning options grouping preemption bound and spin-poller yield budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PctOptions {
+    /// Number of priority-change points (preemptions) sampled across a run.
+    pub max_preemptions: ids::PreemptionBound,
+    /// Maximum consecutive steps one worker may take while another worker is runnable.
+    pub yield_budget: ids::YieldBudget,
+}
+
+impl PctOptions {
+    /// Creates default PCT options.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_preemptions: ids::PreemptionBound::DEFAULT,
+            yield_budget: ids::YieldBudget::DEFAULT,
+        }
+    }
+
+    /// Sets the number of priority-change points sampled by PCT.
+    #[must_use]
+    pub fn max_preemptions(mut self, bound: impl Into<ids::PreemptionBound>) -> Self {
+        self.max_preemptions = bound.into();
+        self
+    }
+
+    /// Sets the consecutive-step yield budget preventing spin-poller starvation.
+    #[must_use]
+    pub fn yield_budget(mut self, budget: impl Into<ids::YieldBudget>) -> Self {
+        self.yield_budget = budget.into();
+        self
+    }
+
+    /// Materializes a [`PctConfig`] bound to `seed` with default estimated steps.
+    #[must_use]
+    pub const fn to_pct_config(self, seed: ids::Seed) -> PctConfig {
+        PctConfig::with_params(
+            seed,
+            self.max_preemptions,
+            ids::EstimatedSteps::DEFAULT,
+            self.yield_budget,
+        )
+    }
+}
+
 /// Configuration controlling a [`Pct`] scheduler instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

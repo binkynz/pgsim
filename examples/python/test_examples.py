@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -21,7 +22,7 @@ import s03_ambiguous_commit  # noqa: E402
 import s04_timeout_recovery  # noqa: E402
 import s05_failover_readonly  # noqa: E402
 import scenarios  # noqa: E402
-from pgsim import ExploreResult, SweepResult, explore, sweep  # noqa: E402
+from pgsim import ExploreResult, ProxySidecar, SweepResult, explore, shrink, sweep  # noqa: E402
 
 _EXPECTED_SCENARIOS = (
     "01-lost-update",
@@ -224,6 +225,93 @@ class LiveExampleConformanceTests(unittest.TestCase):
                 result = self._run_conformance(scenario, "fixed")
                 self.assertTrue(result.ok, msg=f"expected pass: {result}")
                 self.assertEqual(result.outcome, "all_passed", msg=result)
+
+    def test_catch_shrink_and_replay_lost_update(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        schema = f"pgsim_py_csr_{uuid.uuid4().hex[:10]}"
+        reset_sql = scenarios.reset_sql_for_scenario("01-lost-update")
+        upstream = _with_search_path(self.db_url, schema)
+        script = str(_EXAMPLES_PYTHON / "scenarios.py")
+        harness_cmd = [
+            sys.executable,
+            "-B",
+            script,
+            "--scenario",
+            "01-lost-update",
+            "--mode",
+            "buggy",
+        ]
+
+        with psycopg.connect(self.db_url, autocommit=True) as conn:
+            conn.execute(f"CREATE SCHEMA {schema}")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                raw_trace = Path(tmp) / "failing.trace"
+                min_trace = Path(tmp) / "minimal.trace"
+
+                caught = explore(
+                    harness_cmd,
+                    upstream=upstream,
+                    reset_sql=reset_sql,
+                    max_choice_runs=1,
+                    max_dpor_runs=16,
+                    trace_out=raw_trace,
+                    binary=self.pgsim_bin,
+                )
+                self.assertFalse(caught.ok)
+                self.assertEqual(caught.outcome, "failure_found")
+                self.assertTrue(raw_trace.is_file())
+
+                shrunk = shrink(
+                    raw_trace,
+                    harness_cmd,
+                    upstream=upstream,
+                    reset_sql=reset_sql,
+                    trace_out=min_trace,
+                    binary=self.pgsim_bin,
+                )
+                self.assertTrue(shrunk.ok, msg=f"shrink failed: {shrunk}")
+                self.assertTrue(shrunk.reproduced)
+                self.assertTrue(min_trace.is_file())
+
+                with ProxySidecar.replay(
+                    min_trace,
+                    upstream=upstream,
+                    reset_sql=reset_sql,
+                    binary=self.pgsim_bin,
+                ) as replay:
+                    env = dict(os.environ)
+                    env.update(
+                        {
+                            "PGSIM_PROXY_ADDR": replay.proxy_listen,
+                            "PGSIM_PROXY_URL": replay.connection_url(upstream, "pgsim:replay"),
+                            "PGSIM_RPC_ADDR": replay.rpc_listen,
+                            "PGSIM_UPSTREAM_URL": upstream,
+                            "PGSIM_RUN_INDEX": "0",
+                            "PGSIM_PHASE": "shrink",
+                        }
+                    )
+                    if shrunk.workers:
+                        env["PGSIM_WORKERS"] = ",".join(str(w) for w in shrunk.workers)
+                    import subprocess
+
+                    proc = subprocess.run(
+                        harness_cmd,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"expected replayed minimal trace to reproduce bug: stdout={proc.stdout!r}",
+                    )
+        finally:
+            with psycopg.connect(self.db_url, autocommit=True) as conn:
+                conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
 if __name__ == "__main__":

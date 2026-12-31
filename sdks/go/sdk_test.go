@@ -1375,7 +1375,7 @@ func TestSidecarCloseBoundsShutdownTimeout(t *testing.T) {
 
 	sidecar, err := StartSidecar(
 		context.Background(),
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=wedged_rpc", "PGSIM_GO_HELPER_RPC_ADDR="+ln.Addr().String()),
 		WithStartupTimeout(2*time.Second),
@@ -1410,7 +1410,7 @@ func TestSidecarRejectsMalformedReadyEvents(t *testing.T) {
 			start := time.Now()
 			_, err := StartSidecar(
 				context.Background(),
-				mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+				"postgres://postgres@127.0.0.1:5432/db",
 				WithBinary(testExecutable(t)),
 				WithEnv(helperModeEnv+"=stdout_line", "PGSIM_GO_HELPER_LINE="+tc.line),
 				WithStartupTimeout(2*time.Second),
@@ -1432,7 +1432,7 @@ func TestSidecarHandlesErrorEvents(t *testing.T) {
 		start := time.Now()
 		_, err := StartSidecar(
 			context.Background(),
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(helperModeEnv+"=error_event_pre_ready"),
 			WithStartupTimeout(2*time.Second),
@@ -1450,7 +1450,7 @@ func TestSidecarHandlesErrorEvents(t *testing.T) {
 	t.Run("post_ready", func(t *testing.T) {
 		sidecar, err := StartSidecar(
 			context.Background(),
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(helperModeEnv+"=error_event_post_ready"),
 			WithStartupTimeout(2*time.Second),
@@ -1468,7 +1468,7 @@ func TestSidecarHandlesErrorEvents(t *testing.T) {
 	t.Run("post_ready_mid_flight", func(t *testing.T) {
 		sidecar, err := StartSidecar(
 			context.Background(),
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(helperModeEnv+"=error_event_mid_flight"),
 			WithStartupTimeout(2*time.Second),
@@ -1656,7 +1656,7 @@ func TestStrictEventAndBracketValidation(t *testing.T) {
 func TestSidecarDrainsStderrOnEarlyExit(t *testing.T) {
 	_, err := StartSidecar(
 		context.Background(),
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=stderr_exit"),
 		WithStartupTimeout(2*time.Second),
@@ -1670,7 +1670,7 @@ func TestSidecarDrainsStderrOnEarlyExit(t *testing.T) {
 func TestSidecarProtocolVersionMismatch(t *testing.T) {
 	_, err := StartSidecar(
 		context.Background(),
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=bad_proto"),
 		WithStartupTimeout(2*time.Second),
@@ -1689,7 +1689,7 @@ func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		sidecar, err := StartSidecar(
 			context.Background(),
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(helperModeEnv+"=mock_ok"),
 			WithStartupTimeout(2*time.Second),
@@ -1697,16 +1697,16 @@ func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartSidecar: %v", err)
 		}
-		// Unregistered Worker returns consistent handle without registering.
-		unreg := sidecar.Worker(7)
+		// UnregisteredWorker returns consistent handle without registering.
+		unreg := sidecar.UnregisteredWorker(7)
 		wantUnregURL := "postgres://postgres@127.0.0.1:6432/db?application_name=pgsim:7"
 		if unreg.ID() != 7 || unreg.Proxy().String() != "127.0.0.1:6432" || unreg.URL() != wantUnregURL {
-			t.Fatalf("unexpected Worker handle: id=%d proxy=%q url=%q", unreg.ID(), unreg.Proxy(), unreg.URL())
+			t.Fatalf("unexpected UnregisteredWorker handle: id=%d proxy=%q url=%q", unreg.ID(), unreg.Proxy(), unreg.URL())
 		}
-		// StartWorker explicitly registers with caller ctx.
-		reg, err := sidecar.StartWorker(context.Background(), 1)
+		// Worker explicitly registers with caller ctx.
+		reg, err := sidecar.Worker(context.Background(), 1)
 		if err != nil || reg.ID() != 1 {
-			t.Fatalf("StartWorker = (%v, %v)", reg, err)
+			t.Fatalf("Worker = (%v, %v)", reg, err)
 		}
 		if err := sidecar.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -1728,7 +1728,7 @@ func TestSidecarCompletedEventParsedOnceAndMalformedRejected(t *testing.T) {
 	t.Run("malformed", func(t *testing.T) {
 		sidecar, err := StartSidecar(
 			context.Background(),
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(
 				helperModeEnv+"=mock_ok",
@@ -1754,7 +1754,7 @@ func TestSidecarReplayArgs(t *testing.T) {
 	argsFile := filepath.Join(t.TempDir(), "args.json")
 	_, err := ReplaySidecar(
 		context.Background(),
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		"/tmp/fail.trace",
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=record_args", "PGSIM_GO_HELPER_ARGS_FILE="+argsFile),
@@ -1789,7 +1789,7 @@ func TestStartTestSidecar(t *testing.T) {
 		captured = StartTestSidecar(
 			t,
 			ctx,
-			mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+			"postgres://postgres@127.0.0.1:5432/db",
 			WithBinary(testExecutable(t)),
 			WithEnv(helperModeEnv+"=mock_ok"),
 			WithStartupTimeout(2*time.Second),
@@ -1802,8 +1802,8 @@ func TestStartTestSidecar(t *testing.T) {
 	if err := captured.RPC().Register(context.Background(), 1); !errors.Is(err, ErrClientClosed) {
 		t.Fatalf("expected t.Cleanup to close sidecar RPC, got %v", err)
 	}
-	if _, err := captured.StartWorker(context.Background(), 1); !errors.Is(err, ErrSidecarClosed) {
-		t.Fatalf("expected StartWorker after Close to return ErrSidecarClosed, got %v", err)
+	if _, err := captured.Worker(context.Background(), 1); !errors.Is(err, ErrSidecarClosed) {
+		t.Fatalf("expected Worker after Close to return ErrSidecarClosed, got %v", err)
 	}
 	ev, err := captured.CompletedEvent()
 	if err != nil || ev == nil {
@@ -1817,7 +1817,7 @@ func TestSidecarCanceledContextBeforeStart(t *testing.T) {
 
 	_, err := StartSidecar(
 		ctx,
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		WithBinary(testExecutable(t)),
 		WithEnv(helperModeEnv+"=mock_ok"),
 	)
@@ -1827,7 +1827,7 @@ func TestSidecarCanceledContextBeforeStart(t *testing.T) {
 }
 
 func TestSidecarOptionValidation(t *testing.T) {
-	ep := mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db")
+	ep := "postgres://postgres@127.0.0.1:5432/db"
 	ctx := context.Background()
 
 	for _, tc := range []struct {
@@ -1855,8 +1855,8 @@ func TestSidecarOptionValidation(t *testing.T) {
 	if _, err := ReplaySidecar(ctx, ep, ""); err == nil {
 		t.Error("expected error for empty tracePath")
 	}
-	if _, err := StartSidecar(ctx, Endpoint{}); !errors.Is(err, ErrInvalidEndpoint) {
-		t.Errorf("expected ErrInvalidEndpoint for zero upstream")
+	if _, err := StartSidecar(ctx, ""); !errors.Is(err, ErrInvalidEndpoint) {
+		t.Errorf("expected ErrInvalidEndpoint for empty upstream")
 	}
 }
 
@@ -1867,11 +1867,10 @@ func TestLiveProxySidecar(t *testing.T) {
 		t.Skip("PGSIM_BIN and PGSIM_TEST_DATABASE_URL are required for live test")
 	}
 
-	upstream := mustParseEndpoint(t, dbURL)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	sidecar, err := StartSidecar(ctx, upstream,
+	sidecar, err := StartSidecar(ctx, dbURL,
 		WithBinary(binary),
 		WithSeed(77),
 		WithResetSQL("SELECT 1;"),
@@ -1890,10 +1889,10 @@ func TestLiveProxySidecar(t *testing.T) {
 		t.Fatalf("hello ProtocolVersion = %d, want %d", hello.ProtocolVersion, ProtocolVersion)
 	}
 
-	worker, err := sidecar.StartWorker(ctx, 1)
+	worker, err := sidecar.Worker(ctx, 1)
 	if err != nil {
 		_ = sidecar.Close()
-		t.Fatalf("sidecar.StartWorker: %v", err)
+		t.Fatalf("sidecar.Worker: %v", err)
 	}
 	if err := worker.Checkpoint(ctx, "after_register"); err != nil {
 		_ = sidecar.Close()
@@ -2055,7 +2054,7 @@ func TestResolveBinaryPrecedenceAndValidation(t *testing.T) {
 	t.Setenv("PGSIM_BIN", "/env/pgsim")
 	if _, err := StartSidecar(
 		context.Background(),
-		mustParseEndpoint(t, "postgres://postgres@127.0.0.1:5432/db"),
+		"postgres://postgres@127.0.0.1:5432/db",
 		WithBinary(""),
 	); err == nil {
 		t.Fatal("expected error for explicit empty WithBinary")
@@ -2385,11 +2384,12 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			ResetSQL:       "TRUNCATE accounts;",
 			TraceOut:       "/tmp/out.trace",
 			MaxChoiceDepth: Ptr(4),
-			MaxChoiceRuns:  Ptr(2),
+			MaxChoiceRuns:  2,
 			MaxPreemptions: Ptr(uint32(3)),
-			MaxDporRuns:    Ptr(16),
-			MaxSteps:       Ptr(200),
+			MaxDporRuns:    16,
+			MaxSteps:       200,
 			Divergence:     ExploreDivergenceSkipAndContinue,
+			AutoShrink:     true,
 		})
 		if err != nil {
 			t.Fatalf("buildExploreArgs: %v", err)
@@ -2403,9 +2403,9 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			"--max-dpor-runs", "16",
 			"--max-steps", "200",
 			"--divergence", "skip_and_continue",
+			"--auto-shrink",
 			"--reset-sql", "TRUNCATE accounts;",
 			"--trace-out", "/tmp/out.trace",
-			"--json",
 			"--",
 			"./harness", "-mode", "fixed",
 		}
@@ -2430,8 +2430,8 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{}); !errors.Is(err, ErrInvalidEndpoint) {
 			t.Errorf("expected ErrInvalidEndpoint for empty upstream, got %v", err)
 		}
-		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{Upstream: "postgres://127.0.0.1/db", MaxDporRuns: Ptr(0)}); err == nil {
-			t.Error("expected error for MaxDporRuns < 1")
+		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{Upstream: "postgres://127.0.0.1/db", MaxDporRuns: -1}); err == nil {
+			t.Error("expected error for MaxDporRuns < 0")
 		}
 		if _, err := buildExploreArgs([]string{"./h"}, ExploreOptions{Upstream: "postgres://127.0.0.1/db", Divergence: ExploreDivergence("ignore")}); err == nil {
 			t.Error("expected error for invalid Divergence")
@@ -2450,7 +2450,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			Upstream:         "postgres://postgres@127.0.0.1:5432/db",
 			Seed:             Ptr(uint64(9)),
 			MaxPreemptions:   Ptr(uint32(2)),
-			YieldBudget:      Ptr(5),
+			YieldBudget:      5,
 			FaultKinds:       []FaultKind{FaultKindAmbiguousCommit, FaultKindStatementTimeout},
 			FaultPolicy:      FaultPolicyPermissive,
 			MaxFaults:        Ptr(10),
@@ -2459,6 +2459,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			Fingerprints:     []SQLFingerprint{fpDeadbeef},
 			Sampling:         SamplingPrefix,
 			IncludeTxControl: true,
+			AutoShrink:       true,
 			ResetSQL:         "TRUNCATE jobs;",
 			TraceOut:         "/tmp/sweep.trace",
 		})
@@ -2481,9 +2482,9 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			"--fingerprint", "00000000deadbeef",
 			"--sampling", "prefix",
 			"--include-tx-control",
+			"--auto-shrink",
 			"--reset-sql", "TRUNCATE jobs;",
 			"--trace-out", "/tmp/sweep.trace",
-			"--json",
 			"--",
 			"./harness", "-mode", "fixed",
 		}
@@ -2494,8 +2495,19 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", FaultPolicy: FaultPolicy("bogus")}); err == nil {
 			t.Error("expected error for invalid FaultPolicy")
 		}
-		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: Ptr(0)}); err == nil {
-			t.Error("expected error for YieldBudget < 1")
+		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: -1}); err == nil {
+			t.Error("expected error for YieldBudget < 0")
+		}
+		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", MaxFaults: Ptr(-1)}); err == nil {
+			t.Error("expected error for MaxFaults < 0")
+		}
+		if zeroFaultArgs, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", MaxFaults: Ptr(0)}); err != nil {
+			t.Errorf("expected MaxFaults=0 to succeed: %v", err)
+		} else {
+			idx := slices.Index(zeroFaultArgs, "--max-faults")
+			if idx == -1 || idx+1 >= len(zeroFaultArgs) || zeroFaultArgs[idx+1] != "0" {
+				t.Errorf("expected --max-faults 0 in sweep args, got %v", zeroFaultArgs)
+			}
 		}
 		if _, err := buildSweepArgs([]string{"./h"}, SweepOptions{Upstream: "postgres://127.0.0.1/db", ExtraArgs: []string{"--"}}); err == nil {
 			t.Error("expected error for '--' in ExtraArgs")
@@ -2549,13 +2561,14 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		args, err := buildFuzzArgs([]string{"./harness", "-mode", "fixed"}, FuzzOptions{
 			Upstream:       "postgres://postgres@127.0.0.1:5432/db",
 			Seed:           Ptr(uint64(42)),
-			MaxIterations:  Ptr(25),
+			MaxIterations:  25,
 			InitialSeeds:   Ptr(3),
 			MaxFaults:      Ptr(4),
 			FaultKinds:     []FaultKind{FaultKindDeadlockDetected, FaultKindDisconnect},
 			FaultPolicy:    FaultPolicyStrict,
 			MaxPreemptions: Ptr(uint32(5)),
-			YieldBudget:    Ptr(8),
+			YieldBudget:    8,
+			AutoShrink:     true,
 			ResetSQL:       "TRUNCATE ledger;",
 			TraceOut:       "/tmp/fuzz.trace",
 			ExtraArgs:      []string{"--compact"},
@@ -2575,10 +2588,10 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			"--fault-policy", "strict",
 			"--max-preemptions", "5",
 			"--yield-budget", "8",
+			"--auto-shrink",
 			"--reset-sql", "TRUNCATE ledger;",
 			"--trace-out", "/tmp/fuzz.trace",
 			"--compact",
-			"--json",
 			"--",
 			"./harness", "-mode", "fixed",
 		}
@@ -2593,11 +2606,11 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		}{
 			{"empty_command", nil, FuzzOptions{Upstream: "postgres://127.0.0.1/db"}},
 			{"empty_upstream", []string{"./h"}, FuzzOptions{}},
-			{"max_iterations_zero", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", MaxIterations: Ptr(0)}},
+			{"max_iterations_neg", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", MaxIterations: -1}},
 			{"initial_seeds_neg", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", InitialSeeds: Ptr(-1)}},
 			{"max_faults_neg", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", MaxFaults: Ptr(-1)}},
 			{"invalid_fault_policy", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", FaultPolicy: FaultPolicy("bogus")}},
-			{"yield_budget_zero", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: Ptr(0)}},
+			{"yield_budget_neg", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: -1}},
 			{"pascal_fault_kind", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", FaultKinds: []FaultKind{FaultKind("StatementTimeout")}}},
 			{"double_dash_extra", []string{"./h"}, FuzzOptions{Upstream: "postgres://127.0.0.1/db", ExtraArgs: []string{"--foo", "--"}}},
 		}
@@ -2611,7 +2624,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 	t.Run("build_shrink_args", func(t *testing.T) {
 		args, err := buildShrinkArgs("/tmp/fail.trace", []string{"./harness", "-mode", "fixed"}, ShrinkOptions{
 			Upstream:    "postgres://postgres@127.0.0.1:5432/db",
-			YieldBudget: Ptr(6),
+			YieldBudget: 6,
 			FaultPolicy: FaultPolicyPermissive,
 			ResetSQL:    "TRUNCATE jobs;",
 			TraceOut:    "/tmp/min.trace",
@@ -2628,7 +2641,6 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			"--reset-sql", "TRUNCATE jobs;",
 			"--trace-out", "/tmp/min.trace",
 			"--compact",
-			"--json",
 			"--",
 			"./harness", "-mode", "fixed",
 		}
@@ -2646,7 +2658,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			{"whitespace_trace_path", "   ", []string{"./h"}, ShrinkOptions{Upstream: "postgres://127.0.0.1/db"}},
 			{"empty_command", "/tmp/a.trace", nil, ShrinkOptions{Upstream: "postgres://127.0.0.1/db"}},
 			{"empty_upstream", "/tmp/a.trace", []string{"./h"}, ShrinkOptions{}},
-			{"yield_budget_zero", "/tmp/a.trace", []string{"./h"}, ShrinkOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: Ptr(0)}},
+			{"yield_budget_neg", "/tmp/a.trace", []string{"./h"}, ShrinkOptions{Upstream: "postgres://127.0.0.1/db", YieldBudget: -1}},
 			{"invalid_fault_policy", "/tmp/a.trace", []string{"./h"}, ShrinkOptions{Upstream: "postgres://127.0.0.1/db", FaultPolicy: FaultPolicy("bad")}},
 			{"double_dash_extra", "/tmp/a.trace", []string{"./h"}, ShrinkOptions{Upstream: "postgres://127.0.0.1/db", ExtraArgs: []string{"--"}}},
 		}
@@ -2658,7 +2670,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 	})
 
 	t.Run("explore_pass_and_domain_failure", func(t *testing.T) {
-		passJSON := `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":12,"status":"all_passed","runs_executed":4,"pruned_branches":1,"diverged_branches":2,"choices":[],"observed_site_count":6,"deadlocks":[],"coverage_features":5}`
+		passJSON := `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":12,"data":{"runs_executed":4,"pruned_branches":1,"diverged_branches":2,"choices":[],"observed_site_count":6,"deadlocks":[],"coverage_features":5}}`
 		res, err := Explore(context.Background(), []string{"./h"}, ExploreOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2667,14 +2679,14 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explore pass err: %v", err)
 		}
-		if !res.OK || res.ExitCode != 0 || res.Outcome != "all_passed" || res.Status != "all_passed" || res.RunsExecuted != 4 || res.CoverageFeatures != 5 {
+		if !res.OK || res.ExitCode != 0 || res.Outcome != "all_passed" || res.RunsExecuted != 4 || res.CoverageFeatures != 5 {
 			t.Fatalf("unexpected Explore pass result: %+v", res)
 		}
 		if res.PrunedBranches == nil || *res.PrunedBranches != 1 || res.DivergedBranches == nil || *res.DivergedBranches != 2 {
 			t.Fatalf("expected PrunedBranches=1 DivergedBranches=2, got %v / %v", res.PrunedBranches, res.DivergedBranches)
 		}
 
-		failJSON := `{"schema_version":1,"command":"explore","outcome":"failure_found","duration_ms":25,"status":"failure_found","runs_executed":3,"run_index":2,"reason":"lost update","choices":[{"index":0,"worker":1,"domain":2,"value":1}],"trace_out":"/tmp/f.trace","observed_site_count":4,"deadlocks":[[1,2]],"coverage_features":7,"harness_exit_code":1,"harness_stderr_tail":"boom"}`
+		failJSON := `{"schema_version":1,"command":"explore","outcome":"failure_found","duration_ms":25,"data":{"runs_executed":3,"run_index":2,"reason":"lost update","choices":[{"index":0,"worker":1,"domain_len":2,"value":1}],"trace_out":"/tmp/f.trace","observed_site_count":4,"deadlocks":[[1,2]],"coverage_features":7,"harness_exit_code":1,"harness_stderr_tail":"boom","shrunk":{"outcome":"not_reproduced","initial_size":2,"evaluations":1}}}`
 		failRes, err := Explore(context.Background(), []string{"./h"}, ExploreOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2683,11 +2695,14 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explore domain failure should return nil error, got: %v", err)
 		}
-		if failRes.OK || failRes.ExitCode != 1 || failRes.Status != "failure_found" || failRes.Reason != "lost update" || failRes.TraceOut != "/tmp/f.trace" {
+		if failRes.OK || failRes.ExitCode != 1 || failRes.Outcome != "failure_found" || failRes.Reason != "lost update" || failRes.TraceOut != "/tmp/f.trace" {
 			t.Fatalf("unexpected Explore failure result: %+v", failRes)
 		}
-		if len(failRes.Choices) != 1 || failRes.Choices[0].Worker != 1 || failRes.Choices[0].Value != 1 {
+		if len(failRes.Choices) != 1 || failRes.Choices[0].Worker != 1 || failRes.Choices[0].DomainLen != 2 || failRes.Choices[0].Value != 1 {
 			t.Fatalf("unexpected choices: %+v", failRes.Choices)
+		}
+		if failRes.Shrunk == nil || failRes.Shrunk.Reproduced() || failRes.Shrunk.InitialSize != 2 || failRes.Shrunk.Evaluations != 1 {
+			t.Fatalf("unexpected shrunk summary: %+v", failRes.Shrunk)
 		}
 		if failRes.HarnessStderrTail != "boom" || failRes.HarnessExitCode == nil || *failRes.HarnessExitCode != 1 {
 			t.Fatalf("unexpected harness diagnostics: %+v", failRes)
@@ -2695,7 +2710,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 	})
 
 	t.Run("sweep_domain_failure_and_errors", func(t *testing.T) {
-		failJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":30,"status":"failure_found","faults_tested":2,"reason":"duplicate ledger","fault":{"worker":1,"site_index":2,"kind":"ambiguous_commit"},"triggered_fault":{"worker":1,"site_index":2,"kind":"ambiguous_commit","site_kind":"commit_boundary","sql_fingerprint":"0123456789abcdef","isolation":"read_committed"},"observed_site_count":3,"faults_fired":[{"worker":1,"site_index":2,"kind":"ambiguous_commit"}],"deadlocks":[],"coverage_features":4}`
+		failJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":30,"data":{"faults_tested":2,"reason":"duplicate ledger","fault":{"worker":1,"site_index":2,"kind":"ambiguous_commit"},"triggered_fault":{"worker":1,"site_index":2,"kind":"ambiguous_commit","site_kind":"commit_boundary","sql_fingerprint":"0123456789abcdef","isolation":"read_committed"},"observed_site_count":3,"faults_fired":[{"worker":1,"site_index":2,"kind":"ambiguous_commit"}],"deadlocks":[],"coverage_features":4,"shrunk":{"outcome":"reproduced","initial_size":5,"final_size":2,"evaluations":6,"workers":[1],"faults":[{"worker":1,"site_index":2,"kind":"ambiguous_commit"}],"preemptions":[],"choices":[]}}}`
 		res, err := Sweep(context.Background(), []string{"./h"}, SweepOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2704,11 +2719,14 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Sweep domain failure should return nil error, got: %v", err)
 		}
-		if res.OK || res.ExitCode != 1 || res.Status != "failure_found" || res.FaultsTested != 2 || res.Reason != "duplicate ledger" {
+		if res.OK || res.ExitCode != 1 || res.Outcome != "failure_found" || res.FaultsTested != 2 || res.Reason != "duplicate ledger" {
 			t.Fatalf("unexpected Sweep failure result: %+v", res)
 		}
 		if res.Fault == nil || res.Fault.Kind != "ambiguous_commit" {
 			t.Fatalf("unexpected Fault: %+v", res.Fault)
+		}
+		if res.Shrunk == nil || !res.Shrunk.Reproduced() || res.Shrunk.FinalSize == nil || *res.Shrunk.FinalSize != 2 {
+			t.Fatalf("unexpected Shrunk: %+v", res.Shrunk)
 		}
 		if res.TriggeredFault == nil || res.TriggeredFault.Kind != "ambiguous_commit" || res.TriggeredFault.SiteKind != "commit_boundary" || res.TriggeredFault.SQLFingerprint == nil || res.TriggeredFault.SQLFingerprint.String() != "0123456789abcdef" || res.TriggeredFault.Isolation != "read_committed" {
 			t.Fatalf("unexpected TriggeredFault: %+v", res.TriggeredFault)
@@ -2725,14 +2743,14 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			`"0x0123456789abcd"`,
 			`42`,
 		} {
-			badJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":30,"status":"failure_found","faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"statement_timeout","sql_fingerprint":` + badFP + `},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":1}`
+			badJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":30,"data":{"faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"statement_timeout","sql_fingerprint":` + badFP + `},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":1}}`
 			if _, err := parseSweepResult([]byte(badJSON), nil, 1); err == nil {
 				t.Errorf("expected error for invalid sql_fingerprint %s", badFP)
 			}
 		}
 
 		// Omitted sql_fingerprint is valid and decodes as nil.
-		omittedJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":10,"status":"failure_found","faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":1}`
+		omittedJSON := `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":10,"data":{"faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":1}}`
 		omittedRes, err := parseSweepResult([]byte(omittedJSON), nil, 1)
 		if err != nil {
 			t.Fatalf("expected omitted sql_fingerprint to succeed, got %v", err)
@@ -2741,17 +2759,18 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			t.Fatalf("expected nil SQLFingerprint, got %+v", omittedRes.TriggeredFault)
 		}
 
-		// Strict schema validation rejects missing fields, empty deadlock cycles, PascalCase enums, bad EvolutionInput, extra keys, and outcome/status mismatch.
+		// Strict schema validation rejects missing fields, empty deadlock cycles, PascalCase enums, bad EvolutionInput, extra keys, and legacy fields.
 		badExploreCases := []struct {
 			name string
 			raw  string
 		}{
-			{"missing_required", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"status":"all_passed"}`},
-			{"empty_deadlock_cycle", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"status":"all_passed","runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[[]],"coverage_features":0}`},
-			{"outcome_status_mismatch", `{"schema_version":1,"command":"explore","outcome":"failure_found","duration_ms":1,"status":"all_passed","runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}`},
-			{"choice_domain_zero", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"status":"all_passed","runs_executed":1,"choices":[{"index":0,"worker":1,"domain":0,"value":0}],"observed_site_count":0,"deadlocks":[],"coverage_features":0}`},
-			{"choice_extra_key", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"status":"all_passed","runs_executed":1,"choices":[{"index":0,"worker":1,"domain":2,"value":0,"extra":1}],"observed_site_count":0,"deadlocks":[],"coverage_features":0}`},
-			{"null_optional", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"status":"all_passed","runs_executed":1,"pruned_branches":null,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}`},
+			{"missing_data", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1}`},
+			{"missing_required", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{}}`},
+			{"empty_deadlock_cycle", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[],"observed_site_count":0,"deadlocks":[[]],"coverage_features":0}}`},
+			{"choice_domain_zero", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[{"index":0,"worker":1,"domain_len":0,"value":0}],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`},
+			{"choice_old_domain_key", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[{"index":0,"worker":1,"domain":2,"value":0}],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`},
+			{"choice_extra_key", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"choices":[{"index":0,"worker":1,"domain_len":2,"value":0,"extra":1}],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`},
+			{"null_optional", `{"schema_version":1,"command":"explore","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":1,"pruned_branches":null,"choices":[],"observed_site_count":0,"deadlocks":[],"coverage_features":0}}`},
 		}
 		for _, tc := range badExploreCases {
 			if _, err := parseExploreResult([]byte(tc.raw), nil, 0); err == nil {
@@ -2763,11 +2782,10 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			name string
 			raw  string
 		}{
-			{"pascal_kind", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"status":"failure_found","faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"AmbiguousCommit"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}`},
-			{"pascal_site_kind", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"status":"failure_found","faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect","site_kind":"CommitBoundary"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}`},
-			{"pascal_isolation", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"status":"failure_found","faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect","isolation":"ReadCommitted"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}`},
-			{"null_fault", `{"schema_version":1,"command":"sweep","outcome":"all_passed","duration_ms":1,"status":"all_passed","faults_tested":0,"fault":null,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}`},
-			{"outcome_status_mismatch", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"status":"all_passed","faults_tested":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}`},
+			{"pascal_kind", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"data":{"faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"AmbiguousCommit"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`},
+			{"pascal_site_kind", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"data":{"faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect","site_kind":"CommitBoundary"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`},
+			{"pascal_isolation", `{"schema_version":1,"command":"sweep","outcome":"failure_found","duration_ms":1,"data":{"faults_tested":1,"triggered_fault":{"worker":1,"site_index":0,"kind":"disconnect","isolation":"ReadCommitted"},"observed_site_count":1,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`},
+			{"null_fault", `{"schema_version":1,"command":"sweep","outcome":"all_passed","duration_ms":1,"data":{"faults_tested":0,"fault":null,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"coverage_features":0}}`},
 		}
 		for _, tc := range badSweepCases {
 			if _, err := parseSweepResult([]byte(tc.raw), nil, 0); err == nil {
@@ -2779,9 +2797,9 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			name string
 			raw  string
 		}{
-			{"yield_budget_zero", `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"status":"failure_found","runs_executed":1,"runs_attempted":1,"total_features":0,"input":{"seed":1,"max_preemptions":1,"yield_budget":0,"faults":[],"choice_prefix":[],"preemption_overrides":{}},"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}`},
-			{"non_canonical_override_key", `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"status":"failure_found","runs_executed":1,"runs_attempted":1,"total_features":0,"input":{"seed":1,"max_preemptions":1,"yield_budget":1,"faults":[],"choice_prefix":[],"preemption_overrides":{"01":1}},"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}`},
-			{"outcome_status_mismatch", `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"status":"all_passed","runs_executed":1,"runs_attempted":1,"total_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}`},
+			{"yield_budget_zero", `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"data":{"runs_executed":1,"runs_attempted":1,"coverage_features":0,"input":{"seed":1,"max_preemptions":1,"yield_budget":0,"faults":[],"choice_prefix":[],"preemption_overrides":{}},"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`},
+			{"non_canonical_override_key", `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":1,"data":{"runs_executed":1,"runs_attempted":1,"coverage_features":0,"input":{"seed":1,"max_preemptions":1,"yield_budget":1,"faults":[],"choice_prefix":[],"preemption_overrides":{"01":1}},"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`},
+			{"old_total_features", `{"schema_version":1,"command":"fuzz","outcome":"all_passed","duration_ms":1,"data":{"runs_executed":0,"runs_attempted":0,"total_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`},
 		}
 		for _, tc := range badFuzzCases {
 			if _, err := parseFuzzResult([]byte(tc.raw), nil, 0); err == nil {
@@ -2810,24 +2828,24 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 	})
 
 	t.Run("fuzz_pass_domain_failure_and_errors", func(t *testing.T) {
-		passJSON := `{"schema_version":1,"command":"fuzz","outcome":"all_passed","duration_ms":55,"status":"all_passed","runs_executed":10,"runs_attempted":12,"corpus_size":4,"total_features":19,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}`
+		passJSON := `{"schema_version":1,"command":"fuzz","outcome":"all_passed","duration_ms":55,"data":{"runs_executed":10,"runs_attempted":12,"corpus_size":4,"coverage_features":19,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`
 		res, err := Fuzz(context.Background(), []string{"./h"}, FuzzOptions{
 			Upstream:      "postgres://postgres@127.0.0.1:5432/db",
 			Binary:        testExecutable(t),
-			MaxIterations: Ptr(10),
+			MaxIterations: 10,
 			Env:           []string{helperModeEnv + "=cli_json", "PGSIM_GO_HELPER_STDOUT=" + passJSON, "PGSIM_GO_HELPER_EXIT_CODE=0"},
 		})
 		if err != nil {
 			t.Fatalf("Fuzz pass err: %v", err)
 		}
-		if !res.OK || res.ExitCode != 0 || res.Status != "all_passed" || res.RunsExecuted != 10 || res.RunsAttempted != 12 || res.TotalFeatures != 19 {
+		if !res.OK || res.ExitCode != 0 || res.Outcome != "all_passed" || res.RunsExecuted != 10 || res.RunsAttempted != 12 || res.CoverageFeatures != 19 {
 			t.Fatalf("unexpected Fuzz pass result: %+v", res)
 		}
 		if res.CorpusSize == nil || *res.CorpusSize != 4 {
 			t.Fatalf("expected CorpusSize=4, got %v", res.CorpusSize)
 		}
 
-		failJSON := `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":42,"status":"failure_found","runs_executed":3,"runs_attempted":4,"total_features":11,"run_index":2,"reason":"invariant violated","input":{"seed":7,"max_preemptions":2,"yield_budget":10,"faults":[{"worker":1,"site_index":0,"kind":"statement_timeout"}],"choice_prefix":[1,0],"preemption_overrides":{"5":2}},"trace_out":"/tmp/fuzz.trace","observed_site_count":3,"faults_fired":[{"worker":1,"site_index":0,"kind":"statement_timeout"}],"deadlocks":[[1,2]],"choices":[{"index":0,"worker":1,"domain":2,"value":1}],"harness_exit_code":1,"harness_stderr_tail":"assertion failed","next_commands":{"inspect":"pgsim inspect /tmp/fuzz.trace","replay":"pgsim replay /tmp/fuzz.trace","shrink":"pgsim shrink /tmp/fuzz.trace"}}`
+		failJSON := `{"schema_version":1,"command":"fuzz","outcome":"failure_found","duration_ms":42,"data":{"runs_executed":3,"runs_attempted":4,"coverage_features":11,"run_index":2,"reason":"invariant violated","input":{"seed":7,"max_preemptions":2,"yield_budget":10,"faults":[{"worker":1,"site_index":0,"kind":"statement_timeout"}],"choice_prefix":[1,0],"preemption_overrides":{"5":2}},"trace_out":"/tmp/fuzz.trace","observed_site_count":3,"faults_fired":[{"worker":1,"site_index":0,"kind":"statement_timeout"}],"deadlocks":[[1,2]],"choices":[{"index":0,"worker":1,"domain_len":2,"value":1}],"harness_exit_code":1,"harness_stderr_tail":"assertion failed","next_commands":{"inspect":"pgsim inspect /tmp/fuzz.trace","replay":"pgsim replay /tmp/fuzz.trace","shrink":"pgsim shrink /tmp/fuzz.trace"}}}`
 		failRes, err := Fuzz(context.Background(), []string{"./h"}, FuzzOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2836,7 +2854,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Fuzz domain failure should return nil error, got: %v", err)
 		}
-		if failRes.OK || failRes.ExitCode != 1 || failRes.Status != "failure_found" || failRes.RunIndex == nil || *failRes.RunIndex != 2 || failRes.Reason != "invariant violated" || failRes.TraceOut != "/tmp/fuzz.trace" {
+		if failRes.OK || failRes.ExitCode != 1 || failRes.Outcome != "failure_found" || failRes.RunIndex == nil || *failRes.RunIndex != 2 || failRes.Reason != "invariant violated" || failRes.TraceOut != "/tmp/fuzz.trace" {
 			t.Fatalf("unexpected Fuzz failure result: %+v", failRes)
 		}
 		if failRes.Input == nil || failRes.Input.Seed != 7 || failRes.Input.MaxPreemptions != 2 || failRes.Input.YieldBudget != 10 {
@@ -2849,15 +2867,15 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 			t.Fatalf("unexpected NextCommands: %+v", failRes.NextCommands)
 		}
 
-		// Unexpected status returns error.
-		badStatus := `{"schema_version":1,"command":"fuzz","outcome":"unknown","duration_ms":1,"status":"unknown","runs_executed":0,"runs_attempted":0,"total_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}`
-		if _, err := parseFuzzResult([]byte(badStatus), nil, 0); err == nil {
-			t.Error("expected error for unexpected fuzz status")
+		// Unexpected outcome returns error.
+		badOutcome := `{"schema_version":1,"command":"fuzz","outcome":"unknown","duration_ms":1,"data":{"runs_executed":0,"runs_attempted":0,"coverage_features":0,"observed_site_count":0,"faults_fired":[],"deadlocks":[],"choices":[]}}`
+		if _, err := parseFuzzResult([]byte(badOutcome), nil, 0); err == nil {
+			t.Error("expected error for unexpected fuzz outcome")
 		}
 	})
 
 	t.Run("shrink_reproduced_not_reproduced_and_errors", func(t *testing.T) {
-		reproJSON := `{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":80,"reproduced":true,"initial_size":6,"final_size":2,"evaluations":9,"workers":[1,2],"faults":[{"worker":1,"site_index":0,"kind":"ambiguous_commit"}],"preemptions":[{"step":4,"next_worker":2}],"choices":[{"index":0,"worker":1,"domain":2,"value":1}],"trace_out":"/tmp/min.trace","next_commands":{"inspect":"pgsim inspect /tmp/min.trace","replay":"pgsim replay /tmp/min.trace","shrink":"pgsim shrink /tmp/min.trace"}}`
+		reproJSON := `{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":80,"data":{"initial_size":6,"final_size":2,"evaluations":9,"workers":[1,2],"faults":[{"worker":1,"site_index":0,"kind":"ambiguous_commit"}],"preemptions":[{"step":4,"next_worker":2}],"choices":[{"index":0,"worker":1,"domain_len":2,"value":1}],"trace_out":"/tmp/min.trace","next_commands":{"inspect":"pgsim inspect /tmp/min.trace","replay":"pgsim replay /tmp/min.trace","shrink":"pgsim shrink /tmp/min.trace"}}}`
 		res, err := Shrink(context.Background(), "/tmp/fail.trace", []string{"./h"}, ShrinkOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2867,7 +2885,7 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Shrink reproduced err: %v", err)
 		}
-		if !res.OK || res.ExitCode != 0 || res.Outcome != "reproduced" || !res.Reproduced || res.InitialSize != 6 || res.FinalSize != 2 || res.Evaluations != 9 {
+		if !res.OK || res.ExitCode != 0 || res.Outcome != "reproduced" || !res.Reproduced() || res.InitialSize != 6 || res.FinalSize == nil || *res.FinalSize != 2 || res.Evaluations != 9 {
 			t.Fatalf("unexpected Shrink reproduced result: %+v", res)
 		}
 		if !reflect.DeepEqual(res.Workers, []WorkerID{1, 2}) || len(res.Faults) != 1 || res.Faults[0].Kind != "ambiguous_commit" {
@@ -2876,11 +2894,11 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if len(res.Preemptions) != 1 || res.Preemptions[0].Step != 4 || res.Preemptions[0].NextWorker != WorkerID(2) {
 			t.Fatalf("unexpected Shrink preemptions: %+v", res.Preemptions)
 		}
-		if len(res.Choices) != 1 || res.Choices[0].Value != 1 || res.TraceOut != "/tmp/min.trace" {
+		if len(res.Choices) != 1 || res.Choices[0].DomainLen != 2 || res.Choices[0].Value != 1 || res.TraceOut != "/tmp/min.trace" {
 			t.Fatalf("unexpected Shrink choices/trace_out: %+v", res)
 		}
 
-		notReproJSON := `{"schema_version":1,"command":"shrink","outcome":"not_reproduced","duration_ms":15,"reproduced":false,"initial_size":6,"final_size":6,"evaluations":1,"workers":[],"faults":[],"preemptions":[],"choices":[]}`
+		notReproJSON := `{"schema_version":1,"command":"shrink","outcome":"not_reproduced","duration_ms":15,"data":{"initial_size":6,"evaluations":1}}`
 		nrRes, err := Shrink(context.Background(), "/tmp/fail.trace", []string{"./h"}, ShrinkOptions{
 			Upstream: "postgres://postgres@127.0.0.1:5432/db",
 			Binary:   testExecutable(t),
@@ -2889,14 +2907,84 @@ func TestRunnerExploreAndSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Shrink not_reproduced should return nil error, got: %v", err)
 		}
-		if nrRes.OK || nrRes.ExitCode != 1 || nrRes.Outcome != "not_reproduced" || nrRes.Reproduced || nrRes.Evaluations != 1 {
+		if nrRes.OK || nrRes.ExitCode != 1 || nrRes.Outcome != "not_reproduced" || nrRes.Reproduced() || nrRes.FinalSize != nil || nrRes.Evaluations != 1 {
 			t.Fatalf("unexpected Shrink not_reproduced result: %+v", nrRes)
 		}
 
-		// Contradictory outcome/reproduced returns error.
-		mismatch := `{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":5,"reproduced":false,"initial_size":1,"final_size":1,"evaluations":1,"workers":[],"faults":[],"preemptions":[],"choices":[]}`
-		if _, err := parseShrinkResult([]byte(mismatch), nil, 0); err == nil {
-			t.Error("expected error for contradictory shrink outcome/reproduced")
+		// Reproduced without final_size returns error.
+		missingFinal := `{"schema_version":1,"command":"shrink","outcome":"reproduced","duration_ms":5,"data":{"initial_size":1,"evaluations":1,"workers":[],"faults":[],"preemptions":[],"choices":[]}}`
+		if _, err := parseShrinkResult([]byte(missingFinal), nil, 0); err == nil {
+			t.Error("expected error for shrink reproduced missing final_size")
+		}
+	})
+
+	t.Run("spec_vector_cli_envelopes", func(t *testing.T) {
+		rawDoc, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "cli-envelopes.json"))
+		if err != nil {
+			t.Fatalf("read cli-envelopes.json: %v", err)
+		}
+		var doc struct {
+			Envelopes []struct {
+				Name    string          `json:"name"`
+				Payload json.RawMessage `json:"payload"`
+			} `json:"envelopes"`
+			ServerEvents []struct {
+				Name    string          `json:"name"`
+				Payload json.RawMessage `json:"payload"`
+			} `json:"server_events"`
+		}
+		if err := json.Unmarshal(rawDoc, &doc); err != nil {
+			t.Fatalf("unmarshal cli-envelopes.json: %v", err)
+		}
+		for _, ev := range doc.ServerEvents {
+			switch {
+			case strings.HasPrefix(ev.Name, "ready"):
+				if _, err := parseReadyEvent(ev.Payload); err != nil {
+					t.Errorf("server_event %s: %v", ev.Name, err)
+				}
+			case strings.HasPrefix(ev.Name, "completed"):
+				if _, err := parseCompletedEvent(ev.Payload); err != nil {
+					t.Errorf("server_event %s: %v", ev.Name, err)
+				}
+			case strings.HasPrefix(ev.Name, "error"):
+				if se := parseErrorEvent(ev.Payload); se.Op != "event" {
+					t.Errorf("server_event %s: unexpected error op %q: %v", ev.Name, se.Op, se)
+				}
+			}
+		}
+		byName := make(map[string]json.RawMessage, len(doc.Envelopes))
+		for _, e := range doc.Envelopes {
+			byName[e.Name] = e.Payload
+		}
+		if res, err := parseSweepResult(byName["sweep_all_passed"], nil, 0); err != nil || !res.OK {
+			t.Errorf("sweep_all_passed: res=%+v err=%v", res, err)
+		}
+		if res, err := parseSweepResult(byName["sweep_baseline_failed"], nil, 1); err != nil || res.OK || res.Outcome != "baseline_failed" {
+			t.Errorf("sweep_baseline_failed: res=%+v err=%v", res, err)
+		}
+		if res, err := parseSweepResult(byName["sweep_failure_found_with_shrunk"], nil, 1); err != nil || res.Shrunk == nil || !res.Shrunk.Reproduced() {
+			t.Errorf("sweep_failure_found_with_shrunk: res=%+v err=%v", res, err)
+		}
+		if res, err := parseShrinkResult(byName["shrink_reproduced"], nil, 0); err != nil || !res.OK || res.Choices[0].DomainLen != 4 {
+			t.Errorf("shrink_reproduced: res=%+v err=%v", res, err)
+		}
+		if res, err := parseShrinkResult(byName["shrink_not_reproduced"], nil, 1); err != nil || res.OK || res.FinalSize != nil {
+			t.Errorf("shrink_not_reproduced: res=%+v err=%v", res, err)
+		}
+		if res, err := parseExploreResult(byName["explore_all_passed"], nil, 0); err != nil || !res.OK {
+			t.Errorf("explore_all_passed: res=%+v err=%v", res, err)
+		}
+		if res, err := parseExploreResult(byName["explore_failure_found"], nil, 1); err != nil || res.OK || res.Shrunk == nil || res.Shrunk.Reproduced() {
+			t.Errorf("explore_failure_found: res=%+v err=%v", res, err)
+		}
+		if res, err := parseFuzzResult(byName["fuzz_all_passed"], nil, 0); err != nil || !res.OK || res.CoverageFeatures != 42 {
+			t.Errorf("fuzz_all_passed: res=%+v err=%v", res, err)
+		}
+		if res, err := parseFuzzResult(byName["fuzz_failure_found"], nil, 1); err != nil || res.OK || res.CoverageFeatures != 19 {
+			t.Errorf("fuzz_failure_found: res=%+v err=%v", res, err)
+		}
+		if _, _, _, _, err := checkCLIEnvelope("inspect", byName["error_invalid_trace"], nil, 2); err == nil || !strings.Contains(err.Error(), "invalid_trace") || !strings.Contains(err.Error(), "expected value at line 1 column 1") {
+			t.Errorf("error_invalid_trace: expected invalid_trace error, got %v", err)
 		}
 	})
 }
@@ -3013,28 +3101,28 @@ func TestProofCarryingDomainTypesAndSidecarModes(t *testing.T) {
 		if replayArgs[0] != "replay" || replayArgs[1] != "/tmp/a.trace" || !slices.Contains(replayArgs, "strict") {
 			t.Fatalf("unexpected replay args: %v", replayArgs)
 		}
-		if _, err := ReplaySidecar(context.Background(), ep, "   "); err == nil {
+		if _, err := ReplaySidecar(context.Background(), ep.String(), "   "); err == nil {
 			t.Error("expected error for whitespace-only tracePath")
 		}
-		if _, err := StartSidecar(context.Background(), ep, WithFaults("invalid-spec")); err == nil {
+		if _, err := StartSidecar(context.Background(), ep.String(), WithFaults("invalid-spec")); err == nil {
 			t.Error("expected error for invalid fault spec in WithFaults")
 		}
-		if _, err := StartSidecar(context.Background(), ep, WithTraceOut("   ")); err == nil {
+		if _, err := StartSidecar(context.Background(), ep.String(), WithTraceOut("   ")); err == nil {
 			t.Error("expected error for whitespace-only TraceOut")
 		}
-		if _, err := StartSidecar(context.Background(), ep, WithTraceOut("")); err == nil {
+		if _, err := StartSidecar(context.Background(), ep.String(), WithTraceOut("")); err == nil {
 			t.Error("expected error for empty TraceOut")
 		}
-		if _, err := StartSidecar(context.Background(), ep, WithExtraArgs("--")); err == nil {
+		if _, err := StartSidecar(context.Background(), ep.String(), WithExtraArgs("--")); err == nil {
 			t.Error("expected error for '--' in WithExtraArgs")
 		}
 		if _, err := ParseHostPort("127.0.0.1:05432"); err == nil {
 			t.Error("expected error for leading-zero TCP port")
 		}
 		if _, err := parseChoiceDecisionArray(map[string]json.RawMessage{
-			"choices": json.RawMessage(`[{"index":0,"worker":1,"domain":2,"value":5}]`),
+			"choices": json.RawMessage(`[{"index":0,"worker":1,"domain_len":2,"value":5}]`),
 		}, "choices", "test"); err == nil {
-			t.Error("expected error for out-of-bounds ChoiceDecision value >= domain")
+			t.Error("expected error for out-of-bounds ChoiceDecision value >= domain_len")
 		}
 	})
 

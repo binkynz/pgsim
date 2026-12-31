@@ -104,6 +104,22 @@ impl PartialEq<&str> for SqlState {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for SqlState {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SqlState")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^[0-9A-Z]{5}$",
+            "minLength": 5,
+            "maxLength": 5
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

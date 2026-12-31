@@ -99,7 +99,7 @@ impl SamplingStrategyArg {
     /// Converts this CLI flag value into a core [`fault::SamplingStrategy`].
     pub(crate) const fn to_sampling_strategy(self) -> fault::SamplingStrategy {
         match self {
-            Self::Uniform => fault::SamplingStrategy::UniformStride,
+            Self::Uniform => fault::SamplingStrategy::Uniform,
             Self::Prefix => fault::SamplingStrategy::Prefix,
         }
     }
@@ -161,14 +161,11 @@ impl FaultKindArg {
         }
     }
 
-    /// Maps repeated CLI fault-kind flags into core fault kinds, defaulting to
-    /// [`fault::FaultKind::ALL`] when empty.
-    pub(crate) fn resolve_all(args: Vec<Self>) -> Vec<fault::FaultKind> {
-        if args.is_empty() {
-            fault::FaultKind::ALL.to_vec()
-        } else {
-            args.into_iter().map(Self::to_fault_kind).collect()
-        }
+    /// Maps repeated CLI fault-kind flags into a non-empty, deduplicated [`fault::FaultSet`],
+    /// defaulting to [`fault::FaultSet::ALL`] when empty.
+    pub(crate) fn resolve_all(args: Vec<Self>) -> fault::FaultSet {
+        fault::FaultSet::try_from_iter(args.into_iter().map(Self::to_fault_kind))
+            .unwrap_or(fault::FaultSet::ALL)
     }
 }
 
@@ -214,8 +211,8 @@ impl PctArgs {
 /// Shared flags for subcommands executing an external harness command per simulation run.
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ExternalHarnessArgs {
-    /// Upstream PostgreSQL connection URL.
-    #[arg(long)]
+    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
+    #[arg(long, env = "DATABASE_URL")]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
     /// Optional SQL executed on the control connection before each run.
     #[arg(long)]
@@ -223,9 +220,6 @@ pub(crate) struct ExternalHarnessArgs {
     /// Optional destination path for the failing or minimized `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
-    /// Accepted for compatibility; output is always structured JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
     /// External harness command executed after `--` against each fresh proxy instance.
     #[arg(last = true, required = true)]
     pub(crate) command: Vec<String>,
@@ -259,8 +253,8 @@ pub(crate) struct ServerListenArgs {
     /// Local listen address for the NDJSON Control RPC server.
     #[arg(long, default_value = "127.0.0.1:6433")]
     pub(crate) rpc_listen: SocketAddr,
-    /// Upstream PostgreSQL connection URL.
-    #[arg(long)]
+    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
+    #[arg(long, env = "DATABASE_URL")]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
     /// Optional SQL executed on the control connection before listeners start.
     #[arg(long)]
@@ -271,9 +265,6 @@ pub(crate) struct ServerListenArgs {
     /// Optional output path for the redacted `.trace` v1 JSON file.
     #[arg(long)]
     pub(crate) trace_out: Option<PathBuf>,
-    /// Accepted for compatibility; streaming output is always NDJSON.
-    #[arg(long)]
-    pub(crate) json: bool,
 }
 
 #[cfg(test)]

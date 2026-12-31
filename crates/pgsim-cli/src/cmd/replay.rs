@@ -71,7 +71,7 @@ impl choice::ChoiceOracle for FallbackChoices {
 pub(crate) struct ReplayCmd {
     /// Path to the `.trace` v1 JSON file to replay.
     pub(crate) trace_path: PathBuf,
-    /// Shared listener, upstream, fault policy, trace output, and JSON flags.
+    /// Shared listener, upstream, fault policy, and trace output flags.
     #[command(flatten)]
     pub(crate) server: args::ServerListenArgs,
     /// Divergence handling mode when scheduling steps or choices no longer match the trace.
@@ -82,7 +82,6 @@ pub(crate) struct ReplayCmd {
 impl ReplayCmd {
     /// Validates the input trace, builds the scripted policy and fault plan, and runs the server.
     pub(crate) async fn run(self) -> Result<ExitCode, error::CliError> {
-        let _ = self.server.json;
         let raw = trace_io::read(&self.trace_path)?;
         let recorded = trace::Trace::from_json(&raw)?;
         let steps = recorded.to_scripted_steps();

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-exclude = ["verification/*", "examples/*"]
+members = ["crates/*", "examples/rust"]
+exclude = ["verification/*"]
 
 [workspace.package]
 version = "0.1.0-dev"
@@ -34,9 +34,10 @@ pgsim-testdb = { version = "0.1.0-dev", path = "crates/pgsim-testdb" }
 
 bolero = "0.13"
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 divan = "0.1"
 rand_chacha = { version = "0.10", default-features = false }
+schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6"

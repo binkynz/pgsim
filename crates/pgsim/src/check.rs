@@ -1,25 +1,74 @@
-//! High-level invariant check context, verdict conversions, and worker-error handling.
+//! High-level invariant check context, verdict errors, and worker-error handling.
 
 use std::{fmt, future::Future};
 
+use pgsim_core::error as core_error;
 use pgsim_proxy::config as proxy_config;
+use thiserror::Error;
 
 use crate::{error, sim, sweep};
 
-/// Result alias returned by [`CheckContext::pass`] and [`CheckContext::fail`] so invariant
-/// closures using `?` infer their return type without turbofish annotations.
-pub type CheckResult = Result<sweep::InvariantStatus, error::SimError>;
+/// Error returned by a high-level invariant check closure.
+///
+/// Distinguishes domain invariant violations ([`Self::Violated`]) from infrastructure, SQL, or
+/// decoding failures ([`Self::Sim`]) that abort the run immediately.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum CheckError {
+    /// A scenario invariant was violated.
+    #[error("{0}")]
+    Violated(String),
+    /// An infrastructure, SQL, decoding, or simulation error aborted checking.
+    #[error(transparent)]
+    Sim(#[from] error::SimError),
+}
 
-/// Controls how high-level `check()` runners handle workers that returned `Err`.
+#[cfg(feature = "tokio-postgres")]
+impl From<tokio_postgres::Error> for CheckError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        Self::Sim(error::SimError::Postgres(err))
+    }
+}
+
+impl From<core_error::CoreError> for CheckError {
+    fn from(err: core_error::CoreError) -> Self {
+        Self::Sim(error::SimError::Core(err))
+    }
+}
+
+impl From<pgsim_proxy::error::ProxyError> for CheckError {
+    fn from(err: pgsim_proxy::error::ProxyError) -> Self {
+        Self::Sim(error::SimError::Proxy(err))
+    }
+}
+
+impl From<std::io::Error> for CheckError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Sim(error::SimError::Io(err))
+    }
+}
+
+impl From<error::BoxError> for CheckError {
+    fn from(err: error::BoxError) -> Self {
+        Self::Sim(error::SimError::Check(err))
+    }
+}
+
+/// Result alias returned by high-level `check()` invariant closures.
+///
+/// Returning `Ok(())` indicates the invariant held; returning `Err(CheckError::Violated(_))`
+/// records a violation, while `Err(CheckError::Sim(_))` aborts the run immediately.
+pub type CheckResult = Result<(), CheckError>;
+
+/// Controls how high-level scenario runners handle workers that returned `Err`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum WorkerErrorHandling {
-    /// Treat the first worker error as an immediate [`sweep::InvariantStatus::Violated`] without
-    /// invoking the user invariant closure.
+pub enum WorkerErrors {
+    /// Treat the first worker error as an immediate failure.
     #[default]
     Fail,
-    /// Invoke the user invariant closure even when one or more workers returned `Err`.
-    Ignore,
+    /// Allow worker errors to pass through to the invariant closure or caller outcome.
+    Allow,
 }
 
 /// Context passed to high-level `check()` invariant closures with access to the completed
@@ -70,38 +119,80 @@ impl CheckContext {
         self.upstream.to_string()
     }
 
-    /// Convenience helper returning [`sweep::InvariantStatus::Held`].
-    #[must_use]
-    pub const fn ok(&self) -> sweep::InvariantStatus {
-        sweep::InvariantStatus::Held
-    }
-
-    /// Convenience helper returning `Ok(InvariantStatus::Held)` typed as [`CheckResult`] to
-    /// eliminate turbofish annotations in fallible invariant closures using `?`.
-    pub const fn pass(&self) -> CheckResult {
-        Ok(sweep::InvariantStatus::Held)
-    }
-
-    /// Convenience helper returning `Ok(InvariantStatus::Violated(message))` typed as
-    /// [`CheckResult`] to eliminate turbofish annotations in fallible invariant closures using `?`.
+    /// Reports a domain invariant violation with `message`.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`CheckError::Violated`].
     pub fn fail(&self, message: impl Into<String>) -> CheckResult {
-        Ok(sweep::InvariantStatus::violated(message))
+        Err(CheckError::Violated(message.into()))
     }
 
-    /// Convenience helper returning [`sweep::InvariantStatus::Violated`] with `message`.
-    #[must_use]
-    pub fn violated(&self, message: impl Into<String>) -> sweep::InvariantStatus {
-        sweep::InvariantStatus::violated(message)
+    /// Ensures `actual == expected`, returning [`CheckError::Violated`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Violated`] if `actual != expected`.
+    pub fn ensure_eq<T: PartialEq + fmt::Debug>(
+        &self,
+        actual: T,
+        expected: T,
+        context: impl Into<String>,
+    ) -> CheckResult {
+        if actual == expected {
+            return Ok(());
+        }
+
+        Err(CheckError::Violated(format!(
+            "{}: expected {expected:?}, got {actual:?}",
+            context.into()
+        )))
+    }
+
+    /// Ensures `actual != unexpected`, returning [`CheckError::Violated`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Violated`] if `actual == unexpected`.
+    pub fn ensure_ne<T: PartialEq + fmt::Debug>(
+        &self,
+        actual: T,
+        unexpected: T,
+        context: impl Into<String>,
+    ) -> CheckResult {
+        if actual != unexpected {
+            return Ok(());
+        }
+
+        Err(CheckError::Violated(format!(
+            "{}: unexpected value {actual:?}",
+            context.into()
+        )))
+    }
+
+    /// Ensures `actual >= min`, returning [`CheckError::Violated`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Violated`] if `!(actual >= min)`.
+    pub fn ensure_at_least<T: PartialOrd + fmt::Debug>(
+        &self,
+        actual: T,
+        min: T,
+        context: impl Into<String>,
+    ) -> CheckResult {
+        if actual >= min {
+            return Ok(());
+        }
+
+        Err(CheckError::Violated(format!(
+            "{}: expected at least {min:?}, got {actual:?}",
+            context.into()
+        )))
     }
 
     /// Opens a fresh direct `tokio-postgres` client to the upstream database (bypassing the
     /// proxy) and spawns a detached background I/O driver task using `tokio_postgres::NoTls`.
-    ///
-    /// Unlike [`Self::query_one`] / [`Self::query_scalar`] / [`Self::query_scalar_with`], this
-    /// always opens a new uncached connection. Background driver errors occurring outside an
-    /// active request are discarded because the spawned task handle is not retained. Callers
-    /// requiring TLS or driver-error visibility should connect directly using
-    /// [`Self::upstream_url`].
     ///
     /// # Errors
     ///
@@ -186,31 +277,35 @@ impl CheckContext {
     }
 }
 
-/// Conversion implemented for return values accepted by high-level `check()` invariant closures.
-///
-/// Use [`sweep::InvariantStatus`] directly for infallible verdicts, or
-/// `Result<sweep::InvariantStatus, crate::error::SimError>` /
-/// `Result<(), crate::error::SimError>` so infrastructure, SQL, or decoding errors abort with
-/// `Err(SimError)` instead of being reported as concurrency invariant violations.
+/// Conversion implemented for return values accepted by low-level invariant helpers.
 pub trait IntoInvariant {
-    /// Converts this value into either an invariant verdict or a fatal
-    /// [`crate::error::SimError`].
+    /// Converts this value into either an invariant verdict or a fatal [`error::SimError`].
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::SimError`] when the check closure itself failed due to an
-    /// infrastructure, SQL, or decoding error.
-    fn into_invariant(self) -> Result<sweep::InvariantStatus, crate::error::SimError>;
+    /// Returns [`error::SimError`] when the check closure itself failed due to an infrastructure,
+    /// SQL, or decoding error.
+    fn into_invariant(self) -> Result<sweep::InvariantStatus, error::SimError>;
 }
 
 impl IntoInvariant for sweep::InvariantStatus {
-    fn into_invariant(self) -> Result<sweep::InvariantStatus, crate::error::SimError> {
+    fn into_invariant(self) -> Result<sweep::InvariantStatus, error::SimError> {
         Ok(self)
     }
 }
 
-impl IntoInvariant for Result<(), crate::error::SimError> {
-    fn into_invariant(self) -> Result<sweep::InvariantStatus, crate::error::SimError> {
+impl IntoInvariant for CheckResult {
+    fn into_invariant(self) -> Result<sweep::InvariantStatus, error::SimError> {
+        match self {
+            Ok(()) => Ok(sweep::InvariantStatus::Held),
+            Err(CheckError::Violated(reason)) => Ok(sweep::InvariantStatus::Violated(reason)),
+            Err(CheckError::Sim(sim_err)) => Err(sim_err),
+        }
+    }
+}
+
+impl IntoInvariant for Result<(), error::SimError> {
+    fn into_invariant(self) -> Result<sweep::InvariantStatus, error::SimError> {
         self.map(|()| sweep::InvariantStatus::Held)
     }
 }
@@ -235,23 +330,22 @@ impl IntoInvariant for Result<sweep::InvariantStatus, error::BoxError> {
 }
 
 /// Evaluates `invariant` against `outcome`, short-circuiting on worker errors when
-/// `worker_errors` is [`WorkerErrorHandling::Fail`].
+/// `worker_errors` is [`WorkerErrors::Fail`].
 ///
 /// # Errors
 ///
-/// Propagates any [`crate::error::SimError`] returned by the invariant closure.
-pub(crate) async fn evaluate_check<Inv, InvFut, Ret>(
+/// Propagates any [`error::SimError`] wrapped in [`CheckError::Sim`].
+pub(crate) async fn evaluate_check<Inv, InvFut>(
     outcome: sim::SimOutcome,
     upstream: proxy_config::UpstreamEndpoint,
-    worker_errors: WorkerErrorHandling,
+    worker_errors: WorkerErrors,
     invariant: &Inv,
-) -> Result<sweep::InvariantStatus, crate::error::SimError>
+) -> Result<sweep::InvariantStatus, error::SimError>
 where
     Inv: Fn(CheckContext) -> InvFut + Send + Sync,
-    InvFut: Future<Output = Ret> + Send,
-    Ret: IntoInvariant,
+    InvFut: Future<Output = CheckResult> + Send,
 {
-    if worker_errors == WorkerErrorHandling::Fail
+    if worker_errors == WorkerErrors::Fail
         && let Some((worker, err)) = outcome.failed_workers().next()
     {
         return Ok(sweep::InvariantStatus::Violated(format!(
@@ -277,72 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn into_invariant_converts_status_and_preserves_sim_errors() {
-        assert_eq!(
-            sweep::InvariantStatus::ok().into_invariant().unwrap(),
-            sweep::InvariantStatus::Held
-        );
-        assert_eq!(
-            sweep::InvariantStatus::violated("bad")
-                .into_invariant()
-                .unwrap(),
-            sweep::InvariantStatus::Violated("bad".to_owned())
-        );
-        assert_eq!(
-            Ok::<(), crate::error::SimError>(())
-                .into_invariant()
-                .unwrap(),
-            sweep::InvariantStatus::Held
-        );
-        assert!(
-            Err::<(), crate::error::SimError>(crate::error::SimError::NoWorkersRegistered)
-                .into_invariant()
-                .is_err(),
-            "SimError must abort the run instead of becoming InvariantStatus::Violated"
-        );
-        assert_eq!(
-            Ok::<_, crate::error::SimError>(sweep::InvariantStatus::violated("nope"))
-                .into_invariant()
-                .unwrap(),
-            sweep::InvariantStatus::Violated("nope".to_owned())
-        );
-        assert!(
-            Err::<sweep::InvariantStatus, crate::error::SimError>(
-                crate::error::SimError::NoWorkersRegistered
-            )
-            .into_invariant()
-            .is_err()
-        );
-
-        let box_ok: Result<(), error::BoxError> = Ok(());
-        assert_eq!(
-            box_ok.into_invariant().unwrap(),
-            sweep::InvariantStatus::Held
-        );
-
-        let box_err: Result<(), error::BoxError> = Err("check boom".into());
-        assert!(matches!(
-            box_err.into_invariant(),
-            Err(error::SimError::Check(_))
-        ));
-
-        let box_status_ok: Result<sweep::InvariantStatus, error::BoxError> =
-            Ok(sweep::InvariantStatus::violated("bad"));
-        assert_eq!(
-            box_status_ok.into_invariant().unwrap(),
-            sweep::InvariantStatus::Violated("bad".to_owned())
-        );
-
-        let box_status_err: Result<sweep::InvariantStatus, error::BoxError> =
-            Err("status boom".into());
-        assert!(matches!(
-            box_status_err.into_invariant(),
-            Err(error::SimError::Check(_))
-        ));
-    }
-
-    #[test]
-    fn check_context_helpers_return_expected_verdicts() {
+    fn check_context_ensure_helpers_and_fail() {
         let outcome = test_support::stub_outcome(
             policy::ExplorationMode::BoundedExhaustive,
             vec![ids::WorkerId(1)],
@@ -351,16 +380,33 @@ mod tests {
         );
         let ctx = CheckContext::new(outcome, upstream());
 
-        assert_eq!(ctx.ok(), sweep::InvariantStatus::Held);
-        assert_eq!(ctx.pass().unwrap(), sweep::InvariantStatus::Held);
-        assert_eq!(
-            ctx.fail("bad").unwrap(),
-            sweep::InvariantStatus::Violated("bad".to_owned())
-        );
+        assert!(ctx.ensure_eq(20, 20, "balance").is_ok());
+        assert!(matches!(
+            ctx.ensure_eq(10, 20, "balance"),
+            Err(CheckError::Violated(msg)) if msg.contains("balance") && msg.contains("20") && msg.contains("10")
+        ));
+
+        assert!(ctx.ensure_ne(1, 2, "id").is_ok());
+        assert!(matches!(
+            ctx.ensure_ne(2, 2, "id"),
+            Err(CheckError::Violated(msg)) if msg.contains("id") && msg.contains("2")
+        ));
+
+        assert!(ctx.ensure_at_least(1, 1, "on_call").is_ok());
+        assert!(ctx.ensure_at_least(2, 1, "on_call").is_ok());
+        assert!(matches!(
+            ctx.ensure_at_least(0, 1, "on_call"),
+            Err(CheckError::Violated(msg)) if msg.contains("on_call")
+        ));
+
+        assert!(matches!(
+            ctx.fail("bad"),
+            Err(CheckError::Violated(msg)) if msg == "bad"
+        ));
     }
 
     #[tokio::test]
-    async fn evaluate_check_respects_worker_error_handling() {
+    async fn evaluate_check_respects_worker_errors() {
         let mut outcome = test_support::stub_outcome(
             policy::ExplorationMode::BoundedExhaustive,
             vec![ids::WorkerId(1)],
@@ -375,11 +421,11 @@ mod tests {
         let failed = evaluate_check(
             outcome.clone(),
             upstream(),
-            WorkerErrorHandling::Fail,
+            WorkerErrors::Fail,
             &|_ctx| async {
-                panic!("closure must not run on WorkerErrorHandling::Fail");
+                panic!("closure must not run on WorkerErrors::Fail");
                 #[allow(unreachable_code)]
-                sweep::InvariantStatus::Held
+                Ok(())
             },
         )
         .await
@@ -389,31 +435,26 @@ mod tests {
             sweep::InvariantStatus::Violated("w1 failed: boom".to_owned())
         );
 
-        let ignored = evaluate_check(
+        let allowed = evaluate_check(
             outcome.clone(),
             upstream(),
-            WorkerErrorHandling::Ignore,
+            WorkerErrors::Allow,
             &|ctx: CheckContext| async move {
                 assert!(!ctx.outcome().all_workers_ok());
-                Ok::<_, crate::error::SimError>(())
+                Ok(())
             },
         )
         .await
         .unwrap();
-        assert_eq!(ignored, sweep::InvariantStatus::Held);
+        assert_eq!(allowed, sweep::InvariantStatus::Held);
 
-        let check_err = evaluate_check(
-            outcome,
-            upstream(),
-            WorkerErrorHandling::Ignore,
-            &|_ctx: CheckContext| async move {
-                Err::<sweep::InvariantStatus, _>(crate::error::SimError::NoWorkersRegistered)
-            },
-        )
+        let check_err = evaluate_check(outcome, upstream(), WorkerErrors::Allow, &|_ctx| async {
+            Err(CheckError::Sim(error::SimError::NoWorkersRegistered))
+        })
         .await;
         assert!(matches!(
             check_err,
-            Err(crate::error::SimError::NoWorkersRegistered)
+            Err(error::SimError::NoWorkersRegistered)
         ));
     }
 }

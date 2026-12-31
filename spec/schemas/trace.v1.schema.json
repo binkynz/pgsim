@@ -1,264 +1,655 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/binkynz/pgsim/spec/schemas/trace.v1.schema.json",
-  "title": "pgsim .trace v1 Format",
-  "description": "Validated redacted simulation trace emitted and accepted by crates/pgsim-core/src/trace.rs.",
+  "title": "Trace",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["format_version", "seed", "mode", "workers", "faults", "events"],
   "properties": {
-    "format_version": { "const": 1 },
-    "seed": { "type": "integer", "minimum": 0 },
-    "mode": { "$ref": "#/$defs/explorationMode" },
-    "workers": {
+    "events": {
       "type": "array",
-      "items": { "$ref": "#/$defs/workerId" },
-      "uniqueItems": true
+      "items": {
+        "$ref": "#/$defs/TraceEvent"
+      }
     },
     "faults": {
       "type": "array",
-      "items": { "$ref": "#/$defs/scheduledFault" }
+      "items": {
+        "$ref": "#/$defs/ScheduledFault"
+      }
     },
-    "events": {
+    "format_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "mode": {
+      "$ref": "#/$defs/ExplorationMode"
+    },
+    "seed": {
+      "$ref": "#/$defs/Seed"
+    },
+    "workers": {
       "type": "array",
-      "items": { "$ref": "#/$defs/traceEvent" }
+      "items": {
+        "$ref": "#/$defs/WorkerId"
+      }
     }
   },
+  "additionalProperties": false,
+  "required": [
+    "format_version",
+    "seed",
+    "mode",
+    "workers",
+    "faults",
+    "events"
+  ],
   "$defs": {
-    "workerId": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 4294967295
+    "CheckpointLabel": {
+      "description": "Non-empty label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
     },
-    "stepIndex": {
+    "ChoiceDomain": {
       "type": "integer",
+      "format": "uint",
+      "minimum": 1
+    },
+    "ChoiceIndex": {
+      "description": "Zero-based sequential index of a nondeterministic choice decision within a run.",
+      "type": "integer",
+      "format": "uint32",
       "minimum": 0
     },
-    "siteIndex": {
+    "ChoiceValue": {
+      "description": "Value drawn from a choice domain or queued as a forced prefix entry for [`ChoiceTape`].\n\nValidation against a specific [`ChoiceDomain`] (`0 <= value < domain.len()`) is enforced by\n[`ChoiceValue::new`], [`ChoiceDraw::new`], and [`ChoiceDecision::new`].",
       "type": "integer",
+      "format": "uint",
       "minimum": 0
     },
-    "explorationMode": {
-      "type": "string",
-      "enum": [
-        "exhaustive_faults",
-        "bounded_exhaustive",
-        "pct",
-        "coverage_guided",
-        "scripted"
-      ]
-    },
-    "faultKind": {
-      "type": "string",
-      "enum": [
-        "ambiguous_commit",
-        "serialization_failure",
-        "deadlock_detected",
-        "lock_not_available",
-        "statement_timeout",
-        "read_only_transaction",
-        "disconnect"
-      ]
-    },
-    "scheduledFault": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["worker", "site_index", "kind"],
-      "properties": {
-        "worker": { "$ref": "#/$defs/workerId" },
-        "site_index": { "$ref": "#/$defs/siteIndex" },
-        "kind": { "$ref": "#/$defs/faultKind" }
-      }
-    },
-    "rowCountBucket": {
-      "type": "string",
-      "enum": ["zero", "one", "many"]
-    },
-    "commandBucket": {
+    "CommandBucket": {
       "oneOf": [
         {
-          "type": "string",
-          "enum": ["begin", "commit", "rollback", "savepoint", "release", "other"]
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "begin"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "type": "object",
-          "additionalProperties": false,
-          "minProperties": 1,
-          "maxProperties": 1,
           "properties": {
-            "insert": { "$ref": "#/$defs/rowCountBucket" },
-            "update": { "$ref": "#/$defs/rowCountBucket" },
-            "delete": { "$ref": "#/$defs/rowCountBucket" },
-            "merge": { "$ref": "#/$defs/rowCountBucket" },
-            "select": { "$ref": "#/$defs/rowCountBucket" },
-            "copy": { "$ref": "#/$defs/rowCountBucket" }
-          }
+            "kind": {
+              "type": "string",
+              "const": "commit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rollback"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "savepoint"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "release"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "insert"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "update"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "delete"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "merge"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "select"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "copy"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "other"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
-    "txStatus": {
-      "type": "string",
-      "enum": ["idle", "in_transaction", "failed"]
+    "ExplorationMode": {
+      "description": "Exploration strategy driving schedule and fault selection.",
+      "oneOf": [
+        {
+          "description": "Run once cleanly, then inject each fault at every observed commit/DML site.",
+          "type": "string",
+          "const": "exhaustive_faults"
+        },
+        {
+          "description": "Enumerate bounded choice trees and preemptions with lock-driven DPOR pruning.",
+          "type": "string",
+          "const": "bounded_exhaustive"
+        },
+        {
+          "description": "Probabilistic Concurrency Testing with a per-worker consecutive-step yield budget.",
+          "type": "string",
+          "const": "pct"
+        },
+        {
+          "description": "Evolutionary search guided by wire- and trace-level coverage novelty.",
+          "type": "string",
+          "const": "coverage_guided"
+        },
+        {
+          "description": "Replay an explicit breakpoint schedule or committed `.trace` file.",
+          "type": "string",
+          "const": "scripted"
+        }
+      ]
     },
-    "sqlState": {
+    "FaultKind": {
+      "description": "Fault classes injectable at PostgreSQL wire boundaries.",
+      "oneOf": [
+        {
+          "description": "Forward `COMMIT` or autocommit DML, observe `CommandComplete`, then RST the client socket.",
+          "type": "string",
+          "const": "ambiguous_commit"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `40001` via [`RAISE_SERIALIZATION_FAILURE_SQL`].",
+          "type": "string",
+          "const": "serialization_failure"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `40P01` via [`RAISE_DEADLOCK_DETECTED_SQL`].",
+          "type": "string",
+          "const": "deadlock_detected"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `55P03` via [`RAISE_LOCK_NOT_AVAILABLE_SQL`].",
+          "type": "string",
+          "const": "lock_not_available"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `57014` via [`RAISE_STATEMENT_TIMEOUT_SQL`].",
+          "type": "string",
+          "const": "statement_timeout"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `25006` via [`RAISE_READ_ONLY_TRANSACTION_SQL`].",
+          "type": "string",
+          "const": "read_only_transaction"
+        },
+        {
+          "description": "Drop client and backend connections cleanly with synchronous backend teardown.",
+          "type": "string",
+          "const": "disconnect"
+        }
+      ]
+    },
+    "RowCountBucket": {
+      "description": "Coarse row-count bucket distinguishing empty, singleton, and multi-row command results.",
+      "oneOf": [
+        {
+          "description": "Zero rows reported (`0`).",
+          "type": "string",
+          "const": "zero"
+        },
+        {
+          "description": "Exactly one row reported (`1`).",
+          "type": "string",
+          "const": "one"
+        },
+        {
+          "description": "Two or more rows reported (`>= 2`).",
+          "type": "string",
+          "const": "many"
+        }
+      ]
+    },
+    "ScheduledFault": {
+      "description": "A fault scheduled for at-most-once injection at a specific worker site.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Fault class to inject.",
+          "$ref": "#/$defs/FaultKind"
+        },
+        "site_index": {
+          "description": "Target per-worker site index.",
+          "$ref": "#/$defs/SiteIndex"
+        },
+        "worker": {
+          "description": "Target worker identifier.",
+          "$ref": "#/$defs/WorkerId"
+        }
+      },
+      "required": [
+        "worker",
+        "site_index",
+        "kind"
+      ]
+    },
+    "Seed": {
+      "description": "Explicit 64-bit seed controlling deterministic simulation choices.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "SiteIndex": {
+      "description": "Zero-based per-worker index of an observed fault-injection site.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "SqlFingerprint": {
       "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "SqlState": {
+      "type": "string",
+      "maxLength": 5,
+      "minLength": 5,
       "pattern": "^[0-9A-Z]{5}$"
     },
-    "stepMetadata": {
+    "StepIndex": {
+      "description": "Zero-based index of a scheduled decision step within a simulation run.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "StepMetadata": {
+      "description": "Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].\n\nContains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL\nfingerprints, and blocking worker IDs — never raw SQL text or parameter values.",
       "type": "object",
-      "additionalProperties": false,
       "properties": {
-        "commands": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/commandBucket" }
-        },
-        "tx_status": { "$ref": "#/$defs/txStatus" },
-        "sqlstate": { "$ref": "#/$defs/sqlState" },
-        "sql_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
         "blocked_by": {
+          "description": "Workers currently blocking this worker when the step completed.",
           "type": "array",
-          "items": { "$ref": "#/$defs/workerId" }
+          "items": {
+            "$ref": "#/$defs/WorkerId"
+          }
+        },
+        "commands": {
+          "description": "Coarse `CommandComplete` buckets observed during this step.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommandBucket"
+          }
+        },
+        "sql_fingerprint": {
+          "description": "Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlFingerprint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sqlstate": {
+          "description": "Validated SQLSTATE error observed during this step, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tx_status": {
+          "description": "Backend transaction status reported on `ReadyForQuery` at step completion.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransactionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
-      }
+      },
+      "additionalProperties": false
     },
-    "checkpointLabel": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
-      "description": "Validated non-secret developer tag; UTF-8 byte length must be <= 128."
-    },
-    "traceEvent": {
+    "TraceEvent": {
       "oneOf": [
         {
           "type": "object",
+          "properties": {
+            "meta": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StepMetadata"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "step"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
           "additionalProperties": false,
-          "required": ["step"],
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "label": {
+              "$ref": "#/$defs/CheckpointLabel"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "checkpoint"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker",
+            "label"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/FaultKind"
+            },
+            "site_index": {
+              "$ref": "#/$defs/SiteIndex"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "fault_injected"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker",
+            "site_index",
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
           "properties": {
             "step": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "worker"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "worker": { "$ref": "#/$defs/workerId" },
-                "meta": {
-                  "oneOf": [
-                    { "$ref": "#/$defs/stepMetadata" },
-                    { "type": "null" }
-                  ]
-                }
-              }
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "wakeup_observed"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
             }
-          }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
         },
         {
           "type": "object",
-          "additionalProperties": false,
-          "required": ["checkpoint"],
           "properties": {
-            "checkpoint": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "worker", "label"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "worker": { "$ref": "#/$defs/workerId" },
-                "label": { "$ref": "#/$defs/checkpointLabel" }
-              }
+            "cycle": {
+              "$ref": "#/$defs/WaitCycle"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "deadlock_observed"
             }
-          }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "cycle"
+          ]
         },
         {
           "type": "object",
-          "additionalProperties": false,
-          "required": ["fault_injected"],
           "properties": {
-            "fault_injected": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "worker", "site_index", "kind"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "worker": { "$ref": "#/$defs/workerId" },
-                "site_index": { "$ref": "#/$defs/siteIndex" },
-                "kind": { "$ref": "#/$defs/faultKind" }
-              }
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "teardown_completed"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
             }
-          }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
         },
         {
           "type": "object",
-          "additionalProperties": false,
-          "required": ["wakeup_observed"],
           "properties": {
-            "wakeup_observed": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "worker"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "worker": { "$ref": "#/$defs/workerId" }
-              }
+            "domain_len": {
+              "$ref": "#/$defs/ChoiceDomain"
+            },
+            "index": {
+              "$ref": "#/$defs/ChoiceIndex"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "choice_made"
+            },
+            "value": {
+              "$ref": "#/$defs/ChoiceValue"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
             }
-          }
-        },
-        {
-          "type": "object",
+          },
           "additionalProperties": false,
-          "required": ["deadlock_observed"],
-          "properties": {
-            "deadlock_observed": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "cycle"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "cycle": {
-                  "type": "array",
-                  "minItems": 1,
-                  "items": { "$ref": "#/$defs/workerId" }
-                }
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["teardown_completed"],
-          "properties": {
-            "teardown_completed": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "worker"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "worker": { "$ref": "#/$defs/workerId" }
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["choice_made"],
-          "properties": {
-            "choice_made": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["step", "index", "worker", "domain_len", "value"],
-              "properties": {
-                "step": { "$ref": "#/$defs/stepIndex" },
-                "index": { "type": "integer", "minimum": 0 },
-                "worker": { "$ref": "#/$defs/workerId" },
-                "domain_len": { "type": "integer", "minimum": 1 },
-                "value": { "type": "integer", "minimum": 0 }
-              }
-            }
-          }
+          "required": [
+            "type",
+            "step",
+            "index",
+            "worker",
+            "domain_len",
+            "value"
+          ]
         }
       ]
+    },
+    "TransactionStatus": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "in_transaction",
+        "failed"
+      ]
+    },
+    "WaitCycle": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/WorkerId"
+      },
+      "minItems": 1
+    },
+    "WorkerId": {
+      "description": "Stable identifier for a logical worker registered with the simulator.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
     }
   }
 }

@@ -53,6 +53,9 @@ pub enum CoreError {
     /// An operation required at least one worker but received an empty set.
     #[error("worker set must not be empty")]
     EmptyWorkerSet,
+    /// A [`crate::fault::FaultSet`] was constructed with zero fault kinds.
+    #[error("fault set must not be empty")]
+    EmptyFaultSet,
     /// A wait-for cycle was constructed with zero workers.
     #[error("wait cycle must not be empty")]
     EmptyWaitCycle,

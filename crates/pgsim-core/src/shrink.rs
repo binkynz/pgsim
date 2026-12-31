@@ -23,6 +23,7 @@ pub enum TestOutcome {
 
 /// Recorded scheduling preemption point in a failing scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PreemptionPoint {
     /// Decision step index where the preemption occurred.
     pub step: ids::StepIndex,

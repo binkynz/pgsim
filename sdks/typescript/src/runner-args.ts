@@ -61,7 +61,6 @@ function appendCommonArgs(args: string[], upstreamUrl: string, options: CommonRu
   for (const extra of options.extraArgs ?? []) {
     args.push(extra);
   }
-  args.push("--json");
 }
 
 function pushNonNegativeInt(args: string[], flag: string, value: number, field: string): void {
@@ -110,6 +109,14 @@ export function buildExploreArgs(
   }
   if (options.divergence !== undefined) {
     args.push("--divergence", parseExploreDivergence(options.divergence));
+  }
+  if (options.autoShrink !== undefined) {
+    if (typeof options.autoShrink !== "boolean") {
+      throw new ParseError("autoShrink must be a boolean", "autoShrink");
+    }
+    if (options.autoShrink) {
+      args.push("--auto-shrink");
+    }
   }
 
   appendCommonArgs(args, upstreamUrl, options);
@@ -167,8 +174,21 @@ export function buildSweepArgs(
   if (options.sampling !== undefined) {
     args.push("--sampling", parseSamplingStrategy(options.sampling));
   }
-  if (options.includeTxControl) {
-    args.push("--include-tx-control");
+  if (options.includeTxControl !== undefined) {
+    if (typeof options.includeTxControl !== "boolean") {
+      throw new ParseError("includeTxControl must be a boolean", "includeTxControl");
+    }
+    if (options.includeTxControl) {
+      args.push("--include-tx-control");
+    }
+  }
+  if (options.autoShrink !== undefined) {
+    if (typeof options.autoShrink !== "boolean") {
+      throw new ParseError("autoShrink must be a boolean", "autoShrink");
+    }
+    if (options.autoShrink) {
+      args.push("--auto-shrink");
+    }
   }
 
   appendCommonArgs(args, upstreamUrl, options);
@@ -210,6 +230,14 @@ export function buildFuzzArgs(
   }
   if (options.yieldBudget !== undefined) {
     pushPositiveInt(args, "--yield-budget", options.yieldBudget, "yieldBudget");
+  }
+  if (options.autoShrink !== undefined) {
+    if (typeof options.autoShrink !== "boolean") {
+      throw new ParseError("autoShrink must be a boolean", "autoShrink");
+    }
+    if (options.autoShrink) {
+      args.push("--auto-shrink");
+    }
   }
 
   appendCommonArgs(args, upstreamUrl, options);

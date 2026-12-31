@@ -18,10 +18,14 @@ all-features = true
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars", "pgsim-core/schema"]
+
 [dependencies]
 pgwire-core.workspace = true
 pgsim-core.workspace = true
 bytes.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

@@ -34,13 +34,13 @@ export type {
   EvolutionInput,
   ExploreDivergence,
   ExploreOptions,
+  ExploreOutcome,
   ExploreResult,
-  ExploreStatus,
   FaultKind,
   FaultPolicy,
   FuzzOptions,
+  FuzzOutcome,
   FuzzResult,
-  FuzzStatus,
   IsolationLevel,
   NextCommands,
   NonEmptyCommand,
@@ -50,12 +50,12 @@ export type {
   ShrinkOptions,
   ShrinkOutcome,
   ShrinkResult,
+  ShrunkSummary,
   SiteKind,
   SqlFingerprint,
   SweepOptions,
+  SweepOutcome,
   SweepResult,
-  SweepSamplingStrategy,
-  SweepStatus,
   TriggeredFault,
 } from "./runner-types.ts";
 
@@ -175,10 +175,10 @@ function runCli(
 }
 
 /**
- * Run `pgsim explore --json` against an external harness command.
+ * Run `pgsim explore` against an external harness command.
  *
  * Resolves with `ok: false` when the CLI exits non-zero with a valid JSON
- * domain-failure envelope (`status: "failure_found"`). Rejects on invalid
+ * domain-failure envelope (`outcome: "failure_found"`). Rejects on invalid
  * options, spawn errors, timeouts, CLI error envelopes, or invalid JSON output.
  */
 export async function explore(
@@ -193,10 +193,10 @@ export async function explore(
 }
 
 /**
- * Run `pgsim sweep --json` against an external harness command.
+ * Run `pgsim sweep` against an external harness command.
  *
  * Resolves with `ok: false` when the CLI exits non-zero with a valid JSON
- * domain-failure envelope (`status: "baseline_failed" | "failure_found"`).
+ * domain-failure envelope (`outcome: "baseline_failed" | "failure_found"`).
  * Rejects on invalid options, spawn errors, timeouts, CLI error envelopes, or
  * invalid JSON output.
  */
@@ -212,10 +212,10 @@ export async function sweep(
 }
 
 /**
- * Run `pgsim fuzz --json` against an external harness command.
+ * Run `pgsim fuzz` against an external harness command.
  *
  * Resolves with `ok: false` when the CLI exits non-zero with a valid JSON
- * domain-failure envelope (`status: "failure_found"`). Rejects on invalid
+ * domain-failure envelope (`outcome: "failure_found"`). Rejects on invalid
  * options, spawn errors, timeouts, CLI error envelopes, or invalid JSON output.
  */
 export async function fuzz(
@@ -230,10 +230,10 @@ export async function fuzz(
 }
 
 /**
- * Run `pgsim shrink --json` against a failing `.trace` v1 file and external harness command.
+ * Run `pgsim shrink` against a failing `.trace` v1 file and external harness command.
  *
  * Resolves with `ok: false` when the CLI exits non-zero with a valid JSON
- * non-reproduction envelope (`reproduced: false`). Rejects on invalid options,
+ * non-reproduction envelope (`outcome: "not_reproduced"`). Rejects on invalid options,
  * spawn errors, timeouts, CLI error envelopes, or invalid JSON output.
  */
 export async function shrink(

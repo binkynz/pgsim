@@ -136,7 +136,6 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
     args.push(
       "replay",
       tracePath,
-      "--json",
       "--listen",
       common.listen,
       "--rpc-listen",
@@ -150,7 +149,6 @@ export function buildSidecarArgs(mode: SidecarMode): readonly string[] {
   } else {
     args.push(
       "proxy",
-      "--json",
       "--listen",
       common.listen,
       "--rpc-listen",

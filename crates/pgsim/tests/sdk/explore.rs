@@ -80,7 +80,7 @@ async fn choice_tree_discovers_hidden_branch_and_replays_deterministically() {
             .unwrap();
 
         let (failing_choices, failing_trace) = match result {
-            explore::BoundedExhaustiveOutcome::FailureFound {
+            explore::ExploreOutcome::FailureFound {
                 choices,
                 outcome,
                 reason,
@@ -249,7 +249,7 @@ async fn dpor_prunes_disjoint_table_transactions_on_real_postgres() {
             .unwrap();
 
         match result {
-            explore::BoundedExhaustiveOutcome::AllPassed {
+            explore::ExploreOutcome::AllPassed {
                 runs_executed,
                 pruned_branches,
                 ..
@@ -481,7 +481,7 @@ async fn dpor_explores_conflicting_same_table_write_race_on_real_postgres() {
             .unwrap();
 
         match result {
-            explore::BoundedExhaustiveOutcome::FailureFound {
+            explore::ExploreOutcome::FailureFound {
                 run_index, reason, ..
             } => {
                 assert!(run_index >= 1, "expected DPOR backtrack run to catch race");
@@ -510,7 +510,7 @@ async fn dpor_prefix_arrival_grace_waits_for_delayed_forced_prefix_worker() {
             choice::ChoiceBounds::new(0, std::num::NonZeroUsize::new(4).unwrap()),
             dpor::DporConfig::new(std::num::NonZeroUsize::new(8).unwrap()),
         )
-        .with_divergence_policy(explore::DivergencePolicy::FailFast);
+        .with_divergence_policy(explore::ExploreDivergence::FailFast);
         let explorer = explore::BoundedExhaustiveRunner::new(cfg);
 
         let outcome = explorer
@@ -587,7 +587,7 @@ async fn dpor_prefix_arrival_grace_waits_for_delayed_forced_prefix_worker() {
             .unwrap();
 
         match outcome {
-            explore::BoundedExhaustiveOutcome::AllPassed {
+            explore::ExploreOutcome::AllPassed {
                 runs_executed,
                 diverged_branches,
                 ..
@@ -622,7 +622,7 @@ async fn run_advisory_pair_dpor(
     seed: u64,
     w1_lock_sql: &str,
     w2_lock_sql: &str,
-) -> (explore::BoundedExhaustiveOutcome, Vec<dpor::DporRunTrace>) {
+) -> (explore::ExploreOutcome, Vec<dpor::DporRunTrace>) {
     let base_url = db.database_url().to_owned();
     let cfg = explore::BoundedExhaustiveConfig::new(
         choice::ChoiceBounds::new(0, std::num::NonZeroUsize::new(4).unwrap()),
@@ -809,7 +809,7 @@ async fn dpor_advisory_lock_matrix_on_real_postgres() {
                 run_advisory_pair_dpor(&db, case.seed, case.w1_sql, case.w2_sql).await;
 
             match outcome {
-                explore::BoundedExhaustiveOutcome::AllPassed { runs_executed, .. } => {
+                explore::ExploreOutcome::AllPassed { runs_executed, .. } => {
                     if case.expect_conflicts {
                         assert!(
                             runs_executed >= 2,

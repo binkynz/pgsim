@@ -109,6 +109,20 @@ impl FromStr for SqlFingerprint {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for SqlFingerprint {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SqlFingerprint")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+        })
+    }
+}
+
 /// Validated non-secret developer tag recorded as [`crate::trace::TraceEvent::Checkpoint`].
 ///
 /// Guarantees non-empty content, length `<= MAX_CHECKPOINT_LABEL_BYTES`, and zero ASCII control
@@ -184,11 +198,29 @@ impl TryFrom<String> for CheckpointLabel {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for CheckpointLabel {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CheckpointLabel")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_CHECKPOINT_LABEL_BYTES,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+            "description": "Non-empty label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization."
+        })
+    }
+}
+
 /// Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].
 ///
 /// Contains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL
 /// fingerprints, and blocking worker IDs — never raw SQL text or parameter values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct StepMetadata {
@@ -201,6 +233,10 @@ pub struct StepMetadata {
         skip_serializing_if = "Option::is_none",
         with = "option_tx_status_serde"
     )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<backend::TransactionStatus>")
+    )]
     pub tx_status: Option<backend::TransactionStatus>,
     /// Validated SQLSTATE error observed during this step, if any.
     #[serde(
@@ -208,6 +244,7 @@ pub struct StepMetadata {
         skip_serializing_if = "Option::is_none",
         with = "option_sqlstate_serde"
     )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<sqlstate::SqlState>"))]
     pub sqlstate: Option<sqlstate::SqlState>,
     /// Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]

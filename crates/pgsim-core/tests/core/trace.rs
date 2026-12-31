@@ -311,57 +311,53 @@ fn trace_diff_reports_first_event_and_suffix_divergence_with_json_roundtrip() {
 #[test]
 fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
     let unknown_identical = json!({
-        "identical": {
-            "event_count": 0,
-            "unexpected": true
-        }
+        "status": "identical",
+        "event_count": 0,
+        "unexpected": true
     })
     .to_string();
     assert!(serde_json::from_str::<trace::TraceDiff>(&unknown_identical).is_err());
 
     let base_different = json!({
-        "different": {
-            "seed_diff": null,
-            "mode_diff": null,
-            "workers_diff": null,
-            "faults_diff": null,
-            "left_event_count": 0,
-            "right_event_count": 0,
-            "first_event_divergence": null
-        }
+        "status": "different",
+        "seed_diff": null,
+        "mode_diff": null,
+        "workers_diff": null,
+        "faults_diff": null,
+        "left_event_count": 0,
+        "right_event_count": 0,
+        "first_event_divergence": null
     });
 
     for patch in [
         Box::new(|v: &mut serde_json::Value| {
-            v["different"]["seed_diff"] = json!([1, 2]);
-            v["different"]["unexpected"] = json!(true);
+            v["seed_diff"] = json!([1, 2]);
+            v["unexpected"] = json!(true);
         }) as Box<dyn FnOnce(&mut serde_json::Value)>,
         Box::new(|_| {}),
         Box::new(|v| {
-            v["different"]["left_event_count"] = json!(1);
-            v["different"]["right_event_count"] = json!(2);
+            v["left_event_count"] = json!(1);
+            v["right_event_count"] = json!(2);
         }),
         Box::new(|v| {
-            v["different"]["seed_diff"] = json!([7, 7]);
+            v["seed_diff"] = json!([7, 7]);
         }),
         Box::new(|v| {
-            v["different"]["left_event_count"] = json!(1);
-            v["different"]["right_event_count"] = json!(2);
-            v["different"]["first_event_divergence"] = json!({
-                "left_extra": {
-                    "index": 1,
-                    "event": {"step": {"step": 0, "worker": 1}}
-                }
+            v["left_event_count"] = json!(1);
+            v["right_event_count"] = json!(2);
+            v["first_event_divergence"] = json!({
+                "kind": "left_extra",
+                "index": 1,
+                "event": {"type": "step", "step": 0, "worker": 1}
             });
         }),
         Box::new(|v| {
-            v["different"]["left_event_count"] = json!(1);
-            v["different"]["right_event_count"] = json!(3);
-            v["different"]["first_event_divergence"] = json!({
-                "right_extra": {
-                    "index": 0,
-                    "event": {"step": {"step": 0, "worker": 1}}
-                }
+            v["left_event_count"] = json!(1);
+            v["right_event_count"] = json!(3);
+            v["first_event_divergence"] = json!({
+                "kind": "right_extra",
+                "index": 0,
+                "event": {"type": "step", "step": 0, "worker": 1}
             });
         }),
     ] {
@@ -373,11 +369,10 @@ fn trace_diff_deserialize_rejects_unknown_fields_and_inconsistent_invariants() {
     }
 
     let equal_modified = json!({
-        "modified": {
-            "index": 0,
-            "left": {"step": {"step": 0, "worker": 1}},
-            "right": {"step": {"step": 0, "worker": 1}}
-        }
+        "kind": "modified",
+        "index": 0,
+        "left": {"type": "step", "step": 0, "worker": 1},
+        "right": {"type": "step", "step": 0, "worker": 1}
     })
     .to_string();
     assert!(serde_json::from_str::<trace::EventDivergence>(&equal_modified).is_err());
@@ -499,7 +494,7 @@ fn trace_rejects_unknown_step_metadata_fields_and_normalizes_empty_meta() {
         "workers": [w1],
         "faults": [],
         "events": [
-            { "step": { "step": 0, "worker": w1, "meta": {} } }
+            { "type": "step", "step": 0, "worker": w1, "meta": {} }
         ]
     });
     let decoded = trace::Trace::from_json(&empty_meta_json.to_string()).unwrap();
@@ -519,7 +514,7 @@ fn trace_rejects_unknown_step_metadata_fields_and_normalizes_empty_meta() {
         "workers": [w1],
         "faults": [],
         "events": [
-            { "step": { "step": 0, "worker": w1, "meta": { "sql": "SELECT secret" } } }
+            { "type": "step", "step": 0, "worker": w1, "meta": { "sql": "SELECT secret" } }
         ]
     });
     assert!(matches!(
@@ -659,14 +654,14 @@ fn wire_enums_serialize_as_snake_case_and_round_trip() {
     );
     assert_eq!(
         serde_json::to_string(&observer::CommandBucket::Begin).unwrap(),
-        "\"begin\""
+        r#"{"kind":"begin"}"#
     );
     assert_eq!(
         serde_json::to_string(&observer::CommandBucket::Update(
             observer::RowCountBucket::Many
         ))
         .unwrap(),
-        r#"{"update":"many"}"#
+        r#"{"kind":"update","rows":"many"}"#
     );
 
     let tx_transition = observer::TxStatusTransition {
@@ -699,7 +694,7 @@ fn wire_enums_serialize_as_snake_case_and_round_trip() {
         kind: fault::FaultKind::DeadlockDetected,
     };
     let event_json = serde_json::to_string(&event).unwrap();
-    assert!(event_json.starts_with("{\"fault_injected\":"));
+    assert!(event_json.starts_with(r#"{"type":"fault_injected""#));
     assert!(event_json.contains("\"deadlock_detected\""));
     assert_eq!(
         serde_json::from_str::<trace::TraceEvent>(&event_json).unwrap(),
@@ -714,7 +709,7 @@ fn wire_enums_serialize_as_snake_case_and_round_trip() {
         },
     };
     let div_json = serde_json::to_string(&div).unwrap();
-    assert!(div_json.starts_with("{\"right_extra\":"));
+    assert!(div_json.starts_with(r#"{"kind":"right_extra""#));
     assert!(div_json.contains("\"wakeup_observed\""));
     assert_eq!(
         serde_json::from_str::<trace::EventDivergence>(&div_json).unwrap(),
@@ -723,7 +718,7 @@ fn wire_enums_serialize_as_snake_case_and_round_trip() {
 
     let identical = trace::TraceDiff::Identical { event_count: 3 };
     let identical_json = serde_json::to_string(&identical).unwrap();
-    assert_eq!(identical_json, r#"{"identical":{"event_count":3}}"#);
+    assert_eq!(identical_json, r#"{"status":"identical","event_count":3}"#);
     assert_eq!(
         serde_json::from_str::<trace::TraceDiff>(&identical_json).unwrap(),
         identical

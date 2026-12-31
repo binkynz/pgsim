@@ -136,15 +136,13 @@ fn sweep_generator_expands_baseline_sites() {
         .record_site(w1, fault::SiteKind::CommitBoundary)
         .unwrap();
 
-    let kinds = [
-        fault::FaultKind::SerializationFailure,
-        fault::FaultKind::AmbiguousCommit,
-        fault::FaultKind::DeadlockDetected,
-    ];
+    let kinds = fault::FaultKind::SerializationFailure
+        | fault::FaultKind::AmbiguousCommit
+        | fault::FaultKind::DeadlockDetected;
 
     let strict_rc = fault::SweepGenerator::from_baseline(
         collector.sites(),
-        &kinds,
+        kinds,
         fault::FaultPolicy::strict(),
         fault::IsolationLevel::ReadCommitted,
     );
@@ -154,7 +152,7 @@ fn sweep_generator_expands_baseline_sites() {
 
     let permissive_rc = fault::SweepGenerator::from_baseline(
         collector.sites(),
-        &kinds,
+        kinds,
         fault::FaultPolicy::permissive(),
         fault::IsolationLevel::ReadCommitted,
     );
@@ -228,7 +226,7 @@ fn statement_timeout_and_read_only_transaction_contract() {
 
         let sweep = fault::SweepGenerator::from_baseline(
             &[exec_site.clone(), commit_site.clone(), dml_site.clone()],
-            &[kind],
+            kind.into(),
             fault::FaultPolicy::strict(),
             fault::IsolationLevel::ReadCommitted,
         );
@@ -240,7 +238,7 @@ fn statement_timeout_and_read_only_transaction_contract() {
 
 #[test]
 fn fault_site_serde_is_backward_compatible_and_omits_none_fingerprint() {
-    let legacy_json = r#"{"worker":1,"index":0,"kind":"executable_query"}"#;
+    let legacy_json = r#"{"worker":1,"site_index":0,"kind":"executable_query"}"#;
     let decoded: fault::FaultSite = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(decoded.worker, ids::WorkerId(1));
     assert_eq!(decoded.index, ids::SiteIndex(0));
@@ -305,13 +303,15 @@ fn sweep_filter_and_sampling_strategies_work_deterministically() {
 
     let filtered = fault::SweepGenerator::from_baseline_filtered(
         &sites,
-        &[fault::FaultKind::DeadlockDetected],
+        fault::FaultKind::DeadlockDetected.into(),
         fault::FaultPolicy::strict(),
         fault::IsolationLevel::ReadCommitted,
-        &fault::SweepFilter::new()
-            .with_workers([w1])
-            .with_site_kinds([fault::SiteKind::ExecutableQuery])
-            .with_sql_fingerprints([fp_b]),
+        &fault::SweepFilter::new().with_site(
+            fault::SiteFilter::all()
+                .workers([w1])
+                .site_kinds([fault::SiteKind::ExecutableQuery])
+                .fingerprints([fp_b]),
+        ),
     );
     let indices: Vec<ids::SiteIndex> = filtered
         .scheduled_faults()
@@ -326,14 +326,14 @@ fn sweep_filter_and_sampling_strategies_work_deterministically() {
         .map(|i| fault::FaultSite::new(w1, ids::SiteIndex(i), fault::SiteKind::ExecutableQuery))
         .collect();
     let sample_indices = |limit, strategy| {
+        let max_runs = std::num::NonZeroUsize::new(limit).unwrap();
+
         fault::SweepGenerator::from_baseline_filtered(
             &five_sites,
-            &[fault::FaultKind::DeadlockDetected],
+            fault::FaultKind::DeadlockDetected.into(),
             fault::FaultPolicy::strict(),
             fault::IsolationLevel::ReadCommitted,
-            &fault::SweepFilter::new()
-                .with_max_faults(Some(limit))
-                .with_sampling(strategy),
+            &fault::SweepFilter::new().with_limit(fault::SweepLimit::Sample { max_runs, strategy }),
         )
         .scheduled_faults()
         .iter()
@@ -342,35 +342,24 @@ fn sweep_filter_and_sampling_strategies_work_deterministically() {
     };
 
     assert_eq!(
-        sample_indices(0, fault::SamplingStrategy::Prefix),
-        Vec::<u32>::new()
-    );
-    assert_eq!(
         sample_indices(2, fault::SamplingStrategy::Prefix),
         vec![0, 1]
     );
+    assert_eq!(sample_indices(1, fault::SamplingStrategy::Uniform), vec![0]);
     assert_eq!(
-        sample_indices(0, fault::SamplingStrategy::UniformStride),
-        Vec::<u32>::new()
-    );
-    assert_eq!(
-        sample_indices(1, fault::SamplingStrategy::UniformStride),
-        vec![0]
-    );
-    assert_eq!(
-        sample_indices(2, fault::SamplingStrategy::UniformStride),
+        sample_indices(2, fault::SamplingStrategy::Uniform),
         vec![0, 4]
     );
     assert_eq!(
-        sample_indices(3, fault::SamplingStrategy::UniformStride),
+        sample_indices(3, fault::SamplingStrategy::Uniform),
         vec![0, 2, 4]
     );
     assert_eq!(
-        sample_indices(5, fault::SamplingStrategy::UniformStride),
+        sample_indices(5, fault::SamplingStrategy::Uniform),
         vec![0, 1, 2, 3, 4]
     );
     assert_eq!(
-        sample_indices(9, fault::SamplingStrategy::UniformStride),
+        sample_indices(9, fault::SamplingStrategy::Uniform),
         vec![0, 1, 2, 3, 4]
     );
 }
@@ -388,7 +377,7 @@ fn sweep_generator_honors_per_site_isolation_override() {
     // Server default RC: only rr_site allows 40001 under strict policy.
     let on_rc_server = fault::SweepGenerator::from_baseline(
         &[rc_site.clone(), rr_site.clone(), explicit_rc_site.clone()],
-        &[fault::FaultKind::SerializationFailure],
+        fault::FaultKind::SerializationFailure.into(),
         fault::FaultPolicy::strict(),
         fault::IsolationLevel::ReadCommitted,
     );
@@ -404,7 +393,7 @@ fn sweep_generator_honors_per_site_isolation_override() {
     // Server default Serializable: explicit_rc_site suppresses 40001.
     let on_ser_server = fault::SweepGenerator::from_baseline(
         &[rc_site, rr_site, explicit_rc_site],
-        &[fault::FaultKind::SerializationFailure],
+        fault::FaultKind::SerializationFailure.into(),
         fault::FaultPolicy::strict(),
         fault::IsolationLevel::Serializable,
     );

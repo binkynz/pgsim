@@ -102,6 +102,23 @@ impl<'de> Deserialize<'de> for WaitCycle {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for WaitCycle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("WaitCycle")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let item = generator.subschema_for::<ids::WorkerId>();
+
+        schemars::json_schema!({
+            "type": "array",
+            "items": item,
+            "minItems": 1
+        })
+    }
+}
+
 /// Snapshot of blocking edges observed for a single waiting worker (e.g. from `pg_blocking_pids`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockerObservation {

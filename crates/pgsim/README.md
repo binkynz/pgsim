@@ -6,9 +6,11 @@ Define a multi-worker PostgreSQL workload once with `Scenario`, then run targete
 
 ## API Overview
 
-- **High-level `scenario::Scenario`:** Reuses one worker definition across `run()`, `run_with_rules()`, `sweep()` (with `.auto_shrink()` and `.save_trace()`), `explore()` (auto-enables `LockObservationMode::WaitAndRelationLocks`), `fuzz()`, `shrink()`, and `replay_file()`.
-- **Low-level runners:** `sweep::SweepRunner` (`SweepFilter`, `SamplingStrategy`, `SqlFingerprint` targeting), `shrink::run`, `explore::BoundedExhaustiveRunner` (`DivergencePolicy`, `diverged_branches`), and `fuzz::CoverageGuidedRunner`.
-- **Prelude & re-exports:** `pgsim::prelude::*` exports everyday types (`Scenario`, `CheckResult`, `SimError`, `ScenarioSweepOutcome`, `ScenarioExploreOutcome`, `ScenarioFuzzOutcome`, `ScenarioShrinkOutcome`, `FaultRule`, `RuleFaultInjector`, `SamplingStrategy`, `CheckpointLabel`, `SqlFingerprint`, `Trace`, `ShrinkReport`, `SimBuilder`, `WorkerHandle`, `InvariantStatus`). `pgwire-core` is re-exported as `pgsim::wire`, `pgsim-core` as `pgsim::core`, and curated `pgsim-proxy` config/report/outcome types are re-exported at the crate root.
+- **Typestate `scenario::Scenario`:** `Scenario::connect(url)` returns `Scenario<Empty>`; registering at least one worker via `.worker()`, `.workers(nz!(n), ...)`, or `.worker_at(id, ...)` transitions to `Scenario<Ready>`. Reuse one definition across `.run()`, `.explore()`, `.sweep()`, `.fuzz()`, `.replay(&trace)`, and `.shrink(&trace)`.
+- **One-shot setup & trace I/O:** `.setup_sql(...)` runs once per mode invocation (not cached across separate mode calls on the same `Scenario`); `pgsim::trace_io` provides `load_trace` / `save_trace` (and async variants).
+- **Proof-carrying types:** `FaultSet` (`FaultKind::AmbiguousCommit | FaultKind::Disconnect`), `SweepLimit` (`Exhaustive`, `Sample`), `SiteFilter`, `FuzzFaults` (`Disabled`, `Enabled`), and `nz!(n)` compile-time `NonZeroUsize`.
+- **Single verdict model:** `.check(|ctx| ...)` closures on `ScenarioExplore`, `ScenarioSweep`, `ScenarioFuzz`, and `ScenarioShrink` receive `CheckContext` and return `CheckResult` (`Ok(())` or `Err(CheckError::Violated(_))` via `.fail(...)`, `.ensure_eq(...)`, `.ensure_ne(...)`, `.ensure_at_least(...)`).
+- **Unified outcomes & advanced plumbing:** `ExploreOutcome`, `SweepOutcome`, and `FuzzOutcome` carry optional shrunk results and saved trace paths, with `.assert_passed()` / `.assert_failed()`. `ShrinkOutcome` carries the delta-debugging `ShrinkReport` and optional minimized `Trace`. Low-level runners (`SimBuilder`, `SweepRunner`, `BoundedExhaustiveRunner`, `CoverageGuidedRunner`, `shrink_run`) live under `pgsim::advanced`.
 
 ## Driver & Pooling Notes
 
@@ -20,45 +22,46 @@ Define a multi-worker PostgreSQL workload once with `Scenario`, then run targete
 ```rust,no_run
 use pgsim::prelude::*;
 
-async fn demo(database_url: &str) -> BoxResult<()> {
-    let scenario = Scenario::try_new(database_url)?
-        .seed(Seed(42))
+async fn demo(database_url: &str) -> pgsim::BoxResult<()> {
+    let scenario = Scenario::connect(database_url)?
+        .seed(42u64)
+        .setup_sql("CREATE TABLE IF NOT EXISTS accounts (id int PRIMARY KEY, balance int NOT NULL);")
         .reset_sql("TRUNCATE accounts;")
-        .workers(2, |worker| async move {
+        .workers(nz!(2), |worker| async move {
             let client = worker.connect().await?;
             worker.checkpoint("before_transfer").await?;
             client.simple_query("SELECT 1").await?;
-            Ok::<(), pgsim::error::SimError>(())
+            Ok(())
         });
 
     let _outcome = scenario
-        .run_with_rules(vec![
-            FaultRule::new(FaultKind::DeadlockDetected).with_worker(WorkerId(1)),
-        ])
+        .run()
+        .faults([FaultRule::new(FaultKind::DeadlockDetected).with_worker(1u32)])
         .await?;
 
-    let _explored = scenario
+    let explored = scenario
         .explore()
-        .max_runs(16)
+        .max_dpor_runs(nz!(16))
         .check(|ctx| async move {
             let total: i64 = ctx
                 .query_scalar("SELECT coalesce(sum(balance), 0)::bigint FROM accounts")
                 .await?;
-            if total == 0 {
-                ctx.pass()
-            } else {
-                ctx.fail(format!("unexpected total balance: {total}"))
-            }
+            ctx.ensure_eq(total, 0, "total balance")
         })
         .await?;
+    explored.assert_passed();
 
-    let _sweep = scenario
+    let sweep = scenario
         .sweep()
-        .faults([FaultKind::AmbiguousCommit, FaultKind::DeadlockDetected])
+        .faults(FaultKind::AmbiguousCommit | FaultKind::DeadlockDetected)
+        .target(SiteFilter::all().workers([1u32]))
+        .limit(SweepLimit::uniform(nz!(8)))
         .auto_shrink()
         .save_trace("failing.trace")
-        .check(|_ctx| async { InvariantStatus::ok() })
+        .check(|_ctx| async { Ok(()) })
         .await?;
+    sweep.assert_passed();
+
     Ok(())
 }
 ```

@@ -1,27 +1,24 @@
 //! Curated prelude re-exporting everyday `pgsim` types for simulation tests.
 
 pub use pgsim_core::{
+    choice::ChoiceBounds,
     fault::{
-        FaultKind, FaultPolicy, FaultRule, IsolationLevel, RuleFaultInjector, SamplingStrategy,
-        SiteKind, SweepFilter, TxControlFilter,
+        FaultKind, FaultPolicy, FaultRule, FaultSet, IsolationLevel, SiteFilter, SiteKind,
+        SweepLimit,
     },
     ids::{Seed, WorkerId},
-    shrink::ShrinkReport,
-    trace::{CheckpointLabel, SqlFingerprint, Trace},
+    policy::{coverage::FuzzFaults, pct::PctOptions},
+    trace::Trace,
 };
-pub use pgsim_proxy::config::{LockObservationMode, UpstreamEndpoint};
 
 pub use crate::{
-    check::{CheckContext, CheckResult, IntoInvariant, WorkerErrorHandling},
-    config::SimConfig,
-    error::{BoxError, BoxResult, SimError},
-    explore::{BoundedExhaustiveOutcome, DivergencePolicy},
-    fuzz::CoverageGuidedOutcome,
-    scenario::{
-        Scenario, ScenarioExploreOutcome, ScenarioFuzzOutcome, ScenarioShrinkOutcome,
-        ScenarioSweepOutcome,
-    },
-    sim::{SimBuilder, SimOutcome, WorkerResult},
-    sweep::{InvariantStatus, SweepOutcome},
+    check::{CheckContext, CheckError, CheckResult, WorkerErrors},
+    error::SimError,
+    explore::{ExploreDivergence, ExploreOutcome},
+    fuzz::FuzzOutcome,
+    nz,
+    scenario::{ReplayDivergence, Scenario},
+    shrink::ShrinkOutcome,
+    sweep::SweepOutcome,
     worker::WorkerHandle,
 };

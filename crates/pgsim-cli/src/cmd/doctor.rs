@@ -13,12 +13,9 @@ use crate::{error, output};
 /// Arguments for `pgsim doctor`.
 #[derive(Debug, Args)]
 pub(crate) struct DoctorCmd {
-    /// Upstream PostgreSQL connection URL.
-    #[arg(long)]
+    /// Upstream PostgreSQL connection URL (falls back to `DATABASE_URL`).
+    #[arg(long, env = "DATABASE_URL")]
     pub(crate) upstream: proxy_config::UpstreamEndpoint,
-    /// Accepted for compatibility; output is always structured JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
 }
 
 impl DoctorCmd {
@@ -27,7 +24,6 @@ impl DoctorCmd {
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        let _ = self.json;
         let started = Instant::now();
         let control = pg_control::ControlPg::connect(&self.upstream).await?;
         let report = control.doctor().await?;

@@ -14,7 +14,7 @@ use crate::{args, error, server};
 /// Arguments for `pgsim proxy`.
 #[derive(Debug, Args)]
 pub(crate) struct ProxyCmd {
-    /// Shared listener, upstream, fault policy, trace output, and JSON flags.
+    /// Shared listener, upstream, fault policy, and trace output flags.
     #[command(flatten)]
     pub(crate) server: args::ServerListenArgs,
     /// Shared PCT scheduling parameters (`--seed`, `--max-preemptions`, `--yield-budget`).
@@ -28,7 +28,6 @@ pub(crate) struct ProxyCmd {
 impl ProxyCmd {
     /// Executes the proxy and Control RPC server until `SIGINT`/`SIGTERM` or RPC `Shutdown`.
     pub(crate) async fn run(self) -> Result<ExitCode, error::CliError> {
-        let _ = self.server.json;
         let pct_args = self.pct.resolve();
         let sched_policy = pct::Pct::new(pct_args.config);
         let fault_policy = self.server.fault_policy.to_fault_policy();

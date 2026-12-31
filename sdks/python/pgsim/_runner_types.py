@@ -6,29 +6,27 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, TypeAlias
+from typing import Any, Final
 
 from .types import (
     ChoiceDomain,
     ExploreDivergence,
     FaultKind,
     IsolationLevel,
-    SamplingStrategy,
     SiteKind,
     SqlFingerprint,
     WorkerId,
     _validate_non_bool_int_range,
 )
 
-SweepSampling: TypeAlias = SamplingStrategy
-
-_VALID_EXPLORE_STATUSES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
-_VALID_SWEEP_STATUSES: Final[frozenset[str]] = frozenset(
+_VALID_EXPLORE_OUTCOMES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
+_VALID_SWEEP_OUTCOMES: Final[frozenset[str]] = frozenset(
     {"all_passed", "baseline_failed", "failure_found"}
 )
-_VALID_FUZZ_STATUSES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
+_VALID_FUZZ_OUTCOMES: Final[frozenset[str]] = frozenset({"all_passed", "failure_found"})
 _VALID_SHRINK_OUTCOMES: Final[frozenset[str]] = frozenset({"reproduced", "not_reproduced"})
 _CANONICAL_UINT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
+_MAX_U32: Final[int] = 0xFFFF_FFFF
 
 __all__ = [
     "ChoiceDecision",
@@ -40,8 +38,8 @@ __all__ = [
     "PreemptionPoint",
     "ScheduledFault",
     "ShrinkResult",
+    "ShrunkSummary",
     "SweepResult",
-    "SweepSampling",
     "TriggeredFault",
 ]
 
@@ -119,18 +117,18 @@ class ChoiceDecision:
 
     index: int
     worker: int
-    domain: int
+    domain_len: int
     value: int
 
     def __post_init__(self) -> None:
         _validate_non_bool_int_range(self.index, "index", minimum=0)
         wid = WorkerId.coerce(self.worker)
         object.__setattr__(self, "worker", wid.value)
-        dom = ChoiceDomain.coerce(self.domain)
-        object.__setattr__(self, "domain", dom.length)
+        dom = ChoiceDomain.coerce(self.domain_len)
+        object.__setattr__(self, "domain_len", dom.length)
         _validate_non_bool_int_range(self.value, "value", minimum=0)
         if self.value >= dom.length:
-            raise ValueError(f"value must be < domain ({dom.length}), got {self.value}")
+            raise ValueError(f"value must be < domain_len ({dom.length}), got {self.value}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +175,9 @@ class EvolutionInput:
 
     def __post_init__(self) -> None:
         _validate_non_bool_int_range(self.seed, "seed", minimum=0)
-        max_pre = WorkerId.coerce(self.max_preemptions)
-        object.__setattr__(self, "max_preemptions", max_pre.value)
+        _validate_non_bool_int_range(
+            self.max_preemptions, "max_preemptions", minimum=0, maximum=_MAX_U32
+        )
         _validate_non_bool_int_range(self.yield_budget, "yield_budget", minimum=1)
         if not isinstance(self.faults, tuple) or not all(
             isinstance(item, ScheduledFault) for item in self.faults
@@ -202,12 +201,42 @@ class EvolutionInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ShrunkSummary:
+    """Minimized failure summary attached when ``--auto-shrink`` runs on a failure."""
+
+    outcome: str
+    initial_size: int
+    evaluations: int
+    final_size: int | None = None
+    workers: tuple[int, ...] = ()
+    faults: tuple[ScheduledFault, ...] = ()
+    preemptions: tuple[PreemptionPoint, ...] = ()
+    choices: tuple[ChoiceDecision, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.outcome not in _VALID_SHRINK_OUTCOMES:
+            raise ValueError(f"invalid ShrunkSummary.outcome {self.outcome!r}")
+        _validate_non_bool_int_range(self.initial_size, "initial_size", minimum=0)
+        _validate_non_bool_int_range(self.evaluations, "evaluations", minimum=0)
+        if self.outcome == "reproduced":
+            if self.final_size is None:
+                raise ValueError("ShrunkSummary.final_size is required when outcome='reproduced'")
+            _validate_non_bool_int_range(self.final_size, "final_size", minimum=0)
+        elif self.final_size is not None:
+            raise ValueError("ShrunkSummary.final_size must be None when outcome='not_reproduced'")
+
+    @property
+    def reproduced(self) -> bool:
+        """Return ``True`` when auto-shrinking reproduced the failure."""
+        return self.outcome == "reproduced"
+
+
+@dataclass(frozen=True, slots=True)
 class ExploreResult:
-    """Typed result parsed from ``pgsim explore --json``."""
+    """Typed result parsed from ``pgsim explore``."""
 
     ok: bool
     outcome: str
-    status: str
     duration_ms: int
     runs_executed: int
     pruned_branches: int | None
@@ -226,22 +255,15 @@ class ExploreResult:
     returncode: int
     stderr: str
     raw: Mapping[str, Any]
+    shrunk: ShrunkSummary | None = None
 
     def __post_init__(self) -> None:
-        if self.status not in _VALID_EXPLORE_STATUSES:
-            raise ValueError(f"invalid ExploreResult.status {self.status!r}")
-        if self.outcome != self.status:
-            raise ValueError(
-                f"ExploreResult.outcome {self.outcome!r} contradicts status {self.status!r}"
-            )
+        if self.outcome not in _VALID_EXPLORE_OUTCOMES:
+            raise ValueError(f"invalid ExploreResult.outcome {self.outcome!r}")
         _validate_ok_flag(
             ok=self.ok,
             returncode=self.returncode,
-            expected=(
-                self.returncode == 0
-                and self.outcome == "all_passed"
-                and self.status == "all_passed"
-            ),
+            expected=(self.returncode == 0 and self.outcome == "all_passed"),
             context="ExploreResult",
         )
         object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))
@@ -249,11 +271,10 @@ class ExploreResult:
 
 @dataclass(frozen=True, slots=True)
 class SweepResult:
-    """Typed result parsed from ``pgsim sweep --json``."""
+    """Typed result parsed from ``pgsim sweep``."""
 
     ok: bool
     outcome: str
-    status: str
     duration_ms: int
     faults_tested: int
     reason: str | None
@@ -271,22 +292,15 @@ class SweepResult:
     returncode: int
     stderr: str
     raw: Mapping[str, Any]
+    shrunk: ShrunkSummary | None = None
 
     def __post_init__(self) -> None:
-        if self.status not in _VALID_SWEEP_STATUSES:
-            raise ValueError(f"invalid SweepResult.status {self.status!r}")
-        if self.outcome != self.status:
-            raise ValueError(
-                f"SweepResult.outcome {self.outcome!r} contradicts status {self.status!r}"
-            )
+        if self.outcome not in _VALID_SWEEP_OUTCOMES:
+            raise ValueError(f"invalid SweepResult.outcome {self.outcome!r}")
         _validate_ok_flag(
             ok=self.ok,
             returncode=self.returncode,
-            expected=(
-                self.returncode == 0
-                and self.outcome == "all_passed"
-                and self.status == "all_passed"
-            ),
+            expected=(self.returncode == 0 and self.outcome == "all_passed"),
             context="SweepResult",
         )
         object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))
@@ -294,16 +308,15 @@ class SweepResult:
 
 @dataclass(frozen=True, slots=True)
 class FuzzResult:
-    """Typed result parsed from ``pgsim fuzz --json``."""
+    """Typed result parsed from ``pgsim fuzz``."""
 
     ok: bool
     outcome: str
-    status: str
     duration_ms: int
     runs_executed: int
     runs_attempted: int
     corpus_size: int | None
-    total_features: int
+    coverage_features: int
     run_index: int | None
     reason: str | None
     input: EvolutionInput | None
@@ -319,22 +332,15 @@ class FuzzResult:
     returncode: int
     stderr: str
     raw: Mapping[str, Any]
+    shrunk: ShrunkSummary | None = None
 
     def __post_init__(self) -> None:
-        if self.status not in _VALID_FUZZ_STATUSES:
-            raise ValueError(f"invalid FuzzResult.status {self.status!r}")
-        if self.outcome != self.status:
-            raise ValueError(
-                f"FuzzResult.outcome {self.outcome!r} contradicts status {self.status!r}"
-            )
+        if self.outcome not in _VALID_FUZZ_OUTCOMES:
+            raise ValueError(f"invalid FuzzResult.outcome {self.outcome!r}")
         _validate_ok_flag(
             ok=self.ok,
             returncode=self.returncode,
-            expected=(
-                self.returncode == 0
-                and self.outcome == "all_passed"
-                and self.status == "all_passed"
-            ),
+            expected=(self.returncode == 0 and self.outcome == "all_passed"),
             context="FuzzResult",
         )
         object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))
@@ -342,14 +348,13 @@ class FuzzResult:
 
 @dataclass(frozen=True, slots=True)
 class ShrinkResult:
-    """Typed result parsed from ``pgsim shrink --json``."""
+    """Typed result parsed from ``pgsim shrink``."""
 
     ok: bool
     outcome: str
-    reproduced: bool
     duration_ms: int
     initial_size: int
-    final_size: int
+    final_size: int | None
     evaluations: int
     workers: tuple[int, ...]
     faults: tuple[ScheduledFault, ...]
@@ -360,25 +365,27 @@ class ShrinkResult:
     returncode: int
     stderr: str
     raw: Mapping[str, Any]
-    harness_stdout_tail: str | None = None
-    harness_stderr_tail: str | None = None
-    harness_exit_code: int | None = None
 
     def __post_init__(self) -> None:
         if self.outcome not in _VALID_SHRINK_OUTCOMES:
             raise ValueError(f"invalid ShrinkResult.outcome {self.outcome!r}")
-        if not isinstance(self.reproduced, bool):
-            raise ValueError(f"ShrinkResult.reproduced must be a bool, got {self.reproduced!r}")
-        if (self.outcome == "reproduced") != self.reproduced:
-            raise ValueError(
-                f"ShrinkResult.outcome {self.outcome!r} contradicts reproduced={self.reproduced}"
-            )
+        _validate_non_bool_int_range(self.initial_size, "initial_size", minimum=0)
+        _validate_non_bool_int_range(self.evaluations, "evaluations", minimum=0)
+        if self.outcome == "reproduced":
+            if self.final_size is None:
+                raise ValueError("ShrinkResult.final_size is required when outcome='reproduced'")
+            _validate_non_bool_int_range(self.final_size, "final_size", minimum=0)
+        elif self.final_size is not None:
+            raise ValueError("ShrinkResult.final_size must be None when outcome='not_reproduced'")
         _validate_ok_flag(
             ok=self.ok,
             returncode=self.returncode,
-            expected=(
-                self.returncode == 0 and self.outcome == "reproduced" and self.reproduced
-            ),
+            expected=(self.returncode == 0 and self.outcome == "reproduced"),
             context="ShrinkResult",
         )
         object.__setattr__(self, "raw", _freeze_raw_mapping(self.raw))
+
+    @property
+    def reproduced(self) -> bool:
+        """Return ``True`` when the trace reproduced (derived from ``outcome``)."""
+        return self.outcome == "reproduced"

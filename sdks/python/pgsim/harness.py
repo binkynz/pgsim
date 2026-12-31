@@ -102,7 +102,7 @@ class _BaseHarness:
 
     def _select_active(
         self,
-        handlers: Mapping[int, _HandlerT],
+        handlers: Mapping[WorkerId | int, _HandlerT],
     ) -> list[tuple[WorkerId, _HandlerT]]:
         active: list[tuple[WorkerId, _HandlerT]] = []
         seen: set[WorkerId] = set()
@@ -170,7 +170,10 @@ class Harness(_BaseHarness):
         """Pre-register and run auto-numbered (1-based) worker callbacks concurrently."""
         return self.run_workers({idx: fn for idx, fn in enumerate(handlers, start=1)})
 
-    def run_workers(self, handlers: Mapping[int, Callable[[Worker], T]]) -> dict[int, T]:
+    def run_workers(
+        self,
+        handlers: Mapping[WorkerId | int, Callable[[Worker], T]],
+    ) -> dict[int, T]:
         """Pre-register all active workers and run their callbacks concurrently in threads.
 
         Workers excluded by ``PGSIM_WORKERS`` are skipped. Every active worker is registered
@@ -273,7 +276,7 @@ class AsyncHarness(_BaseHarness):
 
     async def run_workers(
         self,
-        handlers: Mapping[int, Callable[[AsyncWorker], Awaitable[T]]],
+        handlers: Mapping[WorkerId | int, Callable[[AsyncWorker], Awaitable[T]]],
     ) -> dict[int, T]:
         """Pre-register all active async workers and run callbacks via ``asyncio.gather``."""
         active = self._select_active(handlers)

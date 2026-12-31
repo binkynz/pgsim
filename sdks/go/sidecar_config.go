@@ -284,7 +284,7 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 	switch m := mode.(type) {
 	case *replayModeConfig:
 		args = []string{
-			"replay", m.tracePath, "--json",
+			"replay", m.tracePath,
 			"--listen", listen,
 			"--rpc-listen", rpcListen,
 			"--upstream", common.upstream.String(),
@@ -294,7 +294,7 @@ func buildSidecarArgs(common commonSidecarConfig, mode sidecarMode) []string {
 		}
 	case *proxyModeConfig:
 		args = []string{
-			"proxy", "--json",
+			"proxy",
 			"--listen", listen,
 			"--rpc-listen", rpcListen,
 			"--upstream", common.upstream.String(),

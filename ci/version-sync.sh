@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies lockstep version consistency across Cargo workspace, SDKs, and examples/rust.
+# Verifies lockstep version consistency across Cargo workspace, SDKs, and verification crates.
 # Optionally accepts an expected version or tag (e.g. "0.1.0-dev" or "v0.1.0-dev").
 set -euo pipefail
 
@@ -114,12 +114,6 @@ found.append((
         "SDKVersion",
     ),
 ))
-
-ex_rust = read_toml("examples/rust/Cargo.toml")
-ex_ver = ex_rust.get("package", {}).get("version")
-if not isinstance(ex_ver, str) or not ex_ver:
-    fail("examples/rust/Cargo.toml missing [package].version")
-found.append(("examples/rust/Cargo.toml [package].version", ex_ver))
 
 for verify_path in (
     "verification/kani/Cargo.toml",

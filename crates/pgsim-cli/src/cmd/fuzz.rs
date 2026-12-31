@@ -24,7 +24,7 @@ pub(crate) struct FuzzCmd {
     #[arg(long, default_value_t = policy::coverage::DEFAULT_INITIAL_SEEDS)]
     pub(crate) initial_seeds: usize,
     /// Maximum number of scheduled faults injected in a single mutated run.
-    #[arg(long, default_value_t = policy::coverage::DEFAULT_MAX_FAULTS_PER_RUN)]
+    #[arg(long, default_value_t = policy::coverage::DEFAULT_MAX_FAULTS_PER_RUN.get())]
     pub(crate) max_faults: usize,
     /// Repeatable fault classes eligible for mutation (defaults to all built-in fault kinds).
     #[arg(long = "fault-kind", value_enum)]
@@ -38,7 +38,10 @@ pub(crate) struct FuzzCmd {
     /// Upper bound on mutated consecutive-step yield budgets (must be >= 1).
     #[arg(long, default_value_t = ids::YieldBudget::DEFAULT)]
     pub(crate) yield_budget: ids::YieldBudget,
-    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--json`, `--`).
+    /// Automatically run 4-stage `ddmin` shrinking when a failure is found.
+    #[arg(long)]
+    pub(crate) auto_shrink: bool,
+    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
 }
@@ -50,15 +53,19 @@ impl FuzzCmd {
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        let _ = self.harness.json;
         let started = Instant::now();
         let (command, upstream_ep, reset_sql, trace_out) = self.harness.parse_command()?;
         let upstream = upstream_ep.clone();
         let fault_policy = self.fault_policy.to_fault_policy();
         let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
+        let fuzz_faults = match NonZeroUsize::new(self.max_faults) {
+            Some(max_per_run) => {
+                policy::coverage::FuzzFaults::up_to_per_run(max_per_run, fault_kinds)
+            }
+            None => policy::coverage::FuzzFaults::Disabled,
+        };
         let fault_cfg = policy::coverage::FaultMutationConfig::new()
-            .with_max_faults_per_run(self.max_faults)
-            .with_fault_kinds(fault_kinds)
+            .with_faults(fuzz_faults)
             .with_fault_policy(fault_policy);
         let schedule_cfg = policy::coverage::ScheduleMutationConfig::new()
             .with_max_preemption_bound(ids::PreemptionBound(self.max_preemptions))
@@ -88,65 +95,92 @@ impl FuzzCmd {
         let runs_attempted = session.runs_started();
         let fuzz_outcome = session.finish(result)?;
         let harness_diag = session.take_failure_diagnostics();
+        let shrunk = if self.auto_shrink {
+            match &fuzz_outcome {
+                fuzz::FuzzOutcome::FailureFound { input, outcome, .. } => {
+                    let recorded = &outcome.broker.trace;
+                    let _initial_path =
+                        trace_io::write_optional_atomic(trace_out.as_deref(), recorded)?;
+                    let summary = super::shrink::run_auto_shrink(
+                        &session,
+                        recorded,
+                        input.yield_budget,
+                        fault_policy,
+                        trace_out.as_deref(),
+                    )
+                    .await?;
+                    Some(summary)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         let elapsed = started.elapsed();
-        let (payload, exit_code) = match &fuzz_outcome {
-            fuzz::CoverageGuidedOutcome::AllPassed {
+        let write_initial = shrunk.is_none();
+
+        match &fuzz_outcome {
+            fuzz::FuzzOutcome::AllPassed {
                 runs_executed,
                 corpus_size,
-                total_features,
+                coverage_features,
                 ..
-            } => (
-                output::FuzzOutputJson::AllPassed {
+            } => {
+                let data = output::FuzzAllPassedData {
                     runs_executed: *runs_executed,
                     runs_attempted,
                     corpus_size: *corpus_size,
-                    total_features: *total_features,
+                    coverage_features: *coverage_features,
                     observed_site_count: 0,
                     faults_fired: Vec::new(),
                     deadlocks: Vec::new(),
                     choices: Vec::new(),
-                },
-                ExitCode::SUCCESS,
-            ),
-            fuzz::CoverageGuidedOutcome::FailureFound {
+                };
+                let envelope = output::CommandEnvelope::new("fuzz", "all_passed", elapsed, data);
+
+                formatting.write(&envelope)?;
+
+                Ok(ExitCode::SUCCESS)
+            }
+            fuzz::FuzzOutcome::FailureFound {
                 run_index,
                 input,
                 outcome,
                 reason,
-                total_features,
+                coverage_features,
+                ..
             } => {
-                let saved_trace = output::SavedTraceJson::from_optional(
-                    trace_io::write_optional_atomic(trace_out.as_deref(), &outcome.broker.trace)?,
-                    &upstream,
-                );
+                let written = if write_initial {
+                    trace_io::write_optional_atomic(trace_out.as_deref(), &outcome.broker.trace)?
+                } else {
+                    trace_out.as_ref().map(|p| p.display().to_string())
+                };
+                let saved = output::SavedTraceJson::from_optional(written, &upstream);
+                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let data = output::FuzzFailureFoundData {
+                    runs_executed: run_index.saturating_add(1),
+                    runs_attempted,
+                    coverage_features: *coverage_features,
+                    run_index: *run_index,
+                    reason: reason.clone(),
+                    input: Box::new(input.clone()),
+                    observed_site_count: outcome.broker.observed_sites.len(),
+                    faults_fired: outcome.broker.faults_fired.clone(),
+                    deadlocks: outcome.broker.deadlocks.clone(),
+                    choices: outcome.broker.choices.clone(),
+                    harness: harness_diag,
+                    trace_out,
+                    next_commands,
+                    shrunk,
+                };
+                let envelope = output::CommandEnvelope::new("fuzz", "failure_found", elapsed, data);
 
-                (
-                    output::FuzzOutputJson::FailureFound {
-                        runs_executed: run_index.saturating_add(1),
-                        runs_attempted,
-                        total_features: *total_features,
-                        run_index: *run_index,
-                        reason: reason.clone(),
-                        input: Box::new(input.clone()),
-                        observed_site_count: outcome.broker.observed_sites.len(),
-                        faults_fired: outcome.broker.faults_fired.clone(),
-                        deadlocks: outcome.broker.deadlocks.clone(),
-                        choices: outcome.broker.choices.clone(),
-                        harness: harness_diag,
-                        saved_trace,
-                    },
-                    ExitCode::from(error::EXIT_DOMAIN_FAILURE),
-                )
+                formatting.write(&envelope)?;
+
+                Ok(ExitCode::from(error::EXIT_DOMAIN_FAILURE))
             }
-            _ => return Err(error::CliError::UnexpectedOutcome { command: "fuzz" }),
-        };
-
-        let envelope =
-            output::CommandEnvelope::new("fuzz", payload.status_label(), elapsed, payload);
-
-        formatting.write(&envelope)?;
-
-        Ok(exit_code)
+            _ => Err(error::CliError::UnexpectedOutcome { command: "fuzz" }),
+        }
     }
 }

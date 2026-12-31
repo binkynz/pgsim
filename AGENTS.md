@@ -46,7 +46,7 @@ Blank line between logical steps inside a function: after a guard clause, betwee
 ## Types & Errors
 
 - No `unsafe` (`unsafe_code = "forbid"`).
-- No `unwrap`, `expect`, or `panic!` outside tests (`clippy.toml` allows them in test modules).
+- No `unwrap`, `expect`, or `panic!` outside tests (`clippy.toml` allows them in test modules). Compile-time `const`-context `panic!` inside proof-carrying constants (e.g., `FaultSet::ALL`) and `nz!` is permitted because it can never execute at runtime.
 - No bare `bool` fields or parameters in public APIs; use two-variant enums.
 - Wrap IDs, seeds, and indices in newtypes (`Seed`, `WorkerId`, `StepIndex`).
 - Mark public enums and config structs `#[non_exhaustive]`.
@@ -86,8 +86,8 @@ sdks/
   python/         zero-dep Python 3.10+ SDK (sync + asyncio)
   typescript/     zero-dep TypeScript ESM SDK
   go/             zero-dep Go 1.22+ SDK
-spec/             JSON Schemas and conformance vectors for RPC, trace, CLI, env, URLs
-examples/         canonical concurrency & fault-recovery scenarios (Rust/Py/TS/Go)
+spec/             JSON Schemas (schemars `schema` feature; `PGSIM_UPDATE_SCHEMAS=1`), constants, protocol.md, and vectors
+examples/         standalone Rust showcase crate (rust/, `pgsim-examples`) and canonical polyglot scenarios (python/, typescript/, go/)
 ci/               dag.sh, literals.sh, version-sync.sh
 verification/
   kani/           Kani bounded model-checking harnesses (`pgsim-kani`)

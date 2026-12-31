@@ -14,9 +14,6 @@ pub(crate) struct DiffCmd {
     pub(crate) left_path: PathBuf,
     /// Path to the right (comparison) `.trace` v1 JSON file.
     pub(crate) right_path: PathBuf,
-    /// Accepted for compatibility; output is always structured JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
 }
 
 impl DiffCmd {
@@ -26,7 +23,6 @@ impl DiffCmd {
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        let _ = self.json;
         let started = Instant::now();
         let left_raw = trace_io::read(&self.left_path)?;
         let right_raw = trace_io::read(&self.right_path)?;

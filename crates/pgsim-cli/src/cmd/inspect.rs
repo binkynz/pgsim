@@ -12,9 +12,6 @@ use crate::{error, output, trace_io};
 pub(crate) struct InspectCmd {
     /// Path to the `.trace` v1 JSON file to inspect.
     pub(crate) trace_path: PathBuf,
-    /// Accepted for compatibility; output is always structured JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
 }
 
 impl InspectCmd {
@@ -23,16 +20,10 @@ impl InspectCmd {
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        let _ = self.json;
         let started = Instant::now();
         let raw = trace_io::read(&self.trace_path)?;
         let recorded = trace::Trace::from_json(&raw)?;
-        let envelope = output::CommandEnvelope::new(
-            "inspect",
-            "ok",
-            started.elapsed(),
-            output::InspectOutputJson::from_trace(&recorded),
-        );
+        let envelope = output::CommandEnvelope::new("inspect", "ok", started.elapsed(), recorded);
 
         formatting.write(&envelope)?;
 

@@ -71,7 +71,8 @@ pub enum TraceEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TraceEventWire {
     Step {
         step: ids::StepIndex,
@@ -210,6 +211,17 @@ impl TryFrom<TraceEventWire> for TraceEvent {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TraceEvent {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TraceEvent")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        TraceEventWire::json_schema(generator)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +235,8 @@ mod tests {
         };
         let encoded = serde_json::to_value(&event).unwrap();
 
-        assert!(encoded["step"].get("meta").is_none());
+        assert_eq!(encoded["type"], "step");
+        assert!(encoded.get("meta").is_none());
         let decoded = serde_json::from_value::<TraceEvent>(encoded).unwrap();
         assert_eq!(
             decoded,

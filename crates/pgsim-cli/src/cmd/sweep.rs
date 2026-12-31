@@ -1,7 +1,7 @@
 //! `pgsim sweep` subcommand running baseline + exhaustive single-fault sweeps via an external
 //! harness command.
 
-use std::{path::Path, process::ExitCode, time::Instant};
+use std::{num::NonZeroUsize, path::Path, process::ExitCode, time::Instant};
 
 use clap::Args;
 use pgsim::{
@@ -42,7 +42,10 @@ pub(crate) struct SweepCmd {
     /// Include pure transaction-control executable queries (e.g., `BEGIN`, `COMMIT`) in the sweep.
     #[arg(long)]
     pub(crate) include_tx_control: bool,
-    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--json`, `--`).
+    /// Automatically run 4-stage `ddmin` shrinking when a failure is found.
+    #[arg(long)]
+    pub(crate) auto_shrink: bool,
+    /// Shared external harness flags (`--upstream`, `--reset-sql`, `--trace-out`, `--`).
     #[command(flatten)]
     pub(crate) harness: args::ExternalHarnessArgs,
 }
@@ -53,160 +56,251 @@ impl SweepCmd {
         self,
         formatting: output::JsonFormatting,
     ) -> Result<ExitCode, error::CliError> {
-        let _ = self.harness.json;
         let started = Instant::now();
         let (command, upstream_ep, reset_sql, trace_out) = self.harness.parse_command()?;
         let upstream = upstream_ep.clone();
         let pct_args = self.pct.resolve();
         let fault_policy = self.fault_policy.to_fault_policy();
         let fault_kinds = args::FaultKindArg::resolve_all(self.fault_kinds);
-        let mut filter = fault::SweepFilter::new()
-            .with_workers(self.workers.into_iter().map(|w| w.0))
-            .with_site_kinds(
+        let mut site = fault::SiteFilter::all()
+            .workers(self.workers.into_iter().map(|w| w.0))
+            .site_kinds(
                 self.site_kinds
                     .into_iter()
                     .map(args::SiteKindArg::to_site_kind),
             )
-            .with_sql_fingerprints(self.fingerprints)
-            .with_max_faults(self.max_faults)
-            .with_sampling(self.sampling.to_sampling_strategy());
+            .fingerprints(self.fingerprints);
         if self.include_tx_control {
-            filter = filter.include_tx_control();
+            site = site.include_tx_control();
         }
         let ext_harness =
             harness::ExternalHarness::new(command, upstream_ep).with_reset_sql(reset_sql);
         let session = harness::HarnessSession::new(ext_harness);
-        let runner = sweep::SweepRunner::new(fault_kinds, fault_policy).with_filter(filter);
 
-        let result = runner
-            .run_async(
-                |maybe_plan| {
-                    let run_index = session.next_run_index();
-                    let phase = if maybe_plan.is_none() {
-                        harness::HarnessPhase::Baseline
-                    } else {
-                        harness::HarnessPhase::Fault
-                    };
-                    let fault_plan = maybe_plan
-                        .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), fault_policy));
-                    let spec = harness::HarnessRunSpec {
-                        meta: harness::HarnessRunMeta {
-                            run_index,
-                            phase,
-                            workers: None,
-                        },
-                        seed: pct_args.seed,
-                        mode: policy::ExplorationMode::ExhaustiveFaults,
-                        policy: pct::Pct::new(pct_args.config),
-                        fault_injector: fault_plan,
-                        choice_oracle: None,
-                        lock_observation: proxy_config::LockObservationMode::WaitOnly,
-                    };
-                    let session = &session;
-
-                    async move { session.run_spec(spec).await }
+        let result = if self.max_faults == Some(0) {
+            Self::run_baseline_only(&session, &pct_args, fault_policy).await
+        } else {
+            let limit = match self.max_faults.and_then(NonZeroUsize::new) {
+                Some(max_runs) => fault::SweepLimit::Sample {
+                    max_runs,
+                    strategy: self.sampling.to_sampling_strategy(),
                 },
-                |_outcome| {
-                    let status = session.evaluate_last_child();
+                None => fault::SweepLimit::Exhaustive,
+            };
+            let filter = fault::SweepFilter::new().with_site(site).with_limit(limit);
+            let runner = sweep::SweepRunner::new(fault_kinds, fault_policy).with_filter(filter);
 
-                    async move { status }
-                },
-            )
-            .await;
+            runner
+                .run_async(
+                    |maybe_plan| {
+                        let run_index = session.next_run_index();
+                        let phase = if maybe_plan.is_none() {
+                            harness::HarnessPhase::Baseline
+                        } else {
+                            harness::HarnessPhase::Fault
+                        };
+                        let fault_plan = maybe_plan
+                            .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), fault_policy));
+                        let spec = Self::run_spec(run_index, phase, &pct_args, fault_plan);
+                        let session = &session;
+
+                        async move { session.run_spec(spec).await }
+                    },
+                    |_outcome| {
+                        let status = session.evaluate_last_child();
+
+                        async move { status }
+                    },
+                )
+                .await
+        };
 
         let sweep_outcome = session.finish(result)?;
         let failure_diag = session.take_failure_diagnostics();
+        let shrunk = if self.auto_shrink {
+            let failing_trace = match &sweep_outcome {
+                sweep::SweepOutcome::BaselineFailed { outcome, .. }
+                | sweep::SweepOutcome::FailureFound { outcome, .. } => Some(&outcome.broker.trace),
+                _ => None,
+            };
+
+            match failing_trace {
+                Some(recorded) => {
+                    let _initial_path =
+                        trace_io::write_optional_atomic(trace_out.as_deref(), recorded)?;
+                    let summary = super::shrink::run_auto_shrink(
+                        &session,
+                        recorded,
+                        pct_args.config.yield_budget,
+                        fault_policy,
+                        trace_out.as_deref(),
+                    )
+                    .await?;
+                    Some(summary)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         Self::finish_outcome(
             formatting,
             started.elapsed(),
-            trace_out.as_deref(),
-            &upstream,
+            (trace_out.as_deref(), &upstream),
             &sweep_outcome,
             failure_diag,
+            shrunk,
         )
+    }
+
+    async fn run_baseline_only(
+        session: &harness::HarnessSession,
+        pct_args: &args::ResolvedPctArgs,
+        fault_policy: fault::FaultPolicy,
+    ) -> Result<sweep::SweepOutcome, error::CliError> {
+        let run_index = session.next_run_index();
+        let fault_plan = fault::FaultPlan::new(Vec::new(), fault_policy);
+        let spec = Self::run_spec(
+            run_index,
+            harness::HarnessPhase::Baseline,
+            pct_args,
+            fault_plan,
+        );
+        let baseline = session.run_spec(spec).await?;
+
+        if let sweep::InvariantStatus::Violated(reason) = session.evaluate_last_child() {
+            return Ok(sweep::SweepOutcome::BaselineFailed {
+                outcome: Box::new(baseline),
+                reason,
+                shrunk: None,
+                trace_path: None,
+            });
+        }
+
+        Ok(sweep::SweepOutcome::AllPassed {
+            baseline: Box::new(baseline),
+            faults_tested: 0,
+        })
+    }
+
+    fn run_spec(
+        run_index: usize,
+        phase: harness::HarnessPhase,
+        pct_args: &args::ResolvedPctArgs,
+        fault_injector: fault::FaultPlan,
+    ) -> harness::HarnessRunSpec<pct::Pct, fault::FaultPlan> {
+        harness::HarnessRunSpec {
+            meta: harness::HarnessRunMeta {
+                run_index,
+                phase,
+                workers: None,
+            },
+            seed: pct_args.seed,
+            mode: policy::ExplorationMode::ExhaustiveFaults,
+            policy: pct::Pct::new(pct_args.config),
+            fault_injector,
+            choice_oracle: None,
+            lock_observation: proxy_config::LockObservationMode::WaitOnly,
+        }
     }
 
     fn finish_outcome(
         formatting: output::JsonFormatting,
         elapsed: std::time::Duration,
-        trace_out: Option<&Path>,
-        upstream: &pgsim_proxy::config::UpstreamEndpoint,
+        (trace_out, upstream): (Option<&Path>, &pgsim_proxy::config::UpstreamEndpoint),
         sweep_outcome: &sweep::SweepOutcome,
         harness: output::HarnessDiagnosticsJson,
+        shrunk: Option<output::ShrunkSummaryJson>,
     ) -> Result<ExitCode, error::CliError> {
-        let (payload, exit_code) = match sweep_outcome {
+        let write_initial = shrunk.is_none();
+
+        match sweep_outcome {
             sweep::SweepOutcome::AllPassed {
                 baseline,
                 faults_tested,
-            } => (
-                output::SweepOutputJson::AllPassed {
+            } => {
+                let data = output::SweepAllPassedData {
                     faults_tested: *faults_tested,
                     observed_site_count: baseline.broker.observed_sites.len(),
                     faults_fired: baseline.broker.faults_fired.clone(),
                     deadlocks: baseline.broker.deadlocks.clone(),
                     coverage_features: baseline.broker.coverage.len(),
-                },
-                ExitCode::SUCCESS,
-            ),
-            sweep::SweepOutcome::BaselineFailed { outcome, reason } => {
-                let saved_trace = output::SavedTraceJson::from_optional(
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?,
-                    upstream,
-                );
+                };
+                let envelope = output::CommandEnvelope::new("sweep", "all_passed", elapsed, data);
 
-                (
-                    output::SweepOutputJson::BaselineFailed {
-                        faults_tested: 0,
-                        reason: reason.clone(),
-                        observed_site_count: outcome.broker.observed_sites.len(),
-                        faults_fired: outcome.broker.faults_fired.clone(),
-                        deadlocks: outcome.broker.deadlocks.clone(),
-                        coverage_features: outcome.broker.coverage.len(),
-                        harness,
-                        saved_trace,
-                    },
-                    ExitCode::from(error::EXIT_DOMAIN_FAILURE),
-                )
+                formatting.write(&envelope)?;
+
+                Ok(ExitCode::SUCCESS)
+            }
+            sweep::SweepOutcome::BaselineFailed {
+                outcome, reason, ..
+            } => {
+                let written = if write_initial {
+                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
+                } else {
+                    trace_out.map(|p| p.display().to_string())
+                };
+                let saved = output::SavedTraceJson::from_optional(written, upstream);
+                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let data = output::SweepBaselineFailedData {
+                    faults_tested: 0,
+                    reason: reason.clone(),
+                    observed_site_count: outcome.broker.observed_sites.len(),
+                    faults_fired: outcome.broker.faults_fired.clone(),
+                    deadlocks: outcome.broker.deadlocks.clone(),
+                    coverage_features: outcome.broker.coverage.len(),
+                    harness,
+                    trace_out,
+                    next_commands,
+                    shrunk,
+                };
+                let envelope =
+                    output::CommandEnvelope::new("sweep", "baseline_failed", elapsed, data);
+
+                formatting.write(&envelope)?;
+
+                Ok(ExitCode::from(error::EXIT_DOMAIN_FAILURE))
             }
             sweep::SweepOutcome::FailureFound {
                 fault,
                 outcome,
                 reason,
                 faults_tested,
+                ..
             } => {
-                let saved_trace = output::SavedTraceJson::from_optional(
-                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?,
-                    upstream,
-                );
+                let written = if write_initial {
+                    trace_io::write_optional_atomic(trace_out, &outcome.broker.trace)?
+                } else {
+                    trace_out.map(|p| p.display().to_string())
+                };
+                let saved = output::SavedTraceJson::from_optional(written, upstream);
+                let (trace_out, next_commands) = output::SavedTraceJson::into_parts(saved);
+                let data = output::SweepFailureFoundData {
+                    faults_tested: *faults_tested,
+                    reason: reason.clone(),
+                    fault: fault.clone(),
+                    triggered_fault: Some(output::TriggeredFaultJson::from_scheduled(
+                        fault,
+                        &outcome.broker.observed_sites,
+                    )),
+                    observed_site_count: outcome.broker.observed_sites.len(),
+                    faults_fired: outcome.broker.faults_fired.clone(),
+                    deadlocks: outcome.broker.deadlocks.clone(),
+                    coverage_features: outcome.broker.coverage.len(),
+                    harness,
+                    trace_out,
+                    next_commands,
+                    shrunk,
+                };
+                let envelope =
+                    output::CommandEnvelope::new("sweep", "failure_found", elapsed, data);
 
-                (
-                    output::SweepOutputJson::FailureFound {
-                        faults_tested: *faults_tested,
-                        reason: reason.clone(),
-                        fault: fault.clone(),
-                        triggered_fault: Some(output::TriggeredFaultJson::from_scheduled(
-                            fault,
-                            &outcome.broker.observed_sites,
-                        )),
-                        observed_site_count: outcome.broker.observed_sites.len(),
-                        faults_fired: outcome.broker.faults_fired.clone(),
-                        deadlocks: outcome.broker.deadlocks.clone(),
-                        coverage_features: outcome.broker.coverage.len(),
-                        harness,
-                        saved_trace,
-                    },
-                    ExitCode::from(error::EXIT_DOMAIN_FAILURE),
-                )
+                formatting.write(&envelope)?;
+
+                Ok(ExitCode::from(error::EXIT_DOMAIN_FAILURE))
             }
-            _ => return Err(error::CliError::UnexpectedOutcome { command: "sweep" }),
-        };
-
-        let envelope =
-            output::CommandEnvelope::new("sweep", payload.status_label(), elapsed, payload);
-
-        formatting.write(&envelope)?;
-
-        Ok(exit_code)
+            _ => Err(error::CliError::UnexpectedOutcome { command: "sweep" }),
+        }
     }
 }

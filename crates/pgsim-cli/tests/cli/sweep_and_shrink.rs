@@ -76,7 +76,6 @@ async fn sweep_detects_ambiguous_commit_writes_trace_and_outputs_json() {
             "CREATE TABLE IF NOT EXISTS cli_sweep_items (id int); TRUNCATE cli_sweep_items;",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -96,31 +95,21 @@ async fn sweep_detects_ambiguous_commit_writes_trace_and_outputs_json() {
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::SweepOutputJson> =
-            serde_json::from_str(&out.stdout).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(raw["data"].get("status").is_none());
+        let env: output::CommandEnvelope<output::SweepFailureFoundData> =
+            serde_json::from_value(raw).unwrap();
         assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
         assert_eq!(env.command, "sweep");
         assert_eq!(env.outcome, "failure_found");
-        assert_eq!(env.payload.status_label(), "failure_found");
-        match env.payload {
-            output::SweepOutputJson::FailureFound {
-                fault,
-                triggered_fault,
-                faults_tested,
-                saved_trace,
-                harness,
-                ..
-            } => {
-                assert_eq!(fault.kind, fault::FaultKind::AmbiguousCommit);
-                assert!(triggered_fault.is_some());
-                assert!(faults_tested >= 1);
-                let saved = saved_trace.expect("expected saved_trace");
-                assert!(saved.next_commands.is_some());
-                assert!(harness.harness_stderr_tail.is_some());
-                assert_eq!(harness.harness_exit_code, Some(1));
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        assert_eq!(env.data.fault.kind, fault::FaultKind::AmbiguousCommit);
+        assert!(env.data.triggered_fault.is_some());
+        assert!(env.data.faults_tested >= 1);
+        assert!(env.data.trace_out.is_some());
+        assert!(env.data.next_commands.is_some());
+        assert!(env.data.harness.harness_stderr_tail.is_some());
+        assert_eq!(env.data.harness.harness_exit_code, Some(1));
+        assert!(env.data.shrunk.is_none());
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -149,7 +138,6 @@ async fn sweep_all_passed_exits_zero_and_strips_stale_pgsim_workers() {
             &url,
             "--seed",
             "1",
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -165,16 +153,11 @@ async fn sweep_all_passed_exits_zero_and_strips_stale_pgsim_workers() {
             out.stdout,
             out.stderr
         );
-        let env: output::CommandEnvelope<output::SweepOutputJson> =
+        let env: output::CommandEnvelope<output::SweepAllPassedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        assert!(matches!(
-            env.payload,
-            output::SweepOutputJson::AllPassed {
-                faults_tested: 0,
-                observed_site_count: 0,
-                ..
-            }
-        ));
+        assert_eq!(env.outcome, "all_passed");
+        assert_eq!(env.data.faults_tested, 0);
+        assert_eq!(env.data.observed_site_count, 0);
     })
     .await
     .unwrap();
@@ -191,7 +174,6 @@ async fn sweep_stops_on_baseline_failed_with_zero_faults_tested() {
             "sweep",
             "--upstream",
             &url,
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -202,27 +184,19 @@ async fn sweep_stops_on_baseline_failed_with_zero_faults_tested() {
             process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
 
         assert_eq!(out.status.code(), Some(1));
-        let env: output::CommandEnvelope<output::SweepOutputJson> =
+        let env: output::CommandEnvelope<output::SweepBaselineFailedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match env.payload {
-            output::SweepOutputJson::BaselineFailed {
-                faults_tested,
-                reason,
-                harness,
-                ..
-            } => {
-                assert_eq!(faults_tested, 0);
-                assert!(reason.contains("boom line 1"));
-                assert!(
-                    harness
-                        .harness_stdout_tail
-                        .as_deref()
-                        .is_some_and(|s| s.contains("out marker"))
-                );
-                assert_eq!(harness.harness_exit_code, Some(1));
-            }
-            other => panic!("expected BaselineFailed, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "baseline_failed");
+        assert_eq!(env.data.faults_tested, 0);
+        assert!(env.data.reason.contains("boom line 1"));
+        assert!(
+            env.data
+                .harness
+                .harness_stdout_tail
+                .as_deref()
+                .is_some_and(|s| s.contains("out marker"))
+        );
+        assert_eq!(env.data.harness.harness_exit_code, Some(1));
     })
     .await
     .unwrap();
@@ -252,7 +226,6 @@ async fn shrink_minimizes_multi_worker_multi_fault_trace_json() {
             "CREATE TABLE IF NOT EXISTS cli_shrink_items (id int); TRUNCATE cli_shrink_items;",
             "--trace-out",
             out_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -271,31 +244,21 @@ async fn shrink_minimizes_multi_worker_multi_fault_trace_json() {
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::ShrinkOutputJson> =
-            serde_json::from_str(&out.stdout).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(raw["data"].get("reproduced").is_none());
+        let env: output::CommandEnvelope<output::ShrinkReproducedData> =
+            serde_json::from_value(raw).unwrap();
         assert_eq!(env.command, "shrink");
         assert_eq!(env.outcome, "reproduced");
-        match env.payload {
-            output::ShrinkOutputJson::Reproduced {
-                initial_size,
-                final_size,
-                workers,
-                faults,
-                preemptions,
-                saved_trace,
-                ..
-            } => {
-                assert!(final_size < initial_size);
-                assert_eq!(workers, vec![ids::WorkerId(1)]);
-                assert_eq!(faults.len(), 1);
-                assert_eq!(faults[0].worker, ids::WorkerId(1));
-                assert_eq!(faults[0].site_index, ids::SiteIndex(3));
-                assert_eq!(faults[0].kind, fault::FaultKind::AmbiguousCommit);
-                assert!(preemptions.is_empty());
-                assert!(saved_trace.and_then(|s| s.next_commands).is_some());
-            }
-            other => panic!("expected Reproduced, got {other:?}"),
-        }
+        assert!(env.data.final_size < env.data.initial_size);
+        assert_eq!(env.data.workers, vec![ids::WorkerId(1)]);
+        assert_eq!(env.data.faults.len(), 1);
+        assert_eq!(env.data.faults[0].worker, ids::WorkerId(1));
+        assert_eq!(env.data.faults[0].site_index, ids::SiteIndex(3));
+        assert_eq!(env.data.faults[0].kind, fault::FaultKind::AmbiguousCommit);
+        assert!(env.data.preemptions.is_empty());
+        assert!(env.data.trace_out.is_some());
+        assert!(env.data.next_commands.is_some());
 
         let raw_min = fs::read_to_string(out_file.path()).unwrap();
         let min_trace = trace::Trace::from_json(&raw_min).unwrap();
@@ -343,7 +306,6 @@ async fn shrink_non_reproducing_trace_exits_nonzero_without_writing_trace_out() 
             &url,
             "--trace-out",
             out_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -354,13 +316,10 @@ async fn shrink_non_reproducing_trace_exits_nonzero_without_writing_trace_out() 
             process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
 
         assert_eq!(out.status.code(), Some(1));
-        let env: output::CommandEnvelope<output::ShrinkOutputJson> =
+        let env: output::CommandEnvelope<output::ShrinkNotReproducedData> =
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "not_reproduced");
-        assert!(matches!(
-            env.payload,
-            output::ShrinkOutputJson::NotReproduced { .. }
-        ));
+        assert_eq!(env.data.evaluations, 1);
         assert!(!out_file.path().exists());
     })
     .await
@@ -420,7 +379,6 @@ async fn shrink_classifies_choice_diverged_as_irrelevant_and_preserves_best_trac
             &url,
             "--trace-out",
             out_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -436,22 +394,19 @@ async fn shrink_classifies_choice_diverged_as_irrelevant_and_preserves_best_trac
             out.stdout,
             out.stderr
         );
-        let env: output::CommandEnvelope<output::ShrinkOutputJson> =
+        let env: output::CommandEnvelope<output::ShrinkReproducedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match env.payload {
-            output::ShrinkOutputJson::Reproduced { choices, .. } => {
-                assert_eq!(
-                    choices.len(),
-                    2,
-                    "ChoiceDiverged must not drop choice 0: {choices:?}"
-                );
-                assert_eq!(choices[0].index(), choice::ChoiceIndex(0));
-                assert_eq!(choices[0].value(), choice::ChoiceValue(1));
-                assert_eq!(choices[1].index(), choice::ChoiceIndex(1));
-                assert_eq!(choices[1].value(), choice::ChoiceValue(3));
-            }
-            other => panic!("expected Reproduced, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "reproduced");
+        assert_eq!(
+            env.data.choices.len(),
+            2,
+            "ChoiceDiverged must not drop choice 0: {:?}",
+            env.data.choices
+        );
+        assert_eq!(env.data.choices[0].index(), choice::ChoiceIndex(0));
+        assert_eq!(env.data.choices[0].value(), choice::ChoiceValue(1));
+        assert_eq!(env.data.choices[1].index(), choice::ChoiceIndex(1));
+        assert_eq!(env.data.choices[1].value(), choice::ChoiceValue(3));
 
         let raw_min = fs::read_to_string(out_file.path()).unwrap();
         let min_trace = trace::Trace::from_json(&raw_min).unwrap();
@@ -527,7 +482,6 @@ async fn sweep_filters_by_worker_site_kind_fingerprint_max_faults_and_sampling()
             "prefix",
             "--reset-sql",
             "CREATE TABLE IF NOT EXISTS cli_sweep_filter (id int); TRUNCATE cli_sweep_filter;",
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -546,25 +500,16 @@ async fn sweep_filters_by_worker_site_kind_fingerprint_max_faults_and_sampling()
             out.stdout,
             out.stderr
         );
-        let env: output::CommandEnvelope<output::SweepOutputJson> =
+        let env: output::CommandEnvelope<output::SweepFailureFoundData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match env.payload {
-            output::SweepOutputJson::FailureFound {
-                faults_tested,
-                fault,
-                triggered_fault,
-                ..
-            } => {
-                assert_eq!(faults_tested, 1);
-                assert_eq!(fault.worker, ids::WorkerId(1));
-                assert_eq!(fault.site_index, ids::SiteIndex(1));
-                assert_eq!(fault.kind, fault::FaultKind::DeadlockDetected);
-                let tf = triggered_fault.unwrap();
-                assert_eq!(tf.sql_fingerprint, Some(target_fp));
-                assert_eq!(tf.site_kind, Some(fault::SiteKind::ExecutableQuery));
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "failure_found");
+        assert_eq!(env.data.faults_tested, 1);
+        assert_eq!(env.data.fault.worker, ids::WorkerId(1));
+        assert_eq!(env.data.fault.site_index, ids::SiteIndex(1));
+        assert_eq!(env.data.fault.kind, fault::FaultKind::DeadlockDetected);
+        let tf = env.data.triggered_fault.unwrap();
+        assert_eq!(tf.sql_fingerprint, Some(target_fp));
+        assert_eq!(tf.site_kind, Some(fault::SiteKind::ExecutableQuery));
 
         // Non-matching fingerprint tests zero faults and passes.
         let mut miss_cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
@@ -583,7 +528,6 @@ async fn sweep_filters_by_worker_site_kind_fingerprint_max_faults_and_sampling()
             "2",
             "--reset-sql",
             "CREATE TABLE IF NOT EXISTS cli_sweep_filter (id int); TRUNCATE cli_sweep_filter;",
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -595,15 +539,85 @@ async fn sweep_filters_by_worker_site_kind_fingerprint_max_faults_and_sampling()
         let miss_out =
             process_support::run_cli_with_timeout(miss_cmd, process_support::COMMAND_TIMEOUT).await;
         assert!(miss_out.status.success(), "stderr:\n{}", miss_out.stderr);
-        let miss_env: output::CommandEnvelope<output::SweepOutputJson> =
+        let miss_env: output::CommandEnvelope<output::SweepAllPassedData> =
             serde_json::from_str(&miss_out.stdout).unwrap();
-        assert!(matches!(
-            miss_env.payload,
-            output::SweepOutputJson::AllPassed {
-                faults_tested: 0,
+        assert_eq!(miss_env.outcome, "all_passed");
+        assert_eq!(miss_env.data.faults_tested, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sweep_auto_shrink_attaches_shrunk_summary_and_writes_minimized_trace() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let trace_file = pgsim_testdb::TempTraceFile::new("cli_sweep_auto_shrink");
+        let fixture = process_support::harness_fixture_path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut cmd);
+        cmd.args([
+            "sweep",
+            "--upstream",
+            &url,
+            "--seed",
+            "5",
+            "--fault-kind",
+            "ambiguous_commit",
+            "--auto-shrink",
+            "--reset-sql",
+            "CREATE TABLE IF NOT EXISTS cli_sweep_auto (id int); TRUNCATE cli_sweep_auto;",
+            "--trace-out",
+            trace_file.path().to_str().unwrap(),
+            "--",
+            "python3",
+            fixture.to_str().unwrap(),
+            "--mode",
+            "insert_tx",
+            "--table",
+            "cli_sweep_auto",
+        ]);
+        let out =
+            process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
+
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 when sweep finds failure\nstdout:\n{}\nstderr:\n{}",
+            out.stdout,
+            out.stderr
+        );
+
+        let env: output::CommandEnvelope<output::SweepFailureFoundData> =
+            serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(env.outcome, "failure_found");
+        match env.data.shrunk {
+            Some(output::ShrunkSummaryJson::Reproduced {
+                initial_size,
+                final_size,
+                evaluations,
+                workers,
+                faults,
+                ..
+            }) => {
+                assert!(evaluations >= 1);
+                assert!(final_size <= initial_size);
+                assert_eq!(workers, vec![ids::WorkerId(1)]);
+                assert_eq!(faults.len(), 1);
+                assert_eq!(faults[0].kind, fault::FaultKind::AmbiguousCommit);
+            }
+            other => panic!("expected Reproduced shrunk summary, got {other:?}"),
+        }
+
+        let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
+        let recorded = trace::Trace::from_json(&raw_trace).unwrap();
+        assert!(recorded.events().iter().any(|event| matches!(
+            event,
+            trace::TraceEvent::FaultInjected {
+                kind: fault::FaultKind::AmbiguousCommit,
                 ..
             }
-        ));
+        )));
     })
     .await
     .unwrap();

@@ -1,194 +1,378 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/binkynz/pgsim/spec/schemas/control-rpc.v1.schema.json",
-  "title": "pgsim Control RPC v1 NDJSON Message",
-  "description": "Line-delimited JSON request and response envelopes served by crates/pgsim-proxy/src/rpc.rs.",
-  "oneOf": [
-    { "$ref": "#/$defs/request" },
-    { "$ref": "#/$defs/response" }
+  "title": "ControlRpcSchema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/RpcRequest"
+    },
+    {
+      "$ref": "#/$defs/RpcResponse"
+    }
   ],
   "$defs": {
-    "workerId": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 4294967295
+    "CheckpointLabel": {
+      "description": "Non-empty label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
     },
-    "protocolVersion": {
+    "ChoiceDomain": {
       "type": "integer",
-      "minimum": 0,
-      "maximum": 4294967295
-    },
-    "domainLen": {
-      "type": "integer",
+      "format": "uint",
       "minimum": 1
     },
-    "stepIndex": {
+    "ChoiceValue": {
+      "description": "Value drawn from a choice domain or queued as a forced prefix entry for [`ChoiceTape`].\n\nValidation against a specific [`ChoiceDomain`] (`0 <= value < domain.len()`) is enforced by\n[`ChoiceValue::new`], [`ChoiceDraw::new`], and [`ChoiceDecision::new`].",
       "type": "integer",
+      "format": "uint",
       "minimum": 0
     },
-    "checkpointLabel": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
-      "description": "Validated non-secret developer tag; UTF-8 byte length must be <= 128."
-    },
-    "workerState": {
-      "type": "string",
-      "enum": [
-        "runnable",
-        "in_flight",
-        "blocked",
-        "parked",
-        "terminating",
-        "done"
-      ]
-    },
-    "request": {
+    "RpcRequest": {
+      "description": "Request sent from a harness or worker over the local NDJSON Control RPC socket.",
       "oneOf": [
         {
+          "description": "Negotiates the Control RPC protocol version and discovers proxy capabilities.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "protocol_version"],
           "properties": {
-            "op": { "const": "hello" },
-            "protocol_version": { "$ref": "#/$defs/protocolVersion" },
-            "sdk": { "type": ["string", "null"] },
-            "sdk_version": { "type": ["string", "null"] }
-          }
+            "op": {
+              "type": "string",
+              "const": "hello"
+            },
+            "protocol_version": {
+              "description": "Client protocol version (must match [`PROTOCOL_VERSION`]).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "sdk": {
+              "description": "Optional client SDK identifier.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "sdk_version": {
+              "description": "Optional client SDK version string.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "op",
+            "protocol_version"
+          ]
         },
         {
+          "description": "Registers a logical worker with the broker.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker"],
           "properties": {
-            "op": { "const": "register" },
-            "worker": { "$ref": "#/$defs/workerId" }
-          }
+            "op": {
+              "type": "string",
+              "const": "register"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker"
+          ]
         },
         {
+          "description": "Records a validated non-secret developer checkpoint for `worker`.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker", "label"],
           "properties": {
-            "op": { "const": "checkpoint" },
-            "worker": { "$ref": "#/$defs/workerId" },
-            "label": { "$ref": "#/$defs/checkpointLabel" }
-          }
+            "label": {
+              "description": "Validated non-secret developer label.",
+              "$ref": "#/$defs/CheckpointLabel"
+            },
+            "op": {
+              "type": "string",
+              "const": "checkpoint"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker",
+            "label"
+          ]
         },
         {
+          "description": "Marks a worker temporarily parked outside the database.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker"],
           "properties": {
-            "op": { "const": "parked" },
-            "worker": { "$ref": "#/$defs/workerId" }
-          }
+            "op": {
+              "type": "string",
+              "const": "parked"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker"
+          ]
         },
         {
+          "description": "Marks a previously parked worker runnable again.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker"],
           "properties": {
-            "op": { "const": "unparked" },
-            "worker": { "$ref": "#/$defs/workerId" }
-          }
+            "op": {
+              "type": "string",
+              "const": "unparked"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker"
+          ]
         },
         {
+          "description": "Marks a worker finished, releasing any locks it held.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker"],
           "properties": {
-            "op": { "const": "done" },
-            "worker": { "$ref": "#/$defs/workerId" }
-          }
+            "op": {
+              "type": "string",
+              "const": "done"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker"
+          ]
         },
         {
+          "description": "Requests a deterministic choice in `0..domain.len()` for `worker`.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op", "worker", "domain_len"],
           "properties": {
-            "op": { "const": "choose" },
-            "worker": { "$ref": "#/$defs/workerId" },
-            "domain_len": { "$ref": "#/$defs/domainLen" }
-          }
+            "domain_len": {
+              "description": "Non-zero domain cardinality (`>= 1`).",
+              "$ref": "#/$defs/ChoiceDomain"
+            },
+            "op": {
+              "type": "string",
+              "const": "choose"
+            },
+            "worker": {
+              "description": "Worker identifier.",
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "op",
+            "worker",
+            "domain_len"
+          ]
         },
         {
+          "description": "Queries current worker states and the completed-step counter.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op"],
           "properties": {
-            "op": { "const": "status" }
-          }
+            "op": {
+              "type": "string",
+              "const": "status"
+            }
+          },
+          "required": [
+            "op"
+          ]
         },
         {
+          "description": "Requests graceful proxy and RPC server shutdown.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["op"],
           "properties": {
-            "op": { "const": "shutdown" }
-          }
+            "op": {
+              "type": "string",
+              "const": "shutdown"
+            }
+          },
+          "required": [
+            "op"
+          ]
         }
       ]
     },
-    "response": {
+    "RpcResponse": {
+      "description": "Response returned for each [`RpcRequest`] line over the NDJSON Control RPC socket.",
       "oneOf": [
         {
+          "description": "Request succeeded.",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["status"],
           "properties": {
-            "status": { "const": "ok" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "protocol_version", "pgsim_version", "capabilities"],
-          "properties": {
-            "status": { "const": "hello" },
-            "protocol_version": { "$ref": "#/$defs/protocolVersion" },
-            "pgsim_version": { "type": "string" },
-            "capabilities": {
-              "type": "array",
-              "items": { "type": "string" }
+            "status": {
+              "type": "string",
+              "const": "ok"
             }
-          }
+          },
+          "required": [
+            "status"
+          ]
         },
         {
+          "description": "Protocol negotiation reply to [`RpcRequest::Hello`].",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "value"],
           "properties": {
-            "status": { "const": "choice" },
-            "value": { "type": "integer", "minimum": 0 }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "workers", "step"],
-          "properties": {
-            "status": { "const": "status" },
-            "workers": {
-              "type": "object",
-              "description": "Map of decimal worker ID strings in u32 range (0..=4294967295) to worker states.",
-              "propertyNames": {
-                "pattern": "^(0|[1-9][0-9]{0,8}|[1-3][0-9]{9}|4([01][0-9]{8}|2([0-8][0-9]{7}|9([0-3][0-9]{6}|4([0-8][0-9]{5}|9([0-5][0-9]{4}|6([0-6][0-9]{3}|7([01][0-9]{2}|2([0-8][0-9]|9[0-5])))))))))$"
-              },
-              "additionalProperties": { "$ref": "#/$defs/workerState" }
+            "capabilities": {
+              "description": "Supported capability tags.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
-            "step": { "$ref": "#/$defs/stepIndex" }
-          }
+            "pgsim_version": {
+              "description": "Proxy crate version string.",
+              "type": "string"
+            },
+            "protocol_version": {
+              "description": "Server protocol version ([`PROTOCOL_VERSION`]).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "hello"
+            }
+          },
+          "required": [
+            "status",
+            "protocol_version",
+            "pgsim_version",
+            "capabilities"
+          ]
         },
         {
+          "description": "Value selected in reply to [`RpcRequest::Choose`].",
           "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "message"],
           "properties": {
-            "status": { "const": "error" },
-            "message": { "type": "string" }
-          }
+            "status": {
+              "type": "string",
+              "const": "choice"
+            },
+            "value": {
+              "description": "Zero-based value within the requested domain.",
+              "$ref": "#/$defs/ChoiceValue"
+            }
+          },
+          "required": [
+            "status",
+            "value"
+          ]
+        },
+        {
+          "description": "Snapshot returned in reply to [`RpcRequest::Status`].",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "status"
+            },
+            "step": {
+              "description": "Zero-based completed-step counter.",
+              "$ref": "#/$defs/StepIndex"
+            },
+            "workers": {
+              "description": "Current lifecycle state for each registered worker.",
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/WorkerState"
+              },
+              "propertyNames": {
+                "pattern": "^(0|[1-9][0-9]*)$"
+              }
+            }
+          },
+          "required": [
+            "status",
+            "workers",
+            "step"
+          ]
+        },
+        {
+          "description": "Request failed with a human-readable error message.",
+          "type": "object",
+          "properties": {
+            "message": {
+              "description": "Error details.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "status",
+            "message"
+          ]
+        }
+      ]
+    },
+    "StepIndex": {
+      "description": "Zero-based index of a scheduled decision step within a simulation run.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "WorkerId": {
+      "description": "Stable identifier for a logical worker registered with the simulator.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "WorkerState": {
+      "description": "Lifecycle state of a registered worker inside [`crate::coordinator::Coordinator`].",
+      "oneOf": [
+        {
+          "description": "Eligible to be selected for the next scheduled step.",
+          "type": "string",
+          "const": "runnable"
+        },
+        {
+          "description": "Dispatched via [`crate::coordinator::Decision::Step`] and awaiting\n[`crate::coordinator::Coordinator::complete_step`].",
+          "type": "string",
+          "const": "in_flight"
+        },
+        {
+          "description": "Waiting on one or more lock holders recorded in [`crate::lock_graph::LockGraph`].",
+          "type": "string",
+          "const": "blocked"
+        },
+        {
+          "description": "Externally paused until explicitly marked runnable.",
+          "type": "string",
+          "const": "parked"
+        },
+        {
+          "description": "Disconnecting; blocks all further step dispatches until teardown completes.",
+          "type": "string",
+          "const": "terminating"
+        },
+        {
+          "description": "Terminal state after normal completion or confirmed backend teardown.",
+          "type": "string",
+          "const": "done"
         }
       ]
     }

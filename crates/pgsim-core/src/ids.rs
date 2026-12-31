@@ -31,6 +31,7 @@ pub const DEFAULT_PREEMPTION_BOUND: u32 = 2;
 
 /// Explicit 64-bit seed controlling deterministic simulation choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Seed(pub u64);
 
 impl Seed {
@@ -55,6 +56,7 @@ impl fmt::Display for Seed {
 
 /// Stable identifier for a logical worker registered with the simulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkerId(pub u32);
 
 impl WorkerId {
@@ -96,6 +98,7 @@ impl fmt::Display for WorkerId {
 
 /// Stable identifier for an individual proxied PostgreSQL connection belonging to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConnectionId(pub u64);
 
 impl ConnectionId {
@@ -126,6 +129,7 @@ impl fmt::Display for ConnectionId {
 
 /// Zero-based index of a scheduled decision step within a simulation run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StepIndex(pub u64);
 
 impl StepIndex {
@@ -165,6 +169,7 @@ impl fmt::Display for StepIndex {
 
 /// Zero-based per-worker index of an observed fault-injection site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SiteIndex(pub u32);
 
 impl SiteIndex {
@@ -277,6 +282,17 @@ impl fmt::Display for YieldBudget {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for YieldBudget {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("YieldBudget")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        NonZeroUsize::json_schema(generator)
+    }
+}
+
 /// Non-zero estimated run length used by PCT when sampling priority-change points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u64", into = "u64")]
@@ -331,8 +347,20 @@ impl fmt::Display for EstimatedSteps {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for EstimatedSteps {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("EstimatedSteps")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        NonZeroU64::json_schema(generator)
+    }
+}
+
 /// Number of priority-change points (preemptions) sampled by PCT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PreemptionBound(pub u32);
 
 impl PreemptionBound {

@@ -184,6 +184,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./crates
+                ./examples/rust
               ];
             };
 

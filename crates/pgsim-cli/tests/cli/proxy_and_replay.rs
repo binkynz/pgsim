@@ -419,7 +419,7 @@ async fn replay_strict_exits_nonzero_on_schedule_divergence() {
 }
 
 #[tokio::test]
-async fn proxy_json_emits_ndjson_ready_with_protocol_version_and_completed() {
+async fn proxy_emits_ndjson_ready_with_protocol_version_and_completed() {
     pgsim_testdb::TestPostgres::with_db(|db| async move {
         let url = db.database_url().to_owned();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
@@ -435,7 +435,6 @@ async fn proxy_json_emits_ndjson_ready_with_protocol_version_and_completed() {
             "23",
             "--reset-sql",
             "SELECT 1;",
-            "--json",
         ]);
 
         let (proxy_srv, ready) = process_support::spawn_json_and_read_ready(cmd);
@@ -468,7 +467,7 @@ async fn proxy_json_emits_ndjson_ready_with_protocol_version_and_completed() {
         let stdout_lines: Vec<&str> = stdout.lines().collect();
         assert!(
             status.success(),
-            "proxy --json exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "proxy exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert_eq!(
             stdout_lines.len(),
@@ -788,7 +787,6 @@ async fn proxy_sigterm_emits_completed_and_exits_143() {
             "127.0.0.1:0",
             "--upstream",
             &url,
-            "--json",
         ]);
         let proxy_srv = process_support::spawn_and_read_addrs(proxy_cmd);
         let pid = proxy_srv.pid();

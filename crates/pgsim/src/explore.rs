@@ -1,16 +1,19 @@
 //! Bounded exhaustive exploration combining `any()` choice trees with lock-driven DPOR.
 
-use std::future::{self, Future};
+use std::{
+    future::{self, Future},
+    path::{Path, PathBuf},
+};
 
 use pgsim_core::{choice, error as core_error, ids, policy::dpor, trace};
 
-use crate::{sim, sweep};
+use crate::{shrink, sim, sweep};
 
-/// Controls how [`BoundedExhaustiveRunner`] reacts when a DPOR execution emits
+/// Controls how bounded exhaustive exploration reacts when a DPOR execution emits
 /// [`core_error::CoreError::ScheduleDiverged`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum DivergencePolicy {
+pub enum ExploreDivergence {
     /// Abort exploration immediately and return [`ExploreError::ScheduleDiverged`].
     #[default]
     FailFast,
@@ -23,7 +26,7 @@ pub enum DivergencePolicy {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExploreError<E> {
-    /// Execution diverged from its forced DPOR prefix under [`DivergencePolicy::FailFast`].
+    /// Execution diverged from its forced DPOR prefix under [`ExploreDivergence::FailFast`].
     #[error("schedule diverged; expected worker {expected:?}")]
     ScheduleDiverged {
         /// Worker expected by the forced prefix, if any.
@@ -70,7 +73,7 @@ pub struct BoundedExhaustiveConfig {
     /// Preemption, step, and per-tape run bounds for the inner DPOR explorer.
     pub dpor: dpor::DporConfig,
     /// Reaction when a DPOR branch diverges from its forced prefix.
-    pub divergence_policy: DivergencePolicy,
+    pub divergence_policy: ExploreDivergence,
 }
 
 impl BoundedExhaustiveConfig {
@@ -80,13 +83,13 @@ impl BoundedExhaustiveConfig {
         Self {
             choice_bounds,
             dpor,
-            divergence_policy: DivergencePolicy::FailFast,
+            divergence_policy: ExploreDivergence::FailFast,
         }
     }
 
     /// Configures how [`BoundedExhaustiveRunner`] handles `ScheduleDiverged` outcomes.
     #[must_use]
-    pub const fn with_divergence_policy(mut self, policy: DivergencePolicy) -> Self {
+    pub const fn with_divergence_policy(mut self, policy: ExploreDivergence) -> Self {
         self.divergence_policy = policy;
         self
     }
@@ -125,11 +128,10 @@ impl RunPlan {
     }
 }
 
-/// Aggregated result returned by [`BoundedExhaustiveRunner::run`] and
-/// [`BoundedExhaustiveRunner::run_async`].
+/// Aggregated result returned by `Scenario::explore` and [`BoundedExhaustiveRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum BoundedExhaustiveOutcome {
+pub enum ExploreOutcome {
     /// Every explored choice tape and DPOR schedule satisfied the invariant.
     AllPassed {
         /// Total number of executions attempted across all choice tapes and schedules.
@@ -137,7 +139,7 @@ pub enum BoundedExhaustiveOutcome {
         /// Total number of branches pruned by DPOR sleep sets.
         pruned_branches: usize,
         /// Total number of branches skipped after `ScheduleDiverged` under
-        /// [`DivergencePolicy::SkipAndContinue`].
+        /// [`ExploreDivergence::SkipAndContinue`].
         diverged_branches: usize,
     },
     /// An execution violated the invariant; exploration stopped immediately.
@@ -150,10 +152,14 @@ pub enum BoundedExhaustiveOutcome {
         outcome: Box<sim::SimOutcome>,
         /// Invariant violation message reported by the checker.
         reason: String,
+        /// Minimized candidate report and trace when `auto_shrink()` ran after failure.
+        shrunk: Option<Box<shrink::ShrinkOutcome>>,
+        /// Saved `.trace` v1 file path when `save_trace()` wrote a failing trace.
+        trace_path: Option<PathBuf>,
     },
 }
 
-impl BoundedExhaustiveOutcome {
+impl ExploreOutcome {
     /// Returns `true` when every explored choice tape and DPOR schedule passed.
     #[must_use]
     pub const fn is_passed(&self) -> bool {
@@ -175,12 +181,70 @@ impl BoundedExhaustiveOutcome {
         }
     }
 
-    /// Returns the redacted trace of the failing run, if exploration failed.
+    /// Returns the auto-shrink outcome when shrinking ran after a failure.
     #[must_use]
-    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
         match self {
             Self::AllPassed { .. } => None,
-            Self::FailureFound { outcome, .. } => Some(outcome.trace()),
+            Self::FailureFound { shrunk, .. } => shrunk.as_deref(),
+        }
+    }
+
+    /// Returns the saved failing trace path, if `save_trace()` persisted one.
+    #[must_use]
+    pub fn trace_path(&self) -> Option<&Path> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { trace_path, .. } => trace_path.as_deref(),
+        }
+    }
+
+    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
+    /// trace otherwise.
+    #[must_use]
+    pub fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound {
+                outcome, shrunk, ..
+            } => shrunk
+                .as_deref()
+                .and_then(shrink::ShrinkOutcome::trace)
+                .or_else(|| Some(outcome.trace())),
+        }
+    }
+
+    /// Asserts that every explored schedule passed the invariant.
+    #[track_caller]
+    pub fn assert_passed(&self) {
+        assert!(
+            self.is_passed(),
+            "expected exploration to pass, but failed: {}",
+            self.failure_reason().unwrap_or("unknown failure")
+        );
+    }
+
+    /// Asserts that exploration discovered an invariant violation.
+    #[track_caller]
+    pub fn assert_failed(&self) {
+        assert!(
+            self.is_failed(),
+            "expected exploration to fail, but all runs passed"
+        );
+    }
+
+    /// Attaches post-failure auto-shrink and saved-trace metadata.
+    pub(crate) fn attach_failure_artifacts(
+        &mut self,
+        shrunk_outcome: Option<shrink::ShrinkOutcome>,
+        saved_trace_path: Option<PathBuf>,
+    ) {
+        if let Self::FailureFound {
+            shrunk, trace_path, ..
+        } = self
+        {
+            *shrunk = shrunk_outcome.map(Box::new);
+            *trace_path = saved_trace_path;
         }
     }
 }
@@ -216,7 +280,7 @@ impl BoundedExhaustiveRunner {
         &self,
         run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<BoundedExhaustiveOutcome, ExploreError<E>>
+    ) -> Result<ExploreOutcome, ExploreError<E>>
     where
         RunFn: FnMut(RunPlan) -> RunFut,
         RunFut: Future<Output = Result<DporRunOutcome, E>>,
@@ -237,7 +301,7 @@ impl BoundedExhaustiveRunner {
         &self,
         run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<BoundedExhaustiveOutcome, ExploreError<E>>
+    ) -> Result<ExploreOutcome, ExploreError<E>>
     where
         RunFn: FnMut(RunPlan) -> RunFut,
         RunFut: Future<Output = Result<DporRunOutcome, E>>,
@@ -262,7 +326,7 @@ impl BoundedExhaustiveRunner {
         &self,
         mut run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<BoundedExhaustiveOutcome, ExploreError<E>>
+    ) -> Result<ExploreOutcome, ExploreError<E>>
     where
         RunFn: FnMut(RunPlan) -> RunFut,
         RunFut: Future<Output = Result<DporRunOutcome, E>>,
@@ -287,11 +351,13 @@ impl BoundedExhaustiveRunner {
                 match run_once(plan).await? {
                     DporRunOutcome::Completed { outcome, policy } => {
                         if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await? {
-                            return Ok(BoundedExhaustiveOutcome::FailureFound {
+                            return Ok(ExploreOutcome::FailureFound {
                                 run_index,
                                 choices: outcome.broker.choices.clone(),
                                 outcome,
                                 reason,
+                                shrunk: None,
+                                trace_path: None,
                             });
                         }
 
@@ -308,7 +374,7 @@ impl BoundedExhaustiveRunner {
                         dpor.finish_run(trace);
                     }
                     DporRunOutcome::ScheduleDiverged { .. }
-                        if self.config.divergence_policy == DivergencePolicy::SkipAndContinue =>
+                        if self.config.divergence_policy == ExploreDivergence::SkipAndContinue =>
                     {
                         dpor.record_diverged_run();
                     }
@@ -326,7 +392,7 @@ impl BoundedExhaustiveRunner {
             }
         }
 
-        Ok(BoundedExhaustiveOutcome::AllPassed {
+        Ok(ExploreOutcome::AllPassed {
             runs_executed,
             pruned_branches,
             diverged_branches,
@@ -428,7 +494,7 @@ mod tests {
             .unwrap();
 
         match outcome {
-            BoundedExhaustiveOutcome::FailureFound {
+            ExploreOutcome::FailureFound {
                 run_index,
                 choices,
                 reason,
@@ -520,7 +586,7 @@ mod tests {
             .unwrap();
 
         match outcome {
-            BoundedExhaustiveOutcome::AllPassed {
+            ExploreOutcome::AllPassed {
                 runs_executed,
                 pruned_branches,
                 diverged_branches,
@@ -559,7 +625,7 @@ mod tests {
         ));
 
         let skipped = BoundedExhaustiveRunner::new(
-            base_cfg.with_divergence_policy(DivergencePolicy::SkipAndContinue),
+            base_cfg.with_divergence_policy(ExploreDivergence::SkipAndContinue),
         )
         .run(
             |_plan| async {
@@ -573,7 +639,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             skipped,
-            BoundedExhaustiveOutcome::AllPassed {
+            ExploreOutcome::AllPassed {
                 diverged_branches: 1,
                 ..
             }

@@ -130,6 +130,20 @@ impl CliError {
         ExitCode::from(code)
     }
 
+    /// Returns `true` when this error represents a choice or schedule replay divergence.
+    pub(crate) const fn is_divergence(&self) -> bool {
+        matches!(
+            self,
+            Self::Proxy(pgsim_proxy::error::ProxyError::Core(
+                core_error::CoreError::ChoiceDiverged { .. }
+                    | core_error::CoreError::ScheduleDiverged { .. }
+            )) | Self::Core(
+                core_error::CoreError::ChoiceDiverged { .. }
+                    | core_error::CoreError::ScheduleDiverged { .. }
+            )
+        )
+    }
+
     /// Returns a stable `snake_case` error code string for JSON error envelopes.
     pub(crate) const fn error_code(&self) -> &'static str {
         match self {

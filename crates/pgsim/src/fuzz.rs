@@ -1,10 +1,13 @@
 //! High-level runner driving wire-coverage-guided evolutionary search over real PostgreSQL.
 
-use std::future::{self, Future};
+use std::{
+    future::{self, Future},
+    path::{Path, PathBuf},
+};
 
 use pgsim_core::{choice, fault, observer, policy, trace};
 
-use crate::{sim, sweep};
+use crate::{shrink, sim, sweep};
 
 /// Outcome of a single coverage-guided fuzz iteration.
 #[derive(Debug)]
@@ -80,11 +83,10 @@ impl CoverageRunPlan {
     }
 }
 
-/// Aggregated result returned by [`CoverageGuidedRunner::run`] and
-/// [`CoverageGuidedRunner::run_async`].
+/// Aggregated result returned by `Scenario::fuzz` and [`CoverageGuidedRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CoverageGuidedOutcome {
+pub enum FuzzOutcome {
     /// All executed iterations satisfied the invariant without triggering a violation.
     AllPassed {
         /// Total number of iterations executed.
@@ -92,7 +94,7 @@ pub enum CoverageGuidedOutcome {
         /// Number of interesting inputs retained in the corpus.
         corpus_size: usize,
         /// Total distinct coverage features discovered across all runs.
-        total_features: usize,
+        coverage_features: usize,
         /// Global coverage union across all runs.
         coverage: observer::CoverageSnapshot,
     },
@@ -107,11 +109,15 @@ pub enum CoverageGuidedOutcome {
         /// Invariant violation message reported by the checker.
         reason: String,
         /// Total distinct coverage features discovered up to and including this failure.
-        total_features: usize,
+        coverage_features: usize,
+        /// Minimized candidate report and trace when `auto_shrink()` ran after failure.
+        shrunk: Option<Box<shrink::ShrinkOutcome>>,
+        /// Saved `.trace` v1 file path when `save_trace()` wrote a failing trace.
+        trace_path: Option<PathBuf>,
     },
 }
 
-impl CoverageGuidedOutcome {
+impl FuzzOutcome {
     /// Returns `true` when all executed fuzz iterations satisfied the invariant.
     #[must_use]
     pub const fn is_passed(&self) -> bool {
@@ -133,12 +139,70 @@ impl CoverageGuidedOutcome {
         }
     }
 
-    /// Returns the redacted trace of the failing run, if fuzzing failed.
+    /// Returns the auto-shrink outcome when shrinking ran after a failure.
     #[must_use]
-    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
         match self {
             Self::AllPassed { .. } => None,
-            Self::FailureFound { outcome, .. } => Some(outcome.trace()),
+            Self::FailureFound { shrunk, .. } => shrunk.as_deref(),
+        }
+    }
+
+    /// Returns the saved failing trace path, if `save_trace()` persisted one.
+    #[must_use]
+    pub fn trace_path(&self) -> Option<&Path> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound { trace_path, .. } => trace_path.as_deref(),
+        }
+    }
+
+    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
+    /// trace otherwise.
+    #[must_use]
+    pub fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::FailureFound {
+                outcome, shrunk, ..
+            } => shrunk
+                .as_deref()
+                .and_then(shrink::ShrinkOutcome::trace)
+                .or_else(|| Some(outcome.trace())),
+        }
+    }
+
+    /// Asserts that every executed fuzz iteration passed the invariant.
+    #[track_caller]
+    pub fn assert_passed(&self) {
+        assert!(
+            self.is_passed(),
+            "expected fuzz run to pass, but failed: {}",
+            self.failure_reason().unwrap_or("unknown failure")
+        );
+    }
+
+    /// Asserts that fuzzing discovered an invariant violation.
+    #[track_caller]
+    pub fn assert_failed(&self) {
+        assert!(
+            self.is_failed(),
+            "expected fuzz run to fail, but all iterations passed"
+        );
+    }
+
+    /// Attaches post-failure auto-shrink and saved-trace metadata.
+    pub(crate) fn attach_failure_artifacts(
+        &mut self,
+        shrunk_outcome: Option<shrink::ShrinkOutcome>,
+        saved_trace_path: Option<PathBuf>,
+    ) {
+        if let Self::FailureFound {
+            shrunk, trace_path, ..
+        } = self
+        {
+            *shrunk = shrunk_outcome.map(Box::new);
+            *trace_path = saved_trace_path;
         }
     }
 }
@@ -173,7 +237,7 @@ impl CoverageGuidedRunner {
         &self,
         run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<CoverageGuidedOutcome, E>
+    ) -> Result<FuzzOutcome, E>
     where
         RunFn: FnMut(CoverageRunPlan) -> RunFut,
         RunFut: Future<Output = Result<FuzzRunOutcome, E>>,
@@ -193,7 +257,7 @@ impl CoverageGuidedRunner {
         &self,
         run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<CoverageGuidedOutcome, E>
+    ) -> Result<FuzzOutcome, E>
     where
         RunFn: FnMut(CoverageRunPlan) -> RunFut,
         RunFut: Future<Output = Result<FuzzRunOutcome, E>>,
@@ -217,7 +281,7 @@ impl CoverageGuidedRunner {
         &self,
         mut run_once: RunFn,
         mut check: CheckFn,
-    ) -> Result<CoverageGuidedOutcome, E>
+    ) -> Result<FuzzOutcome, E>
     where
         RunFn: FnMut(CoverageRunPlan) -> RunFut,
         RunFut: Future<Output = Result<FuzzRunOutcome, E>>,
@@ -253,20 +317,22 @@ impl CoverageGuidedRunner {
             let _new_features = explorer.record_run(input.clone(), feedback);
 
             if let sweep::InvariantStatus::Violated(reason) = check(&outcome).await? {
-                return Ok(CoverageGuidedOutcome::FailureFound {
+                return Ok(FuzzOutcome::FailureFound {
                     run_index,
                     input,
                     outcome,
                     reason,
-                    total_features: explorer.global_coverage().len(),
+                    coverage_features: explorer.global_coverage().len(),
+                    shrunk: None,
+                    trace_path: None,
                 });
             }
         }
 
-        Ok(CoverageGuidedOutcome::AllPassed {
+        Ok(FuzzOutcome::AllPassed {
             runs_executed: explorer.iterations_completed(),
             corpus_size: explorer.corpus().len(),
-            total_features: explorer.global_coverage().len(),
+            coverage_features: explorer.global_coverage().len(),
             coverage: explorer.global_coverage().clone(),
         })
     }
@@ -307,7 +373,10 @@ mod tests {
     #[tokio::test]
     async fn runner_skips_diverged_mutant_and_uses_effective_isolation() {
         let fault_cfg = policy::coverage::FaultMutationConfig::new()
-            .with_fault_kinds([fault::FaultKind::SerializationFailure])
+            .with_faults(policy::coverage::FuzzFaults::up_to_per_run(
+                crate::nz!(2),
+                fault::FaultKind::SerializationFailure,
+            ))
             .with_fault_policy(fault::FaultPolicy::strict());
         let cfg = policy::coverage::CoverageGuidedConfig::new(ids::Seed(11))
             .with_max_iterations(std::num::NonZeroUsize::new(20).unwrap())
@@ -358,7 +427,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(outcome, CoverageGuidedOutcome::AllPassed { .. }));
+        assert!(matches!(outcome, FuzzOutcome::AllPassed { .. }));
         assert_eq!(seen_runs, 20);
         assert!(injected_divergence.load(Ordering::SeqCst));
         assert!(saw_serialization_fault);

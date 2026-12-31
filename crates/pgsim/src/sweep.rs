@@ -1,10 +1,13 @@
 //! Exhaustive single-fault sweep runner and shared invariant verdict types.
 
-use std::future::{self, Future};
+use std::{
+    future::{self, Future},
+    path::{Path, PathBuf},
+};
 
 use pgsim_core::{fault, trace};
 
-use crate::sim;
+use crate::{shrink, sim};
 
 /// Outcome of evaluating a scenario invariant after a simulation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,10 @@ pub enum SweepOutcome {
         outcome: Box<sim::SimOutcome>,
         /// Invariant violation message reported for the baseline run.
         reason: String,
+        /// Minimized candidate report and trace when `auto_shrink()` ran after failure.
+        shrunk: Option<Box<shrink::ShrinkOutcome>>,
+        /// Saved `.trace` v1 file path when `save_trace()` wrote a failing trace.
+        trace_path: Option<PathBuf>,
     },
     /// A single-fault run violated the invariant; the sweep stopped at the first failure.
     FailureFound {
@@ -73,6 +80,10 @@ pub enum SweepOutcome {
         reason: String,
         /// Number of single-fault runs executed up to and including this failure.
         faults_tested: usize,
+        /// Minimized candidate report and trace when `auto_shrink()` ran after failure.
+        shrunk: Option<Box<shrink::ShrinkOutcome>>,
+        /// Saved `.trace` v1 file path when `save_trace()` wrote a failing trace.
+        trace_path: Option<PathBuf>,
     },
 }
 
@@ -100,13 +111,81 @@ impl SweepOutcome {
         }
     }
 
-    /// Returns the redacted trace of the failing run, if the sweep failed.
+    /// Returns the auto-shrink outcome when shrinking ran after a failure.
     #[must_use]
-    pub const fn failing_trace(&self) -> Option<&trace::Trace> {
+    pub fn shrunk(&self) -> Option<&shrink::ShrinkOutcome> {
         match self {
             Self::AllPassed { .. } => None,
-            Self::BaselineFailed { outcome, .. } | Self::FailureFound { outcome, .. } => {
-                Some(outcome.trace())
+            Self::BaselineFailed { shrunk, .. } | Self::FailureFound { shrunk, .. } => {
+                shrunk.as_deref()
+            }
+        }
+    }
+
+    /// Returns the saved failing trace path, if `save_trace()` persisted one.
+    #[must_use]
+    pub fn trace_path(&self) -> Option<&Path> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed { trace_path, .. } | Self::FailureFound { trace_path, .. } => {
+                trace_path.as_deref()
+            }
+        }
+    }
+
+    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
+    /// trace otherwise.
+    #[must_use]
+    pub fn failing_trace(&self) -> Option<&trace::Trace> {
+        match self {
+            Self::AllPassed { .. } => None,
+            Self::BaselineFailed {
+                outcome, shrunk, ..
+            }
+            | Self::FailureFound {
+                outcome, shrunk, ..
+            } => shrunk
+                .as_deref()
+                .and_then(shrink::ShrinkOutcome::trace)
+                .or_else(|| Some(outcome.trace())),
+        }
+    }
+
+    /// Asserts that the baseline and every single-fault run passed the invariant.
+    #[track_caller]
+    pub fn assert_passed(&self) {
+        assert!(
+            self.is_passed(),
+            "expected sweep to pass, but failed: {}",
+            self.failure_reason().unwrap_or("unknown failure")
+        );
+    }
+
+    /// Asserts that the sweep discovered a baseline or single-fault violation.
+    #[track_caller]
+    pub fn assert_failed(&self) {
+        assert!(
+            self.is_failed(),
+            "expected sweep to fail, but all runs passed"
+        );
+    }
+
+    /// Attaches post-failure auto-shrink and saved-trace metadata.
+    pub(crate) fn attach_failure_artifacts(
+        &mut self,
+        shrunk_outcome: Option<shrink::ShrinkOutcome>,
+        saved_trace_path: Option<PathBuf>,
+    ) {
+        match self {
+            Self::AllPassed { .. } => {}
+            Self::BaselineFailed {
+                shrunk, trace_path, ..
+            }
+            | Self::FailureFound {
+                shrunk, trace_path, ..
+            } => {
+                *shrunk = shrunk_outcome.map(Box::new);
+                *trace_path = saved_trace_path;
             }
         }
     }
@@ -116,7 +195,7 @@ impl SweepOutcome {
 /// with optional site filtering and downsampling via [`fault::SweepFilter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepRunner {
-    fault_kinds: Vec<fault::FaultKind>,
+    fault_kinds: fault::FaultSet,
     policy: fault::FaultPolicy,
     filter: fault::SweepFilter,
 }
@@ -124,9 +203,9 @@ pub struct SweepRunner {
 impl SweepRunner {
     /// Creates a sweep runner testing each fault class in `fault_kinds` under `policy`.
     #[must_use]
-    pub const fn new(fault_kinds: Vec<fault::FaultKind>, policy: fault::FaultPolicy) -> Self {
+    pub fn new(fault_kinds: impl Into<fault::FaultSet>, policy: fault::FaultPolicy) -> Self {
         Self {
-            fault_kinds,
+            fault_kinds: fault_kinds.into(),
             policy,
             filter: fault::SweepFilter::new(),
         }
@@ -145,10 +224,10 @@ impl SweepRunner {
         &self.filter
     }
 
-    /// Returns the fault classes expanded during each sweep.
+    /// Returns the non-empty, deduplicated fault classes expanded during each sweep.
     #[must_use]
-    pub fn fault_kinds(&self) -> &[fault::FaultKind] {
-        &self.fault_kinds
+    pub const fn fault_kinds(&self) -> fault::FaultSet {
+        self.fault_kinds
     }
 
     /// Returns the isolation gating policy applied to generated fault plans.
@@ -227,12 +306,14 @@ impl SweepRunner {
             return Ok(SweepOutcome::BaselineFailed {
                 outcome: Box::new(baseline),
                 reason,
+                shrunk: None,
+                trace_path: None,
             });
         }
 
         let generator = fault::SweepGenerator::from_baseline_filtered(
             &baseline.broker.observed_sites,
-            &self.fault_kinds,
+            self.fault_kinds,
             self.policy,
             baseline.effective_isolation,
             &self.filter,
@@ -250,6 +331,8 @@ impl SweepRunner {
                     outcome: Box::new(outcome),
                     reason,
                     faults_tested,
+                    shrunk: None,
+                    trace_path: None,
                 });
             }
         }
@@ -306,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_stops_on_baseline_failure() {
         let runner = SweepRunner::new(
-            vec![fault::FaultKind::AmbiguousCommit],
+            fault::FaultKind::AmbiguousCommit,
             fault::FaultPolicy::strict(),
         );
         let mut calls = 0usize;
@@ -333,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_stops_at_first_failing_single_fault() {
         let runner = SweepRunner::new(
-            vec![fault::FaultKind::AmbiguousCommit],
+            fault::FaultKind::AmbiguousCommit,
             fault::FaultPolicy::strict(),
         );
         let sites = commit_sites();
@@ -383,7 +466,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_reports_all_passed_when_invariant_holds() {
         let runner = SweepRunner::new(
-            vec![fault::FaultKind::AmbiguousCommit],
+            fault::FaultKind::AmbiguousCommit,
             fault::FaultPolicy::strict(),
         );
         let sites = commit_sites();
@@ -415,7 +498,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_propagates_custom_error_type() {
         let runner = SweepRunner::new(
-            vec![fault::FaultKind::AmbiguousCommit],
+            fault::FaultKind::AmbiguousCommit,
             fault::FaultPolicy::strict(),
         );
 

@@ -14,6 +14,7 @@ use crate::{choice, fault, ids, lock_graph, observer, trace};
 
 /// Coarse row-count bucket distinguishing empty, singleton, and multi-row command results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RowCountBucket {
@@ -39,7 +40,7 @@ impl RowCountBucket {
 
 /// Normalized PostgreSQL `CommandComplete` bucket for coverage deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(from = "CommandBucketWire", into = "CommandBucketWire")]
 #[non_exhaustive]
 pub enum CommandBucket {
     /// `BEGIN` or `START TRANSACTION`.
@@ -66,6 +67,73 @@ pub enum CommandBucket {
     Copy(RowCountBucket),
     /// Any other command tag (DDL, `SET`, `MOVE`, `FETCH`, etc.).
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CommandBucketWire {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    Insert { rows: RowCountBucket },
+    Update { rows: RowCountBucket },
+    Delete { rows: RowCountBucket },
+    Merge { rows: RowCountBucket },
+    Select { rows: RowCountBucket },
+    Copy { rows: RowCountBucket },
+    Other,
+}
+
+impl From<CommandBucket> for CommandBucketWire {
+    fn from(bucket: CommandBucket) -> Self {
+        match bucket {
+            CommandBucket::Begin => Self::Begin,
+            CommandBucket::Commit => Self::Commit,
+            CommandBucket::Rollback => Self::Rollback,
+            CommandBucket::Savepoint => Self::Savepoint,
+            CommandBucket::Release => Self::Release,
+            CommandBucket::Insert(rows) => Self::Insert { rows },
+            CommandBucket::Update(rows) => Self::Update { rows },
+            CommandBucket::Delete(rows) => Self::Delete { rows },
+            CommandBucket::Merge(rows) => Self::Merge { rows },
+            CommandBucket::Select(rows) => Self::Select { rows },
+            CommandBucket::Copy(rows) => Self::Copy { rows },
+            CommandBucket::Other => Self::Other,
+        }
+    }
+}
+
+impl From<CommandBucketWire> for CommandBucket {
+    fn from(wire: CommandBucketWire) -> Self {
+        match wire {
+            CommandBucketWire::Begin => Self::Begin,
+            CommandBucketWire::Commit => Self::Commit,
+            CommandBucketWire::Rollback => Self::Rollback,
+            CommandBucketWire::Savepoint => Self::Savepoint,
+            CommandBucketWire::Release => Self::Release,
+            CommandBucketWire::Insert { rows } => Self::Insert(rows),
+            CommandBucketWire::Update { rows } => Self::Update(rows),
+            CommandBucketWire::Delete { rows } => Self::Delete(rows),
+            CommandBucketWire::Merge { rows } => Self::Merge(rows),
+            CommandBucketWire::Select { rows } => Self::Select(rows),
+            CommandBucketWire::Copy { rows } => Self::Copy(rows),
+            CommandBucketWire::Other => Self::Other,
+        }
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for CommandBucket {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommandBucket")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        CommandBucketWire::json_schema(generator)
+    }
 }
 
 impl CommandBucket {

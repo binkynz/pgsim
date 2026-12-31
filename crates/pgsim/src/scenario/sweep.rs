@@ -1,273 +1,204 @@
-//! Single-fault sweep builder and outcome types for [`super::Scenario`].
+//! Single-fault sweep configuration and builder for [`super::Scenario`].
 
 use std::{future::Future, path::PathBuf, sync::Arc};
 
-use pgsim_core::{fault, ids, trace};
+use pgsim_core::{fault, ids, policy::pct};
 
-use super::{AutoShrink, RunOptions, Scenario, ScenarioShrinkOutcome};
 use crate::{check, error, sim, sweep};
 
-/// Outcome returned by [`ScenarioSweep::run`] and [`ScenarioSweep::check`], pairing the sweep
-/// verdict with an optional delta-debugged outcome when auto-shrinking is enabled.
+/// Reusable configuration for [`super::Scenario::sweep_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ScenarioSweepOutcome {
-    /// Result of the baseline and single-fault sweep.
-    pub sweep: sweep::SweepOutcome,
-    /// Minimized candidate report and trace when `auto_shrink()` ran after a failure.
-    pub shrunk: Option<ScenarioShrinkOutcome>,
+pub struct SweepConfig {
+    /// Non-empty set of fault classes injected during the sweep.
+    pub faults: fault::FaultSet,
+    /// Isolation gating policy applied to generated fault plans.
+    pub fault_policy: fault::FaultPolicy,
+    /// Candidate site filter and run limit applied after the baseline run.
+    pub filter: fault::SweepFilter,
+    /// Optional PCT scheduler override for baseline and faulted runs.
+    pub pct: Option<pct::PctOptions>,
 }
 
-impl ScenarioSweepOutcome {
-    /// Returns `true` when the baseline and every single-fault run passed.
+impl SweepConfig {
+    /// Creates default sweep configuration testing all fault kinds exhaustively under
+    /// [`fault::FaultPolicy::strict`].
     #[must_use]
-    pub const fn is_passed(&self) -> bool {
-        self.sweep.is_passed()
-    }
-
-    /// Returns `true` when either the baseline or a single-fault run failed.
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        self.sweep.is_failed()
-    }
-
-    /// Returns the invariant violation message when the sweep failed.
-    #[must_use]
-    pub fn failure_reason(&self) -> Option<&str> {
-        self.sweep.failure_reason()
-    }
-
-    /// Returns the minimized trace when `auto_shrink()` produced one, or the initial failing
-    /// trace otherwise.
-    #[must_use]
-    pub fn failing_trace(&self) -> Option<&trace::Trace> {
-        self.shrunk
-            .as_ref()
-            .and_then(ScenarioShrinkOutcome::trace)
-            .or_else(|| self.sweep.failing_trace())
-    }
-}
-
-/// Builder configuring a single-fault sweep for a [`Scenario`].
-pub struct ScenarioSweep<'a> {
-    scenario: &'a Scenario,
-    fault_kinds: Vec<fault::FaultKind>,
-    fault_policy: fault::FaultPolicy,
-    pub(super) filter: fault::SweepFilter,
-    run: RunOptions,
-}
-
-impl<'a> ScenarioSweep<'a> {
-    pub(super) fn new(scenario: &'a Scenario) -> Self {
+    pub const fn new() -> Self {
         Self {
-            scenario,
-            fault_kinds: fault::FaultKind::ALL.to_vec(),
-            fault_policy: scenario.fault_policy,
+            faults: fault::FaultSet::ALL,
+            fault_policy: fault::FaultPolicy::strict(),
             filter: fault::SweepFilter::new(),
-            run: RunOptions::default(),
+            pct: None,
         }
     }
 
-    /// Restricts generated single-fault runs to `fault_kinds`.
+    /// Replaces the non-empty set of fault classes tested by the sweep.
     #[must_use]
-    pub fn faults(mut self, fault_kinds: impl IntoIterator<Item = fault::FaultKind>) -> Self {
-        self.fault_kinds = fault_kinds.into_iter().collect();
+    pub fn faults(mut self, faults: impl Into<fault::FaultSet>) -> Self {
+        self.faults = faults.into();
         self
     }
 
-    /// Restricts generated single-fault runs to the specified `workers`.
+    /// Sets the isolation gating policy applied to generated fault plans.
     #[must_use]
-    pub fn workers(mut self, workers: impl IntoIterator<Item = ids::WorkerId>) -> Self {
-        self.filter = self.filter.with_workers(workers);
+    pub const fn fault_policy(mut self, fault_policy: fault::FaultPolicy) -> Self {
+        self.fault_policy = fault_policy;
         self
     }
 
-    /// Restricts generated single-fault runs to the specified wire boundary `site_kinds`.
+    /// Replaces the candidate site filter component.
     #[must_use]
-    pub fn site_kinds(mut self, site_kinds: impl IntoIterator<Item = fault::SiteKind>) -> Self {
-        self.filter = self.filter.with_site_kinds(site_kinds);
+    pub fn target(mut self, site: fault::SiteFilter) -> Self {
+        self.filter = self.filter.with_site(site);
+        self
+    }
+
+    /// Replaces the run-limit and downsampling component.
+    #[must_use]
+    pub const fn limit(mut self, limit: fault::SweepLimit) -> Self {
+        self.filter.limit = limit;
+        self
+    }
+
+    /// Overrides the PCT scheduler options for baseline and faulted runs.
+    #[must_use]
+    pub const fn pct(mut self, options: pct::PctOptions) -> Self {
+        self.pct = Some(options);
+        self
+    }
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Builder configuring a single-fault sweep for a [`super::Scenario`].
+pub struct ScenarioSweep<'a> {
+    scenario: &'a super::Scenario<super::Ready>,
+    pub(super) config: SweepConfig,
+    run: super::RunOptions,
+}
+
+impl<'a> ScenarioSweep<'a> {
+    pub(super) const fn new(
+        scenario: &'a super::Scenario<super::Ready>,
+        config: SweepConfig,
+    ) -> Self {
+        Self {
+            scenario,
+            config,
+            run: super::RunOptions::new(),
+        }
+    }
+
+    /// Restricts generated single-fault runs to the non-empty `faults` set.
+    #[must_use]
+    pub fn faults(mut self, faults: impl Into<fault::FaultSet>) -> Self {
+        self.config.faults = faults.into();
+        self
+    }
+
+    /// Restricts candidate baseline sites using `site`.
+    #[must_use]
+    pub fn target(mut self, site: fault::SiteFilter) -> Self {
+        self.config.filter = self.config.filter.with_site(site);
+        self
+    }
+
+    /// Caps and optionally downsamples the expanded single-fault list.
+    #[must_use]
+    pub const fn limit(mut self, limit: fault::SweepLimit) -> Self {
+        self.config.filter.limit = limit;
+        self
+    }
+
+    /// Overrides the PCT preemption bound and yield budget for baseline and faulted runs.
+    #[must_use]
+    pub const fn pct(mut self, options: pct::PctOptions) -> Self {
+        self.config.pct = Some(options);
         self
     }
 
     /// Overrides the [`fault::FaultPolicy`] used for this sweep.
     #[must_use]
-    pub const fn policy(mut self, fault_policy: fault::FaultPolicy) -> Self {
-        self.fault_policy = fault_policy;
-        self
-    }
-
-    /// Sets the [`fault::SweepFilter`] restricting candidate sites and fault budget.
-    #[must_use]
-    pub fn filter(mut self, filter: fault::SweepFilter) -> Self {
-        self.filter = filter;
-        self
-    }
-
-    /// Adds the redacted fingerprint of `sql` to the sweep filter.
-    #[must_use]
-    pub fn sql(mut self, sql: &str) -> Self {
-        self.filter = self.filter.with_sql(sql);
-        self
-    }
-
-    /// Adds redacted fingerprints for all SQL strings in `queries` to the sweep filter.
-    #[must_use]
-    pub fn sql_list<'q>(mut self, queries: impl IntoIterator<Item = &'q str>) -> Self {
-        self.filter = self.filter.with_sql_list(queries);
-        self
-    }
-
-    /// Caps the number of generated single-fault runs after filtering and expansion.
-    #[must_use]
-    pub const fn max_faults(mut self, max_faults: usize) -> Self {
-        self.filter.max_faults = Some(max_faults);
-        self
-    }
-
-    /// Selects the downsampling strategy used when `max_faults` trims the expanded fault list.
-    #[must_use]
-    pub const fn sampling(mut self, sampling: fault::SamplingStrategy) -> Self {
-        self.filter.sampling = sampling;
-        self
-    }
-
-    /// Excludes pure transaction-control executable queries from this sweep (default).
-    #[must_use]
-    pub fn skip_tx_control(mut self) -> Self {
-        self.filter = self.filter.skip_tx_control();
-        self
-    }
-
-    /// Includes pure transaction-control executable queries in this sweep.
-    #[must_use]
-    pub fn include_tx_control(mut self) -> Self {
-        self.filter = self.filter.include_tx_control();
-        self
-    }
-
-    /// Configures how [`Self::check`] and [`Self::run`] handle worker errors.
-    ///
-    /// [`Self::check`] defaults to [`check::WorkerErrorHandling::Fail`], while [`Self::run`]
-    /// defaults to [`check::WorkerErrorHandling::Ignore`] so callers can inspect
-    /// [`sim::SimOutcome::failed_workers`] unless overridden here.
-    #[must_use]
-    pub const fn worker_errors(mut self, handling: check::WorkerErrorHandling) -> Self {
-        self.run.worker_errors = Some(handling);
-        self
-    }
-
-    /// Allows worker errors to reach the [`Self::check`] or [`Self::run`] closure instead of
-    /// failing immediately.
-    #[must_use]
-    pub const fn allow_worker_errors(mut self) -> Self {
-        self.run.worker_errors = Some(check::WorkerErrorHandling::Ignore);
+    pub const fn fault_policy(mut self, fault_policy: fault::FaultPolicy) -> Self {
+        self.config.fault_policy = fault_policy;
         self
     }
 
     /// Automatically runs delta-debugging shrinking if the sweep discovers a failing run.
     #[must_use]
     pub const fn auto_shrink(mut self) -> Self {
-        self.run.auto_shrink = AutoShrink::Enabled;
+        self.run.auto_shrink = super::AutoShrink::Enabled;
         self
     }
 
-    /// Saves the failing `.trace` v1 JSON file atomically to `path` when the sweep stops on a
-    /// failure.
+    /// Saves the failing `.trace` v1 JSON file atomically to `path` when the sweep fails.
     ///
-    /// The initial failing trace is written immediately after the sweep fails. If
-    /// [`Self::auto_shrink`] is also enabled and captures a minimized reproducing trace, `path`
-    /// is atomically overwritten with that minimized trace once shrinking completes.
+    /// If [`Self::auto_shrink`] also captures a strictly smaller reproducing trace, `path` is
+    /// atomically overwritten with that minimized trace once shrinking completes.
     #[must_use]
     pub fn save_trace(mut self, path: impl Into<PathBuf>) -> Self {
         self.run.trace_path = Some(path.into());
         self
     }
 
-    /// Executes the sweep against a high-level [`check::CheckContext`] invariant returning any
-    /// [`check::IntoInvariant`].
-    ///
-    /// By default, worker errors fail the run immediately without invoking `invariant`; call
-    /// [`Self::allow_worker_errors`] to inspect worker errors inside the closure.
-    ///
-    /// # Errors
-    ///
-    /// Propagates proxy, scheduler, check-closure, or trace file I/O errors.
-    pub async fn check<Inv, InvFut, Ret>(
-        self,
-        invariant: Inv,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
-    where
-        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
-        InvFut: Future<Output = Ret> + Send,
-        Ret: check::IntoInvariant,
-    {
-        let upstream = self.scenario.config.proxy.upstream.clone();
-        let worker_errors = self
-            .run
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Fail);
-        let invariant = Arc::new(invariant);
+    /// Configures how [`Self::check`] handles worker errors (defaults to
+    /// [`check::WorkerErrors::Fail`]).
+    #[must_use]
+    pub const fn worker_errors(mut self, handling: check::WorkerErrors) -> Self {
+        self.run.worker_errors = handling;
+        self
+    }
 
-        self.run_inner(move |outcome| {
-            let upstream = upstream.clone();
-            let invariant = Arc::clone(&invariant);
-            async move { check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await }
-        })
-        .await
+    /// Allows worker errors to reach the [`Self::check`] closure instead of failing immediately.
+    #[must_use]
+    pub const fn allow_worker_errors(mut self) -> Self {
+        self.run.worker_errors = check::WorkerErrors::Allow;
+        self
     }
 
     /// Executes the sweep against `invariant`.
     ///
-    /// By default, worker outcomes are passed to `invariant` via [`sim::SimOutcome`]
-    /// (`all_workers_ok()` / `failed_workers()`) so callers decide whether a worker error under
-    /// fault injection violates the invariant. Call
-    /// [`Self::worker_errors`]`(`[`check::WorkerErrorHandling::Fail`]`)` to short-circuit on
-    /// worker errors without invoking `invariant`.
-    ///
     /// # Errors
     ///
-    /// Propagates proxy, scheduler, or trace file I/O errors.
-    pub async fn run<Inv, InvFut>(
+    /// Propagates setup, proxy, scheduler, check-closure, or trace file I/O errors.
+    pub async fn check<Inv, InvFut>(
         self,
         invariant: Inv,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
+    ) -> Result<sweep::SweepOutcome, error::SimError>
     where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = sweep::InvariantStatus> + Send,
+        Inv: Fn(check::CheckContext) -> InvFut + Send + Sync,
+        InvFut: Future<Output = check::CheckResult> + Send,
     {
-        let worker_errors = self
-            .run
-            .worker_errors
-            .unwrap_or(check::WorkerErrorHandling::Ignore);
+        self.scenario.run_setup_sql_once().await?;
+
+        let upstream = self.scenario.config.proxy.upstream.clone();
+        let worker_errors = self.run.worker_errors;
         let invariant = Arc::new(invariant);
-
-        self.run_inner(move |outcome| {
+        let eval_fallible = move |outcome: sim::SimOutcome| {
+            let upstream = upstream.clone();
             let invariant = Arc::clone(&invariant);
-            async move { Ok(super::eval_run_invariant(&*invariant, worker_errors, outcome).await) }
-        })
-        .await
-    }
+            async move { check::evaluate_check(outcome, upstream, worker_errors, &*invariant).await }
+        };
 
-    async fn run_inner<Inv, InvFut>(
-        self,
-        eval_fallible: Inv,
-    ) -> Result<ScenarioSweepOutcome, error::SimError>
-    where
-        Inv: Fn(sim::SimOutcome) -> InvFut + Send + Sync,
-        InvFut: Future<Output = Result<sweep::InvariantStatus, error::SimError>> + Send,
-    {
-        let runner =
-            sweep::SweepRunner::new(self.fault_kinds, self.fault_policy).with_filter(self.filter);
-        let sweep_outcome = runner
+        let pct_options = self.config.pct.unwrap_or(self.scenario.pct);
+        let fault_policy = self.config.fault_policy;
+        let lock_observation = self.scenario.config.proxy.lock_observation;
+        let runner = sweep::SweepRunner::new(self.config.faults, fault_policy)
+            .with_filter(self.config.filter);
+        let mut sweep_outcome = runner
             .try_run_async(
                 |maybe_plan| {
                     let fault_plan = maybe_plan
-                        .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), self.fault_policy));
+                        .unwrap_or_else(|| fault::FaultPlan::new(Vec::new(), fault_policy));
                     let seed = self.scenario.config.seed;
-                    let lock_obs = self.scenario.config.proxy.lock_observation;
                     let builder = self
                         .scenario
-                        .builder(seed, lock_obs)
+                        .builder_with_pct(seed, lock_observation, pct_options)
                         .fault_injector(fault_plan);
 
                     async move { builder.run().await }
@@ -276,18 +207,23 @@ impl<'a> ScenarioSweep<'a> {
             )
             .await?;
 
-        let shrunk = super::finalize_failing_run(
+        let shrink_ctx = super::ShrinkContext {
+            lock_observation,
+            fault_policy,
+            pct_options,
+            estimated_steps: ids::EstimatedSteps::DEFAULT,
+        };
+        let (shrunk, saved_path) = super::finalize_failing_run(
             self.scenario,
-            self.scenario.config.proxy.lock_observation,
+            shrink_ctx,
             &self.run,
             sweep_outcome.failing_trace(),
             &eval_fallible,
         )
         .await?;
 
-        Ok(ScenarioSweepOutcome {
-            sweep: sweep_outcome,
-            shrunk,
-        })
+        sweep_outcome.attach_failure_artifacts(shrunk, saved_path);
+
+        Ok(sweep_outcome)
     }
 }

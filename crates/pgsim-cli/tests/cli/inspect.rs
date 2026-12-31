@@ -7,7 +7,7 @@ use pgsim::core::{fault, ids, policy, trace};
 use crate::output;
 
 #[test]
-fn inspect_outputs_valid_json_for_valid_trace() {
+fn inspect_outputs_trace_directly_under_data() {
     let w1 = ids::WorkerId(1);
     let recorded = trace::Trace::new(
         ids::Seed(11),
@@ -50,32 +50,35 @@ fn inspect_outputs_valid_json_for_valid_trace() {
         out.status
     );
 
-    let env: output::CommandEnvelope<output::InspectOutputJson> =
-        serde_json::from_str(&stdout).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        raw.get("format_version").is_none(),
+        "format_version must live under data, not top level"
+    );
+    assert_eq!(raw["data"]["format_version"], 1);
+    assert_eq!(raw["data"]["events"][0]["type"], "step");
+    assert_eq!(raw["data"]["events"][1]["type"], "fault_injected");
+
+    let env: output::CommandEnvelope<trace::Trace> = serde_json::from_value(raw).unwrap();
     assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
     assert_eq!(env.command, "inspect");
     assert_eq!(env.outcome, "ok");
-    assert_eq!(env.payload.format_version, 1);
-    assert_eq!(env.payload.seed, ids::Seed(11));
-    assert_eq!(env.payload.mode, policy::ExplorationMode::Pct);
-    assert_eq!(env.payload.workers.len(), 1);
-    assert_eq!(env.payload.faults.len(), 1);
-    assert_eq!(env.payload.events.len(), 2);
+    assert_eq!(env.data.format_version(), 1);
+    assert_eq!(env.data.seed(), ids::Seed(11));
+    assert_eq!(env.data.mode(), policy::ExplorationMode::Pct);
+    assert_eq!(env.data.workers().len(), 1);
+    assert_eq!(env.data.faults().len(), 1);
+    assert_eq!(env.data.events().len(), 2);
 
     let json_flag_out = Command::new(env!("CARGO_BIN_EXE_pgsim"))
         .args(["inspect", file.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
-    let json_flag_stdout = String::from_utf8_lossy(&json_flag_out.stdout);
-    let json_flag_stderr = String::from_utf8_lossy(&json_flag_out.stderr);
-    assert!(
-        json_flag_out.status.success(),
-        "expected exit 0 with --json, got {:?}\nstdout:\n{json_flag_stdout}\nstderr:\n{json_flag_stderr}",
-        json_flag_out.status
+    assert_eq!(
+        json_flag_out.status.code(),
+        Some(2),
+        "removed --json flag should exit 2"
     );
-    let reparsed: output::CommandEnvelope<output::InspectOutputJson> =
-        serde_json::from_str(&json_flag_stdout).unwrap();
-    assert_eq!(reparsed.payload.seed, ids::Seed(11));
 }
 
 #[test]

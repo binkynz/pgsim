@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-import { explore, sweep } from "../../sdks/typescript/src/index.ts";
+import { ProxySidecar, explore, shrink, sweep } from "../../sdks/typescript/src/index.ts";
 import type { ExploreResult, SweepResult } from "../../sdks/typescript/src/index.ts";
 
 import { MODES, SCENARIOS, parseCliArgs, resetSqlForScenario } from "./scenarios.ts";
@@ -169,7 +173,7 @@ test("live conformance: all five scenarios fail buggy and pass fixed", async (t)
 
         if (mode === "buggy") {
           assert.equal(result.ok, false, `${scenario}/buggy should fail: ${JSON.stringify(result.raw)}`);
-          assert.equal(result.status, "failure_found", `${scenario}/buggy status`);
+          assert.equal(result.outcome, "failure_found", `${scenario}/buggy outcome`);
           const expectedReasons: Record<ScenarioName, readonly string[]> = {
             "01-lost-update": ["lost update"],
             "02-write-skew": ["write skew"],
@@ -193,12 +197,106 @@ test("live conformance: all five scenarios fail buggy and pass fixed", async (t)
           }
         } else {
           assert.equal(result.ok, true, `${scenario}/fixed should pass: ${JSON.stringify(result.raw)}`);
-          assert.equal(result.status, "all_passed", `${scenario}/fixed status`);
+          assert.equal(result.outcome, "all_passed", `${scenario}/fixed outcome`);
         }
       } finally {
         await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
         await admin.end();
       }
     }
+  }
+});
+
+test("live catch -> shrink -> replay loop on lost update", async (t) => {
+  const pgsimBin = process.env.PGSIM_BIN;
+  const dbUrl = process.env.PGSIM_TEST_DATABASE_URL;
+  if (!pgsimBin || !dbUrl) {
+    t.skip("PGSIM_BIN and PGSIM_TEST_DATABASE_URL are required for live tests");
+    return;
+  }
+
+  let pg: {
+    Client: new (cfg: { connectionString: string }) => {
+      connect(): Promise<void>;
+      query(sql: string): Promise<unknown>;
+      end(): Promise<void>;
+    };
+  };
+  try {
+    const mod = (await import("pg")) as Record<string, unknown>;
+    pg = ((mod.default as Record<string, unknown> | undefined) ?? mod) as typeof pg;
+  } catch {
+    t.skip("pg driver is not installed");
+    return;
+  }
+
+  const execFileAsync = promisify(execFile);
+  const schema = `pgsim_ts_csr_${randomBytes(5).toString("hex")}`;
+  const scopedUpstream = withSearchPath(dbUrl, schema);
+  const resetSql = resetSqlForScenario("01-lost-update");
+  const cmd = harnessCommand("01-lost-update", "buggy");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgsim-ts-csr-"));
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  try {
+    const rawTrace = path.join(tmpDir, "failing.trace");
+    const minTrace = path.join(tmpDir, "minimal.trace");
+
+    const caught = await explore(cmd, {
+      binary: pgsimBin,
+      upstream: scopedUpstream,
+      resetSql,
+      maxChoiceRuns: 1,
+      maxDporRuns: 16,
+      traceOut: rawTrace,
+      timeoutMs: 120_000,
+    });
+    assert.equal(caught.ok, false);
+    assert.equal(caught.outcome, "failure_found");
+    assert.equal(fs.existsSync(rawTrace), true);
+
+    const shrunk = await shrink(rawTrace, cmd, {
+      binary: pgsimBin,
+      upstream: scopedUpstream,
+      resetSql,
+      traceOut: minTrace,
+      timeoutMs: 120_000,
+    });
+    assert.equal(shrunk.ok, true);
+    assert.equal(shrunk.outcome, "reproduced");
+    assert.equal(fs.existsSync(minTrace), true);
+
+    const replay = await ProxySidecar.replay(minTrace, {
+      binary: pgsimBin,
+      upstream: scopedUpstream,
+      resetSql,
+    });
+    try {
+      let exitCode = 0;
+      try {
+        await execFileAsync(cmd[0], cmd.slice(1), {
+          env: {
+            ...process.env,
+            PGSIM_PROXY_ADDR: replay.proxyListen,
+            PGSIM_PROXY_URL: replay.connectionUrl(scopedUpstream, "pgsim:replay"),
+            PGSIM_RPC_ADDR: replay.rpcListen,
+            PGSIM_UPSTREAM_URL: scopedUpstream,
+            PGSIM_RUN_INDEX: "0",
+            PGSIM_PHASE: "shrink",
+            ...(shrunk.workers.length > 0 ? { PGSIM_WORKERS: shrunk.workers.join(",") } : {}),
+          },
+        });
+      } catch (err) {
+        exitCode = typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1;
+      }
+      assert.notEqual(exitCode, 0, "expected replayed minimal trace to reproduce lost update");
+    } finally {
+      await replay.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
   }
 });

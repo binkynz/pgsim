@@ -25,6 +25,7 @@ impl fmt::Display for CorpusId {
 
 /// Complete mutable input defining one coverage-guided simulation run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct EvolutionInput {
     /// Deterministic seed driving PCT priorities and change points.
@@ -38,6 +39,11 @@ pub struct EvolutionInput {
     /// Forced `any()` choice prefix replayed by [`choice::ChoiceTape`].
     pub choice_prefix: Vec<choice::ChoiceValue>,
     /// Optional per-step worker overrides applied ahead of PCT when the target is runnable.
+    #[serde(with = "step_map_serde")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "step_map_serde::json_schema")
+    )]
     pub preemption_overrides: BTreeMap<ids::StepIndex, ids::WorkerId>,
 }
 
@@ -273,5 +279,123 @@ impl<'a> IntoIterator for &'a Corpus {
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter()
+    }
+}
+
+/// Canonical decimal-key serde and JSON Schema adapter for step-indexed override maps.
+mod step_map_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    use crate::ids;
+
+    fn is_canonical_decimal(key: &str) -> bool {
+        key == "0"
+            || (matches!(key.as_bytes().first(), Some(b'1'..=b'9'))
+                && key.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    pub(super) fn serialize<S>(
+        map: &BTreeMap<ids::StepIndex, ids::WorkerId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let encoded: BTreeMap<String, ids::WorkerId> = map
+            .iter()
+            .map(|(step, worker)| (step.get().to_string(), *worker))
+            .collect();
+
+        encoded.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<ids::StepIndex, ids::WorkerId>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, ids::WorkerId>::deserialize(deserializer)?;
+        let mut decoded = BTreeMap::new();
+
+        for (key, worker) in raw {
+            if !is_canonical_decimal(&key) {
+                return Err(D::Error::custom(format!(
+                    "invalid step index key `{key}`: expected canonical non-negative decimal"
+                )));
+            }
+
+            let step = key.parse::<u64>().map_err(|err| {
+                D::Error::custom(format!("invalid step index key `{key}`: {err}"))
+            })?;
+
+            decoded.insert(ids::StepIndex(step), worker);
+        }
+
+        Ok(decoded)
+    }
+
+    #[cfg(feature = "schema")]
+    pub(super) fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let value_schema = generator.subschema_for::<ids::WorkerId>();
+
+        schemars::json_schema!({
+            "type": "object",
+            "propertyNames": {
+                "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "additionalProperties": value_schema,
+            "description": "Map of canonical non-negative decimal StepIndex keys (0..=u64::MAX) to WorkerId values."
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input(overrides: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "seed": 1,
+            "max_preemptions": 2,
+            "yield_budget": 16,
+            "faults": [],
+            "choice_prefix": [],
+            "preemption_overrides": overrides
+        })
+    }
+
+    #[test]
+    fn preemption_overrides_accepts_canonical_keys_only() {
+        let ok: EvolutionInput = serde_json::from_value(sample_input(serde_json::json!({
+            "0": 1,
+            "3": 2
+        })))
+        .unwrap();
+
+        assert_eq!(
+            ok.preemption_overrides.get(&ids::StepIndex(0)),
+            Some(&ids::WorkerId(1))
+        );
+        assert_eq!(
+            ok.preemption_overrides.get(&ids::StepIndex(3)),
+            Some(&ids::WorkerId(2))
+        );
+
+        let reencoded = serde_json::to_value(&ok).unwrap();
+        assert_eq!(
+            reencoded["preemption_overrides"],
+            serde_json::json!({ "0": 1, "3": 2 })
+        );
+
+        for bad_key in ["00", "01", "+1", "-1", "18446744073709551616", "abc", ""] {
+            let mut map = serde_json::Map::new();
+            map.insert(bad_key.to_owned(), serde_json::json!(1));
+            let res: Result<EvolutionInput, _> =
+                serde_json::from_value(sample_input(serde_json::Value::Object(map)));
+            assert!(res.is_err(), "expected key `{bad_key}` to be rejected");
+        }
     }
 }

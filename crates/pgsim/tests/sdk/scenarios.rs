@@ -157,7 +157,7 @@ async fn ambiguous_commit_sweep_shrink_and_replay() {
         let all_workers = BTreeSet::from([ids::WorkerId(1), ids::WorkerId(2), ids::WorkerId(3)]);
         let seed = ids::Seed(2026);
         let sweeper = sweep::SweepRunner::new(
-            vec![fault::FaultKind::AmbiguousCommit],
+            fault::FaultKind::AmbiguousCommit,
             fault::FaultPolicy::strict(),
         );
 

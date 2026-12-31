@@ -10,10 +10,12 @@ import (
 var (
 	scheduledFaultKeys  = map[string]struct{}{"worker": {}, "site_index": {}, "kind": {}}
 	triggeredFaultKeys  = map[string]struct{}{"worker": {}, "site_index": {}, "kind": {}, "site_kind": {}, "sql_fingerprint": {}, "isolation": {}}
-	choiceDecisionKeys  = map[string]struct{}{"index": {}, "worker": {}, "domain": {}, "value": {}}
-	preemptionPointKeys = map[string]struct{}{"step": {}, "next_worker": {}}
-	nextCommandsKeys    = map[string]struct{}{"inspect": {}, "replay": {}, "shrink": {}}
-	evolutionInputKeys  = map[string]struct{}{"seed": {}, "max_preemptions": {}, "yield_budget": {}, "faults": {}, "choice_prefix": {}, "preemption_overrides": {}}
+	choiceDecisionKeys      = map[string]struct{}{"index": {}, "worker": {}, "domain_len": {}, "value": {}}
+	preemptionPointKeys     = map[string]struct{}{"step": {}, "next_worker": {}}
+	nextCommandsKeys        = map[string]struct{}{"inspect": {}, "replay": {}, "shrink": {}}
+	shrunkReproducedKeys    = map[string]struct{}{"outcome": {}, "initial_size": {}, "final_size": {}, "evaluations": {}, "workers": {}, "faults": {}, "preemptions": {}, "choices": {}}
+	shrunkNotReproducedKeys = map[string]struct{}{"outcome": {}, "initial_size": {}, "evaluations": {}}
+	evolutionInputKeys      = map[string]struct{}{"seed": {}, "max_preemptions": {}, "yield_budget": {}, "faults": {}, "choice_prefix": {}, "preemption_overrides": {}}
 )
 
 func checkCLIEnvelope(subcommand string, stdout, stderr []byte, exitCode int) (map[string]json.RawMessage, []byte, string, uint64, error) {
@@ -64,8 +66,16 @@ func checkCLIEnvelope(subcommand string, stdout, stderr []byte, exitCode int) (m
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
+	rawData, err := reqField(fields, "data", "pgsim "+subcommand)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	dataFields, err := parseStrictObjectMap(rawData, "pgsim "+subcommand+".data")
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
 
-	return fields, trimmed, outcome, durationMS, nil
+	return dataFields, trimmed, outcome, durationMS, nil
 }
 
 func isJSONNull(raw json.RawMessage) bool {
@@ -217,18 +227,6 @@ func optParsed[T any](fields map[string]json.RawMessage, key, context string, pa
 	return parsed, true, nil
 }
 
-func reqBool(fields map[string]json.RawMessage, key, context string) (bool, error) {
-	raw, err := reqField(fields, key, context)
-	if err != nil {
-		return false, err
-	}
-	var v bool
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return false, fmt.Errorf("%s: field %q must be a boolean", context, key)
-	}
-	return v, nil
-}
-
 func parseStrictArray(raw json.RawMessage, context string) ([]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
@@ -356,7 +354,7 @@ func parseChoiceDecisionArray(fields map[string]json.RawMessage, key, context st
 		if err != nil {
 			return nil, err
 		}
-		domain, err := reqMinInt(itemFields, "domain", itemCtx, 1)
+		domainLen, err := reqMinInt(itemFields, "domain_len", itemCtx, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -364,10 +362,10 @@ func parseChoiceDecisionArray(fields map[string]json.RawMessage, key, context st
 		if err != nil {
 			return nil, err
 		}
-		if value >= domain {
-			return nil, fmt.Errorf("%s: value (%d) must be < domain (%d)", itemCtx, value, domain)
+		if value >= domainLen {
+			return nil, fmt.Errorf("%s: value (%d) must be < domain_len (%d)", itemCtx, value, domainLen)
 		}
-		out = append(out, ChoiceDecision{Index: idx, Worker: WorkerID(worker), Domain: domain, Value: value})
+		out = append(out, ChoiceDecision{Index: idx, Worker: WorkerID(worker), DomainLen: domainLen, Value: value})
 	}
 	return out, nil
 }
@@ -549,30 +547,113 @@ func parseEvolutionInput(raw json.RawMessage, context string) (*EvolutionInput, 
 	}, nil
 }
 
-func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, *NextCommands, error) {
+func parseShrunkSummary(raw json.RawMessage, context string) (*ShrunkSummary, error) {
+	fields, err := parseStrictObjectMap(raw, context)
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := reqString(fields, "outcome", context, true)
+	if err != nil {
+		return nil, err
+	}
+	if outcome == "not_reproduced" {
+		if err := validateAllowedMapKeys(fields, shrunkNotReproducedKeys, context); err != nil {
+			return nil, err
+		}
+		initialSize, err := reqMinInt(fields, "initial_size", context, 0)
+		if err != nil {
+			return nil, err
+		}
+		evaluations, err := reqMinInt(fields, "evaluations", context, 0)
+		if err != nil {
+			return nil, err
+		}
+		return &ShrunkSummary{
+			Outcome:     outcome,
+			InitialSize: initialSize,
+			Evaluations: evaluations,
+		}, nil
+	}
+	if outcome != "reproduced" {
+		return nil, fmt.Errorf("%s: unexpected outcome %q", context, outcome)
+	}
+	if err := validateAllowedMapKeys(fields, shrunkReproducedKeys, context); err != nil {
+		return nil, err
+	}
+	initialSize, err := reqMinInt(fields, "initial_size", context, 0)
+	if err != nil {
+		return nil, err
+	}
+	finalSize, err := reqMinInt(fields, "final_size", context, 0)
+	if err != nil {
+		return nil, err
+	}
+	evaluations, err := reqMinInt(fields, "evaluations", context, 0)
+	if err != nil {
+		return nil, err
+	}
+	workers, err := parseWorkerIDArray(fields, "workers", context)
+	if err != nil {
+		return nil, err
+	}
+	faults, err := parseScheduledFaultArray(fields, "faults", context)
+	if err != nil {
+		return nil, err
+	}
+	preemptions, err := parsePreemptionPointArray(fields, "preemptions", context)
+	if err != nil {
+		return nil, err
+	}
+	choices, err := parseChoiceDecisionArray(fields, "choices", context)
+	if err != nil {
+		return nil, err
+	}
+	return &ShrunkSummary{
+		Outcome:     outcome,
+		InitialSize: initialSize,
+		FinalSize:   &finalSize,
+		Evaluations: evaluations,
+		Workers:     workers,
+		Faults:      faults,
+		Preemptions: preemptions,
+		Choices:     choices,
+	}, nil
+}
+
+func parseEnvelopeDiagnostics(fields map[string]json.RawMessage, context string) (string, string, *int, *NextCommands, *ShrunkSummary, error) {
 	stdoutTail, _, err := optString(fields, "harness_stdout_tail", context)
 	if err != nil {
-		return "", "", nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 	stderrTail, _, err := optString(fields, "harness_stderr_tail", context)
 	if err != nil {
-		return "", "", nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 	exitCode, err := optInt(fields, "harness_exit_code", context)
 	if err != nil {
-		return "", "", nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 	var nextCmds *NextCommands
 	if rawNext, ok := fields["next_commands"]; ok {
 		if isJSONNull(rawNext) {
-			return "", "", nil, nil, fmt.Errorf("%s: field \"next_commands\" must not be null", context)
+			return "", "", nil, nil, nil, fmt.Errorf("%s: field \"next_commands\" must not be null", context)
 		}
 		nextCmds, err = parseNextCommands(rawNext, context+".next_commands")
 		if err != nil {
-			return "", "", nil, nil, err
+			return "", "", nil, nil, nil, err
 		}
 	}
-	return stdoutTail, stderrTail, exitCode, nextCmds, nil
+	var shrunk *ShrunkSummary
+	if rawShrunk, ok := fields["shrunk"]; ok {
+		if isJSONNull(rawShrunk) {
+			return "", "", nil, nil, nil, fmt.Errorf("%s: field \"shrunk\" must not be null", context)
+		}
+		shrunk, err = parseShrunkSummary(rawShrunk, context+".shrunk")
+		if err != nil {
+			return "", "", nil, nil, nil, err
+		}
+	}
+	return stdoutTail, stderrTail, exitCode, nextCmds, shrunk, nil
 }
 
 func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, error) {
@@ -581,15 +662,8 @@ func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, err
 	if err != nil {
 		return ExploreResult{}, err
 	}
-	status, err := reqString(fields, "status", ctx, true)
-	if err != nil {
-		return ExploreResult{}, err
-	}
-	if status != "all_passed" && status != "failure_found" {
-		return ExploreResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
-	}
-	if outcome != status {
-		return ExploreResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	if outcome != "all_passed" && outcome != "failure_found" {
+		return ExploreResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
 	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
 	if err != nil {
@@ -631,17 +705,16 @@ func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, err
 	if err != nil {
 		return ExploreResult{}, err
 	}
-	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	stdoutTail, stderrTail, harnessExit, nextCmds, shrunk, err := parseEnvelopeDiagnostics(fields, ctx)
 	if err != nil {
 		return ExploreResult{}, err
 	}
 	return ExploreResult{
-		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		OK:                exitCode == 0 && outcome == "all_passed",
 		ExitCode:          exitCode,
 		SchemaVersion:     CLISchemaVersion,
 		Command:           "explore",
 		Outcome:           outcome,
-		Status:            status,
 		DurationMS:        durationMS,
 		RunsExecuted:      runsExecuted,
 		PrunedBranches:    prunedBranches,
@@ -657,6 +730,7 @@ func parseExploreResult(stdout, stderr []byte, exitCode int) (ExploreResult, err
 		HarnessStderrTail: stderrTail,
 		HarnessExitCode:   harnessExit,
 		NextCommands:      nextCmds,
+		Shrunk:            shrunk,
 		Raw:               bytes.Clone(trimmed),
 	}, nil
 }
@@ -667,15 +741,8 @@ func parseSweepResult(stdout, stderr []byte, exitCode int) (SweepResult, error) 
 	if err != nil {
 		return SweepResult{}, err
 	}
-	status, err := reqString(fields, "status", ctx, true)
-	if err != nil {
-		return SweepResult{}, err
-	}
-	if status != "all_passed" && status != "baseline_failed" && status != "failure_found" {
-		return SweepResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
-	}
-	if outcome != status {
-		return SweepResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	if outcome != "all_passed" && outcome != "baseline_failed" && outcome != "failure_found" {
+		return SweepResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
 	faultsTested, err := reqMinInt(fields, "faults_tested", ctx, 0)
 	if err != nil {
@@ -726,17 +793,16 @@ func parseSweepResult(stdout, stderr []byte, exitCode int) (SweepResult, error) 
 	if err != nil {
 		return SweepResult{}, err
 	}
-	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	stdoutTail, stderrTail, harnessExit, nextCmds, shrunk, err := parseEnvelopeDiagnostics(fields, ctx)
 	if err != nil {
 		return SweepResult{}, err
 	}
 	return SweepResult{
-		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		OK:                exitCode == 0 && outcome == "all_passed",
 		ExitCode:          exitCode,
 		SchemaVersion:     CLISchemaVersion,
 		Command:           "sweep",
 		Outcome:           outcome,
-		Status:            status,
 		DurationMS:        durationMS,
 		FaultsTested:      faultsTested,
 		Reason:            reason,
@@ -751,6 +817,7 @@ func parseSweepResult(stdout, stderr []byte, exitCode int) (SweepResult, error) 
 		HarnessStderrTail: stderrTail,
 		HarnessExitCode:   harnessExit,
 		NextCommands:      nextCmds,
+		Shrunk:            shrunk,
 		Raw:               bytes.Clone(trimmed),
 	}, nil
 }
@@ -761,15 +828,8 @@ func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
 	if err != nil {
 		return FuzzResult{}, err
 	}
-	status, err := reqString(fields, "status", ctx, true)
-	if err != nil {
-		return FuzzResult{}, err
-	}
-	if status != "all_passed" && status != "failure_found" {
-		return FuzzResult{}, fmt.Errorf("%s: unexpected status %q", ctx, status)
-	}
-	if outcome != status {
-		return FuzzResult{}, fmt.Errorf("%s: outcome %q contradicts status %q", ctx, outcome, status)
+	if outcome != "all_passed" && outcome != "failure_found" {
+		return FuzzResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
 	runsExecuted, err := reqMinInt(fields, "runs_executed", ctx, 0)
 	if err != nil {
@@ -783,7 +843,7 @@ func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
 	if err != nil {
 		return FuzzResult{}, err
 	}
-	totalFeatures, err := reqMinInt(fields, "total_features", ctx, 0)
+	coverageFeatures, err := reqMinInt(fields, "coverage_features", ctx, 0)
 	if err != nil {
 		return FuzzResult{}, err
 	}
@@ -825,22 +885,21 @@ func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
 	if err != nil {
 		return FuzzResult{}, err
 	}
-	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
+	stdoutTail, stderrTail, harnessExit, nextCmds, shrunk, err := parseEnvelopeDiagnostics(fields, ctx)
 	if err != nil {
 		return FuzzResult{}, err
 	}
 	return FuzzResult{
-		OK:                exitCode == 0 && outcome == "all_passed" && status == "all_passed",
+		OK:                exitCode == 0 && outcome == "all_passed",
 		ExitCode:          exitCode,
 		SchemaVersion:     CLISchemaVersion,
 		Command:           "fuzz",
 		Outcome:           outcome,
-		Status:            status,
 		DurationMS:        durationMS,
 		RunsExecuted:      runsExecuted,
 		RunsAttempted:     runsAttempted,
 		CorpusSize:        corpusSize,
-		TotalFeatures:     totalFeatures,
+		CoverageFeatures:  coverageFeatures,
 		RunIndex:          runIndex,
 		Reason:            reason,
 		Input:             input,
@@ -853,6 +912,7 @@ func parseFuzzResult(stdout, stderr []byte, exitCode int) (FuzzResult, error) {
 		HarnessStderrTail: stderrTail,
 		HarnessExitCode:   harnessExit,
 		NextCommands:      nextCmds,
+		Shrunk:            shrunk,
 		Raw:               bytes.Clone(trimmed),
 	}, nil
 }
@@ -866,22 +926,28 @@ func parseShrinkResult(stdout, stderr []byte, exitCode int) (ShrinkResult, error
 	if outcome != "reproduced" && outcome != "not_reproduced" {
 		return ShrinkResult{}, fmt.Errorf("%s: unexpected outcome %q", ctx, outcome)
 	}
-	reproduced, err := reqBool(fields, "reproduced", ctx)
-	if err != nil {
-		return ShrinkResult{}, err
-	}
-	if (outcome == "reproduced") != reproduced {
-		return ShrinkResult{}, fmt.Errorf("%s: outcome %q contradicts reproduced=%t", ctx, outcome, reproduced)
-	}
 	initialSize, err := reqMinInt(fields, "initial_size", ctx, 0)
 	if err != nil {
 		return ShrinkResult{}, err
 	}
-	finalSize, err := reqMinInt(fields, "final_size", ctx, 0)
+	evaluations, err := reqMinInt(fields, "evaluations", ctx, 0)
 	if err != nil {
 		return ShrinkResult{}, err
 	}
-	evaluations, err := reqMinInt(fields, "evaluations", ctx, 0)
+	if outcome == "not_reproduced" {
+		return ShrinkResult{
+			OK:            false,
+			ExitCode:      exitCode,
+			SchemaVersion: CLISchemaVersion,
+			Command:       "shrink",
+			Outcome:       outcome,
+			DurationMS:    durationMS,
+			InitialSize:   initialSize,
+			Evaluations:   evaluations,
+			Raw:           bytes.Clone(trimmed),
+		}, nil
+	}
+	finalSize, err := reqMinInt(fields, "final_size", ctx, 0)
 	if err != nil {
 		return ShrinkResult{}, err
 	}
@@ -905,30 +971,32 @@ func parseShrinkResult(stdout, stderr []byte, exitCode int) (ShrinkResult, error
 	if err != nil {
 		return ShrinkResult{}, err
 	}
-	stdoutTail, stderrTail, harnessExit, nextCmds, err := parseEnvelopeDiagnostics(fields, ctx)
-	if err != nil {
-		return ShrinkResult{}, err
+	var nextCmds *NextCommands
+	if rawNext, ok := fields["next_commands"]; ok {
+		if isJSONNull(rawNext) {
+			return ShrinkResult{}, fmt.Errorf("%s: field \"next_commands\" must not be null", ctx)
+		}
+		nextCmds, err = parseNextCommands(rawNext, ctx+".next_commands")
+		if err != nil {
+			return ShrinkResult{}, err
+		}
 	}
 	return ShrinkResult{
-		OK:                exitCode == 0 && reproduced && outcome == "reproduced",
-		ExitCode:          exitCode,
-		SchemaVersion:     CLISchemaVersion,
-		Command:           "shrink",
-		Outcome:           outcome,
-		DurationMS:        durationMS,
-		Reproduced:        reproduced,
-		InitialSize:       initialSize,
-		FinalSize:         finalSize,
-		Evaluations:       evaluations,
-		Workers:           workers,
-		Faults:            faults,
-		Preemptions:       preemptions,
-		Choices:           choices,
-		TraceOut:          traceOut,
-		HarnessStdoutTail: stdoutTail,
-		HarnessStderrTail: stderrTail,
-		HarnessExitCode:   harnessExit,
-		NextCommands:      nextCmds,
-		Raw:               bytes.Clone(trimmed),
+		OK:            exitCode == 0 && outcome == "reproduced",
+		ExitCode:      exitCode,
+		SchemaVersion: CLISchemaVersion,
+		Command:       "shrink",
+		Outcome:       outcome,
+		DurationMS:    durationMS,
+		InitialSize:   initialSize,
+		FinalSize:     &finalSize,
+		Evaluations:   evaluations,
+		Workers:       workers,
+		Faults:        faults,
+		Preemptions:   preemptions,
+		Choices:       choices,
+		TraceOut:      traceOut,
+		NextCommands:  nextCmds,
+		Raw:           bytes.Clone(trimmed),
 	}, nil
 }

@@ -1,6 +1,6 @@
 # pgsim Python SDK
 
-Zero-dependency Python 3.10+ SDK (sync + `asyncio`) for deterministic simulation testing against real PostgreSQL. Run your normal `psycopg` code through `pgsim proxy` / `pgsim replay` over NDJSON Control RPC to control query interleaving, inject faults, explore `any()` choices, and replay redacted `.trace` v1 files.
+Zero-dependency Python 3.10+ SDK (sync + `asyncio`) for deterministic simulation testing against real PostgreSQL. Run your normal `psycopg` code through `pgsim proxy` / `pgsim replay` over NDJSON Control RPC to control query interleaving, inject faults, explore `any()` choices, shrink counterexamples, and replay redacted `.trace` v1 files.
 
 PostgreSQL drivers such as `psycopg` are optional extras.
 
@@ -14,7 +14,9 @@ pip install -e "./sdks/python[psycopg]"  # optional driver
 
 Binary resolution (`resolve_binary()`): explicit `binary` -> `PGSIM_BIN` -> venv/scripts dir -> `PATH` -> `"pgsim"`. During `0.1.0-dev` development, build `pgsim` from source and set `PGSIM_BIN`.
 
-## Quickstart (`ProxySidecar`, `checkpoint`, `reset_sql`, `replay`)
+## Quickstart (`ProxySidecar`)
+
+`ProxySidecar.worker(id)` / `AsyncProxySidecar.worker(id)` automatically register the worker with the broker over Control RPC before returning:
 
 ```python
 import os
@@ -31,17 +33,47 @@ with ProxySidecar(upstream, seed=42, reset_sql="TRUNCATE items;") as sidecar:
     with psycopg.connect(worker.url, autocommit=True) as conn:
         conn.execute("SELECT %s::text", (mode,))
     worker.done()
-
-with ProxySidecar.replay("/tmp/fail.trace", upstream=upstream, reset_sql="TRUNCATE items;") as replay:
-    w = replay.worker(1)
-    w.done()
 ```
 
-Use `worker.connection_url(custom_url)` when overriding the connection URL. `ProxySidecar.worker(id)` / `AsyncProxySidecar.worker(id)` automatically register the worker with the broker over Control RPC before returning. Use `AsyncProxySidecar`, `AsyncControlRpcClient`, `AsyncWorker`, and `AsyncHarness` for `asyncio` workloads.
+Use `worker.connection_url(custom_url)` when overriding the connection URL, and `AsyncProxySidecar` / `AsyncHarness` / `AsyncWorker` / `AsyncControlRpcClient` for `asyncio` workloads.
+
+## Catch -> Shrink -> Replay Loop
+
+```python
+from pgsim import ProxySidecar, explore, fuzz, shrink, sweep
+
+res = explore(
+    ["python3", "-B", "app.py"],
+    upstream=upstream,
+    reset_sql="TRUNCATE items;",
+    max_choice_runs=1,
+    max_dpor_runs=16,
+    auto_shrink=True,
+    trace_out="/tmp/fail.trace",
+)
+if not res.ok:
+    sh = shrink(
+        "/tmp/fail.trace",
+        ["python3", "-B", "app.py"],
+        upstream=upstream,
+        reset_sql="TRUNCATE items;",
+        trace_out="/tmp/minimal.trace",
+    )
+    assert sh.ok and sh.reproduced
+    with ProxySidecar.replay(
+        "/tmp/minimal.trace",
+        upstream=upstream,
+        reset_sql="TRUNCATE items;",
+    ) as replay:
+        w = replay.worker(1)
+        w.done()
+```
+
+`sweep(...)` and `fuzz(...)` follow the same pattern and also accept `auto_shrink=True`.
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors (`Harness.worker(id)` returns an unregistered handle; call `worker.register()` manually if not using `run()` / `run_workers()`):
+`Harness.from_env()` validates `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before running callbacks concurrently, guarantees `done()`, and propagates errors:
 
 ```python
 from pgsim import Harness
@@ -56,67 +88,13 @@ with Harness.from_env() as harness:
 
 Use `harness.run_workers({1: w1, 2: w2})` when you need explicit worker IDs.
 
-## Typed CLI Runners (`explore`, `sweep`, `fuzz`, `shrink`)
+## API Surface
 
-```python
-from pgsim import explore, fuzz, shrink, sweep
+- **Root (`pgsim`)**: `Harness`, `AsyncHarness`, `Worker`, `AsyncWorker`, `ProxySidecar`, `AsyncProxySidecar`, `ControlRpcClient`, `AsyncControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `resolve_binary`, result/DTO dataclasses (`ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`), and errors (`PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`).
+- **Low-level (`pgsim.protocol`)**: wire framing (`encode_request_line`, `decode_response_line`, `parse_sidecar_event_line`), RPC request/response dataclasses, `PROTOCOL_VERSION`, `SDK_VERSION`, `CLI_SCHEMA_VERSION`, `SidecarConfig`, proof-carrying value types (`WorkerId`, `ChoiceDomain`, `CheckpointLabel`, `HostPort`, `ListenAddress`, `PostgresEndpoint`, `ActiveWorkers`, `HarnessEnv`, `SqlFingerprint`, `NonEmptyCommand`, enums), and URL/env helpers (`parse_host_port`, `rewrite_endpoint_with_app_name`, `parse_active_workers`, `validate_checkpoint_label`).
+- Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers`.
 
-res = explore(
-    ["python3", "-B", "app.py"],
-    upstream=upstream,
-    reset_sql="TRUNCATE items;",
-    max_choice_runs=1,
-    max_dpor_runs=16,
-    divergence="skip_and_continue",
-)
-assert res.ok, res.reason
-
-sw = sweep(
-    ["python3", "-B", "app.py"],
-    upstream=upstream,
-    seed=42,
-    fault_kinds=("statement_timeout",),
-    sampling="uniform",
-    reset_sql="TRUNCATE items;",
-    trace_out="/tmp/fail.trace",
-)
-assert sw.ok, f"{sw.fault}: {sw.reason}"
-
-fz = fuzz(
-    ["python3", "-B", "app.py"],
-    upstream=upstream,
-    seed=7,
-    max_iterations=64,
-    reset_sql="TRUNCATE items;",
-    trace_out="/tmp/fuzz.trace",
-)
-assert fz.ok, f"{fz.input}: {fz.reason}"
-
-sh = shrink(
-    "/tmp/fail.trace",
-    ["python3", "-B", "app.py"],
-    upstream=upstream,
-    reset_sql="TRUNCATE items;",
-    trace_out="/tmp/minimal.trace",
-)
-assert sh.ok and sh.reproduced
-```
-
-All four runners accept `extra_args` (must not contain `"--"`), `cwd`, `env` (overlaid onto `os.environ`), `binary`, and `timeout`. They parse the unified `v1` JSON envelope (`snake_case` enums and 16-char lowercase hex `sql_fingerprint`) into frozen slotted dataclasses:
-
-- Results: `ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult` (with `ok=False` on domain failures such as `failure_found`, `baseline_failed`, or `not_reproduced`).
-- DTOs: `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`.
-
-Runners raise typed `PgsimError` subclasses (`SidecarError` on spawn failure, timeout, or CLI error envelopes; `SidecarProtocolError` on invalid JSON or malformed/missing schema fields including invalid `sql_fingerprint`; `ProtocolMismatchError` on `schema_version != 1`). All inherit from `RuntimeError`.
-
-Optional zero-dep `pytest` helpers live in `pgsim.pytest_helpers`.
-
-## Types & Errors
-
-- Proof-carrying types (`pgsim.types`): `WorkerId`, `ChoiceDomain`, `CheckpointLabel`, `HostPort`, `PostgresEndpoint`, `ActiveWorkers`, `HarnessEnv`.
-- Runner DTOs (`pgsim.runner`): `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `ExploreResult`, `SweepResult`, `FuzzResult`, `ShrinkResult`.
-- Exceptions (`pgsim.errors`, all subclassing `PgsimError` / `RuntimeError`): `PgsimError`, `ProtocolMismatchError`, `ControlRpcError`, `SidecarError`, `SidecarStartupError`, `SidecarProtocolError`, `SidecarStateError`.
-- Sidecar config & events: `SidecarConfig`, `ReadyEvent`, `CompletedEvent`, `ErrorEvent`.
+All runners decode the v1 nested JSON envelope (`{"schema_version": 1, "command": ..., "outcome": ..., "duration_ms": ..., "data": {...}}`), normalized fields (`coverage_features`, `site_index`, `domain_len`), and `outcome` as the single source of truth.
 
 ## Tests
 

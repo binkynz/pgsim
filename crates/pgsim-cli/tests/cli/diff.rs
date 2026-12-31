@@ -43,7 +43,6 @@ fn diff_reports_identical_traces_with_exit_zero() {
             "diff",
             left.path().to_str().unwrap(),
             right.path().to_str().unwrap(),
-            "--json",
         ])
         .output()
         .unwrap();
@@ -54,9 +53,9 @@ fn diff_reports_identical_traces_with_exit_zero() {
     assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
     assert_eq!(env.command, "diff");
     assert_eq!(env.outcome, "identical");
-    assert!(env.payload.diff.is_identical());
+    assert!(env.data.diff.is_identical());
     assert!(matches!(
-        env.payload.diff,
+        env.data.diff,
         trace::TraceDiff::Identical { event_count: 1 }
     ));
 }
@@ -108,8 +107,8 @@ fn diff_reports_divergent_traces_with_exit_one() {
     assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
     assert_eq!(env.command, "diff");
     assert_eq!(env.outcome, "different");
-    assert!(!env.payload.diff.is_identical());
-    match env.payload.diff {
+    assert!(!env.data.diff.is_identical());
+    match env.data.diff {
         trace::TraceDiff::Different(diffs) => {
             assert_eq!(
                 diffs.seed_diff().map(|p| (*p.left(), *p.right())),
@@ -179,7 +178,7 @@ fn diff_reports_mode_workers_and_faults_differences() {
     assert_eq!(json_out.status.code(), Some(1));
     let env: output::CommandEnvelope<output::DiffOutputJson> =
         serde_json::from_slice(&json_out.stdout).unwrap();
-    match env.payload.diff {
+    match env.data.diff {
         trace::TraceDiff::Different(diffs) => {
             assert_eq!(
                 diffs.mode_diff().map(|p| (*p.left(), *p.right())),

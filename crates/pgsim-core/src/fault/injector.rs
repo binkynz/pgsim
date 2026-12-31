@@ -313,8 +313,8 @@ impl FaultRule {
 
     /// Restricts this rule to sites traversed by `worker`.
     #[must_use]
-    pub const fn with_worker(mut self, worker: ids::WorkerId) -> Self {
-        self.worker = Some(worker);
+    pub fn with_worker(mut self, worker: impl Into<ids::WorkerId>) -> Self {
+        self.worker = Some(worker.into());
         self
     }
 

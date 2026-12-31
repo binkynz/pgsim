@@ -24,11 +24,6 @@ export type {
   SqlFingerprint,
 } from "./types.ts";
 
-/**
- * Backward-compatible alias for {@link SamplingStrategy}.
- */
-export type SweepSamplingStrategy = SamplingStrategy;
-
 export interface ScheduledFault {
   readonly worker: WorkerId;
   readonly site_index: number;
@@ -47,7 +42,7 @@ export interface TriggeredFault {
 export interface ChoiceDecision {
   readonly index: number;
   readonly worker: WorkerId;
-  readonly domain: ChoiceDomain;
+  readonly domain_len: ChoiceDomain;
   readonly value: number;
 }
 
@@ -71,10 +66,27 @@ export interface EvolutionInput {
   readonly preemption_overrides: Readonly<Record<string, WorkerId>>;
 }
 
-export type ExploreStatus = "all_passed" | "failure_found";
-export type SweepStatus = "all_passed" | "baseline_failed" | "failure_found";
-export type FuzzStatus = "all_passed" | "failure_found";
+export type ExploreOutcome = "all_passed" | "failure_found";
+export type SweepOutcome = "all_passed" | "baseline_failed" | "failure_found";
+export type FuzzOutcome = "all_passed" | "failure_found";
 export type ShrinkOutcome = "reproduced" | "not_reproduced";
+
+export type ShrunkSummary =
+  | {
+      readonly outcome: "reproduced";
+      readonly initialSize: number;
+      readonly finalSize: number;
+      readonly evaluations: number;
+      readonly workers: readonly WorkerId[];
+      readonly faults: readonly ScheduledFault[];
+      readonly preemptions: readonly PreemptionPoint[];
+      readonly choices: readonly ChoiceDecision[];
+    }
+  | {
+      readonly outcome: "not_reproduced";
+      readonly initialSize: number;
+      readonly evaluations: number;
+    };
 
 export type RunnerCommand = "explore" | "sweep" | "fuzz" | "shrink";
 
@@ -90,7 +102,7 @@ export interface CommonRunnerOptions {
 }
 
 /**
- * Options for invoking `pgsim explore --json`.
+ * Options for invoking `pgsim explore`.
  */
 export interface ExploreOptions extends CommonRunnerOptions {
   readonly maxChoiceDepth?: number;
@@ -99,16 +111,16 @@ export interface ExploreOptions extends CommonRunnerOptions {
   readonly maxDporRuns?: number;
   readonly maxSteps?: number;
   readonly divergence?: ExploreDivergence;
+  readonly autoShrink?: boolean;
 }
 
 /**
- * Structured result parsed from `pgsim explore --json`.
+ * Structured result parsed from `pgsim explore`.
  */
 export interface ExploreResult {
   readonly ok: boolean;
   readonly exitCode: number;
-  readonly outcome: ExploreStatus;
-  readonly status: ExploreStatus;
+  readonly outcome: ExploreOutcome;
   readonly durationMs: number;
   readonly runsExecuted: number;
   readonly prunedBranches?: number;
@@ -124,12 +136,13 @@ export interface ExploreResult {
   readonly harnessStderrTail?: string;
   readonly harnessExitCode?: number;
   readonly nextCommands?: NextCommands;
+  readonly shrunk?: ShrunkSummary;
   readonly stderr: string;
   readonly raw: JsonObject;
 }
 
 /**
- * Options for invoking `pgsim sweep --json`.
+ * Options for invoking `pgsim sweep`.
  */
 export interface SweepOptions extends CommonRunnerOptions {
   readonly seed?: number;
@@ -143,16 +156,16 @@ export interface SweepOptions extends CommonRunnerOptions {
   readonly fingerprints?: readonly (SqlFingerprint | string)[];
   readonly sampling?: SamplingStrategy;
   readonly includeTxControl?: boolean;
+  readonly autoShrink?: boolean;
 }
 
 /**
- * Structured result parsed from `pgsim sweep --json`.
+ * Structured result parsed from `pgsim sweep`.
  */
 export interface SweepResult {
   readonly ok: boolean;
   readonly exitCode: number;
-  readonly outcome: SweepStatus;
-  readonly status: SweepStatus;
+  readonly outcome: SweepOutcome;
   readonly durationMs: number;
   readonly faultsTested: number;
   readonly reason?: string;
@@ -167,12 +180,13 @@ export interface SweepResult {
   readonly harnessStderrTail?: string;
   readonly harnessExitCode?: number;
   readonly nextCommands?: NextCommands;
+  readonly shrunk?: ShrunkSummary;
   readonly stderr: string;
   readonly raw: JsonObject;
 }
 
 /**
- * Options for invoking `pgsim fuzz --json`.
+ * Options for invoking `pgsim fuzz`.
  */
 export interface FuzzOptions extends CommonRunnerOptions {
   readonly seed?: number;
@@ -183,21 +197,21 @@ export interface FuzzOptions extends CommonRunnerOptions {
   readonly faultPolicy?: FaultPolicy;
   readonly maxPreemptions?: number;
   readonly yieldBudget?: number;
+  readonly autoShrink?: boolean;
 }
 
 /**
- * Structured result parsed from `pgsim fuzz --json`.
+ * Structured result parsed from `pgsim fuzz`.
  */
 export interface FuzzResult {
   readonly ok: boolean;
   readonly exitCode: number;
-  readonly outcome: FuzzStatus;
-  readonly status: FuzzStatus;
+  readonly outcome: FuzzOutcome;
   readonly durationMs: number;
   readonly runsExecuted: number;
   readonly runsAttempted: number;
   readonly corpusSize?: number;
-  readonly totalFeatures: number;
+  readonly coverageFeatures: number;
   readonly runIndex?: number;
   readonly reason?: string;
   readonly input?: EvolutionInput;
@@ -210,12 +224,13 @@ export interface FuzzResult {
   readonly harnessStderrTail?: string;
   readonly harnessExitCode?: number;
   readonly nextCommands?: NextCommands;
+  readonly shrunk?: ShrunkSummary;
   readonly stderr: string;
   readonly raw: JsonObject;
 }
 
 /**
- * Options for invoking `pgsim shrink --json`.
+ * Options for invoking `pgsim shrink`.
  */
 export interface ShrinkOptions extends CommonRunnerOptions {
   readonly yieldBudget?: number;
@@ -223,25 +238,21 @@ export interface ShrinkOptions extends CommonRunnerOptions {
 }
 
 /**
- * Structured result parsed from `pgsim shrink --json`.
+ * Structured result parsed from `pgsim shrink`.
  */
 export interface ShrinkResult {
   readonly ok: boolean;
   readonly exitCode: number;
   readonly outcome: ShrinkOutcome;
-  readonly reproduced: boolean;
   readonly durationMs: number;
   readonly initialSize: number;
-  readonly finalSize: number;
+  readonly finalSize?: number;
   readonly evaluations: number;
   readonly workers: readonly WorkerId[];
   readonly faults: readonly ScheduledFault[];
   readonly preemptions: readonly PreemptionPoint[];
   readonly choices: readonly ChoiceDecision[];
   readonly traceOut?: string;
-  readonly harnessStdoutTail?: string;
-  readonly harnessStderrTail?: string;
-  readonly harnessExitCode?: number;
   readonly nextCommands?: NextCommands;
   readonly stderr: string;
   readonly raw: JsonObject;

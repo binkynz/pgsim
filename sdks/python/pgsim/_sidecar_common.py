@@ -245,7 +245,6 @@ class SidecarConfig:
                     self.binary,
                     "replay",
                     trace_path,
-                    "--json",
                     "--listen",
                     listen_addr,
                     "--rpc-listen",
@@ -264,7 +263,6 @@ class SidecarConfig:
                 cmd = [
                     self.binary,
                     "proxy",
-                    "--json",
                     "--listen",
                     listen_addr,
                     "--rpc-listen",

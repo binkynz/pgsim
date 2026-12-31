@@ -13,13 +13,17 @@ import { CLI_SCHEMA_VERSION } from "./protocol.ts";
 import type {
   ChoiceDecision,
   EvolutionInput,
+  ExploreOutcome,
   ExploreResult,
+  FuzzOutcome,
   FuzzResult,
   NextCommands,
   PreemptionPoint,
   RunnerCommand,
   ScheduledFault,
   ShrinkResult,
+  ShrunkSummary,
+  SweepOutcome,
   SweepResult,
   TriggeredFault,
 } from "./runner-types.ts";
@@ -49,9 +53,20 @@ const TRIGGERED_FAULT_KEYS = new Set([
   "sql_fingerprint",
   "isolation",
 ]);
-const CHOICE_DECISION_KEYS = new Set(["index", "worker", "domain", "value"]);
+const CHOICE_DECISION_KEYS = new Set(["index", "worker", "domain_len", "value"]);
 const PREEMPTION_POINT_KEYS = new Set(["step", "next_worker"]);
 const NEXT_COMMANDS_KEYS = new Set(["inspect", "replay", "shrink"]);
+const SHRUNK_REPRODUCED_KEYS = new Set([
+  "outcome",
+  "initial_size",
+  "final_size",
+  "evaluations",
+  "workers",
+  "faults",
+  "preemptions",
+  "choices",
+]);
+const SHRUNK_NOT_REPRODUCED_KEYS = new Set(["outcome", "initial_size", "evaluations"]);
 const EVOLUTION_INPUT_KEYS = new Set([
   "seed",
   "max_preemptions",
@@ -61,7 +76,7 @@ const EVOLUTION_INPUT_KEYS = new Set([
   "preemption_overrides",
 ]);
 
-function protocolError(command: RunnerCommand, message: string, exec: ExecResult): SidecarError {
+function protocolError(command: string, message: string, exec: ExecResult): SidecarError {
   return new SidecarError(
     `malformed JSON output from pgsim ${command} (${message})`,
     "PROTOCOL_ERROR",
@@ -73,7 +88,7 @@ function assertNoUnknownKey(
   obj: Record<string, unknown>,
   allowed: ReadonlySet<string>,
   field: string,
-  command: RunnerCommand,
+  command: string,
   exec: ExecResult,
 ): void {
   const extra = hasOnlyKeys(obj, allowed);
@@ -90,7 +105,17 @@ function freezeRawEnvelope(
   return freezeJsonObject(obj, "envelope", (msg) => protocolError(command, msg, exec));
 }
 
-function parseEnvelope(exec: ExecResult, expectedCommand: RunnerCommand): Record<string, unknown> {
+interface ParsedEnvelope {
+  readonly outcome: string;
+  readonly durationMs: number;
+  readonly data: Record<string, unknown>;
+  readonly envelope: Record<string, unknown>;
+}
+
+export function parseEnvelope(
+  exec: ExecResult,
+  expectedCommand: RunnerCommand | "inspect",
+): ParsedEnvelope {
   let decoded: unknown;
   try {
     decoded = JSON.parse(exec.stdout);
@@ -123,6 +148,14 @@ function parseEnvelope(exec: ExecResult, expectedCommand: RunnerCommand): Record
     );
   }
 
+  if (decoded.command !== expectedCommand) {
+    throw new SidecarError(
+      `unexpected command '${String(decoded.command)}' in pgsim ${expectedCommand} JSON output`,
+      "PROTOCOL_ERROR",
+      { stderr: exec.stderr, exitCode: exec.exitCode },
+    );
+  }
+
   if (decoded.outcome === "error") {
     const errorObj = isPlainObject(decoded.error) ? decoded.error : undefined;
     const errorCode =
@@ -143,22 +176,22 @@ function parseEnvelope(exec: ExecResult, expectedCommand: RunnerCommand): Record
       },
     );
   }
-
-  if (decoded.command !== expectedCommand) {
-    throw new SidecarError(
-      `unexpected command '${String(decoded.command)}' in pgsim ${expectedCommand} JSON output`,
-      "PROTOCOL_ERROR",
-      { stderr: exec.stderr, exitCode: exec.exitCode },
-    );
-  }
   if (typeof decoded.outcome !== "string" || decoded.outcome.length === 0) {
     throw protocolError(expectedCommand, "missing string 'outcome'", exec);
   }
   if (!isNonNegativeSafeInteger(decoded.duration_ms)) {
     throw protocolError(expectedCommand, "missing integer 'duration_ms'", exec);
   }
+  if (!isPlainObject(decoded.data)) {
+    throw protocolError(expectedCommand, "missing object 'data'", exec);
+  }
 
-  return decoded;
+  return {
+    outcome: decoded.outcome,
+    durationMs: decoded.duration_ms === 0 ? 0 : decoded.duration_ms,
+    data: decoded.data,
+    envelope: decoded,
+  };
 }
 
 function wrapParseField<T>(
@@ -342,19 +375,19 @@ function parseChoiceDecision(
     throw protocolError(command, `${field}.index must be a non-negative safe integer`, exec);
   }
   const worker = parseWorkerIdField(value.worker, `${field}.worker`, command, exec);
-  const domain: ChoiceDomain = wrapParseField(
-    () => parseChoiceDomain(value.domain as number),
+  const domain_len: ChoiceDomain = wrapParseField(
+    () => parseChoiceDomain(value.domain_len as number),
     command,
     exec,
-    `${field}.domain`,
+    `${field}.domain_len`,
   );
   if (!isNonNegativeSafeInteger(value.value)) {
     throw protocolError(command, `${field}.value must be a non-negative safe integer`, exec);
   }
-  if (value.value >= domain) {
+  if (value.value >= domain_len) {
     throw protocolError(
       command,
-      `${field}.value (${value.value}) must be < ${field}.domain (${domain})`,
+      `${field}.value (${value.value}) must be < ${field}.domain_len (${domain_len})`,
       exec,
     );
   }
@@ -362,7 +395,7 @@ function parseChoiceDecision(
   return {
     index: value.index === 0 ? 0 : value.index,
     worker,
-    domain,
+    domain_len,
     value: value.value === 0 ? 0 : value.value,
   };
 }
@@ -441,6 +474,39 @@ function parseNextCommands(
     replay: value.replay,
     shrink: value.shrink,
   };
+}
+
+function parseShrunkSummary(
+  value: unknown,
+  command: RunnerCommand,
+  exec: ExecResult,
+): ShrunkSummary {
+  if (!isPlainObject(value)) {
+    throw protocolError(command, "shrunk must be an object", exec);
+  }
+  const outcome = value.outcome;
+  if (outcome === "not_reproduced") {
+    assertNoUnknownKey(value, SHRUNK_NOT_REPRODUCED_KEYS, "shrunk", command, exec);
+    return {
+      outcome,
+      initialSize: requireNonNegativeInt(value, "initial_size", command, exec),
+      evaluations: requireNonNegativeInt(value, "evaluations", command, exec),
+    };
+  }
+  if (outcome === "reproduced") {
+    assertNoUnknownKey(value, SHRUNK_REPRODUCED_KEYS, "shrunk", command, exec);
+    return {
+      outcome,
+      initialSize: requireNonNegativeInt(value, "initial_size", command, exec),
+      finalSize: requireNonNegativeInt(value, "final_size", command, exec),
+      evaluations: requireNonNegativeInt(value, "evaluations", command, exec),
+      workers: parseWorkerIdArray(value.workers, "shrunk.workers", command, exec),
+      faults: parseScheduledFaultArray(value.faults, "shrunk.faults", command, exec),
+      preemptions: parsePreemptionPointArray(value.preemptions, "shrunk.preemptions", command, exec),
+      choices: parseChoiceDecisionArray(value.choices, "shrunk.choices", command, exec),
+    };
+  }
+  throw protocolError(command, `unexpected shrunk.outcome '${String(outcome)}'`, exec);
 }
 
 function parseEvolutionInput(
@@ -576,204 +642,195 @@ function optionalString(
   return val;
 }
 
-interface EnvelopeExtras {
+interface DataExtras {
   readonly harnessStdoutTail?: string;
   readonly harnessStderrTail?: string;
   readonly harnessExitCode?: number;
   readonly nextCommands?: NextCommands;
+  readonly shrunk?: ShrunkSummary;
 }
 
-function parseEnvelopeExtras(
-  obj: Record<string, unknown>,
+function parseDataExtras(
+  data: Record<string, unknown>,
   command: RunnerCommand,
   exec: ExecResult,
-): EnvelopeExtras {
-  const harnessStdoutTail = optionalString(obj, "harness_stdout_tail", command, exec);
-  const harnessStderrTail = optionalString(obj, "harness_stderr_tail", command, exec);
-  const harnessExitCode = optionalSafeInt(obj, "harness_exit_code", command, exec);
+): DataExtras {
+  const harnessStdoutTail = optionalString(data, "harness_stdout_tail", command, exec);
+  const harnessStderrTail = optionalString(data, "harness_stderr_tail", command, exec);
+  const harnessExitCode = optionalSafeInt(data, "harness_exit_code", command, exec);
   const nextCommands =
-    obj.next_commands !== undefined
-      ? parseNextCommands(obj.next_commands, "next_commands", command, exec)
+    data.next_commands !== undefined
+      ? parseNextCommands(data.next_commands, "next_commands", command, exec)
       : undefined;
+  const shrunk =
+    data.shrunk !== undefined ? parseShrunkSummary(data.shrunk, command, exec) : undefined;
 
   return {
     ...(harnessStdoutTail !== undefined ? { harnessStdoutTail } : {}),
     ...(harnessStderrTail !== undefined ? { harnessStderrTail } : {}),
     ...(harnessExitCode !== undefined ? { harnessExitCode } : {}),
     ...(nextCommands !== undefined ? { nextCommands } : {}),
+    ...(shrunk !== undefined ? { shrunk } : {}),
   };
 }
 
 export function parseExploreResult(exec: ExecResult): ExploreResult {
-  const obj = parseEnvelope(exec, "explore");
-  const status = obj.status;
-  if (status !== "all_passed" && status !== "failure_found") {
-    throw protocolError("explore", `unexpected status '${String(status)}'`, exec);
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "explore");
+  if (outcome !== "all_passed" && outcome !== "failure_found") {
+    throw protocolError("explore", `unexpected outcome '${outcome}'`, exec);
   }
-  if (obj.outcome !== status) {
-    throw protocolError(
-      "explore",
-      `outcome '${String(obj.outcome)}' contradicts status '${status}'`,
-      exec,
-    );
-  }
+  const typedOutcome: ExploreOutcome = outcome;
 
-  const prunedBranches = optionalNonNegativeInt(obj, "pruned_branches", "explore", exec);
-  const divergedBranches = optionalNonNegativeInt(obj, "diverged_branches", "explore", exec);
-  const runIndex = optionalNonNegativeInt(obj, "run_index", "explore", exec);
-  const reason = optionalString(obj, "reason", "explore", exec);
-  const traceOut = optionalString(obj, "trace_out", "explore", exec);
-  const extras = parseEnvelopeExtras(obj, "explore", exec);
+  const prunedBranches = optionalNonNegativeInt(data, "pruned_branches", "explore", exec);
+  const divergedBranches = optionalNonNegativeInt(data, "diverged_branches", "explore", exec);
+  const runIndex = optionalNonNegativeInt(data, "run_index", "explore", exec);
+  const reason = optionalString(data, "reason", "explore", exec);
+  const traceOut = optionalString(data, "trace_out", "explore", exec);
+  const extras = parseDataExtras(data, "explore", exec);
 
   return {
-    ok: exec.exitCode === 0 && status === "all_passed",
+    ok: exec.exitCode === 0 && typedOutcome === "all_passed",
     exitCode: exec.exitCode,
-    outcome: status,
-    status,
-    durationMs: obj.duration_ms as number,
-    runsExecuted: requireNonNegativeInt(obj, "runs_executed", "explore", exec),
+    outcome: typedOutcome,
+    durationMs,
+    runsExecuted: requireNonNegativeInt(data, "runs_executed", "explore", exec),
     ...(prunedBranches !== undefined ? { prunedBranches } : {}),
     ...(divergedBranches !== undefined ? { divergedBranches } : {}),
     ...(runIndex !== undefined ? { runIndex } : {}),
     ...(reason !== undefined ? { reason } : {}),
-    choices: parseChoiceDecisionArray(obj.choices, "choices", "explore", exec),
+    choices: parseChoiceDecisionArray(data.choices, "choices", "explore", exec),
     ...(traceOut !== undefined ? { traceOut } : {}),
-    observedSiteCount: requireNonNegativeInt(obj, "observed_site_count", "explore", exec),
-    deadlocks: parseDeadlocks(obj.deadlocks, "explore", exec),
-    coverageFeatures: requireNonNegativeInt(obj, "coverage_features", "explore", exec),
+    observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "explore", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "explore", exec),
+    coverageFeatures: requireNonNegativeInt(data, "coverage_features", "explore", exec),
     ...extras,
     stderr: exec.stderr,
-    raw: freezeRawEnvelope(obj, "explore", exec),
+    raw: freezeRawEnvelope(envelope, "explore", exec),
   };
 }
 
 export function parseSweepResult(exec: ExecResult): SweepResult {
-  const obj = parseEnvelope(exec, "sweep");
-  const status = obj.status;
-  if (status !== "all_passed" && status !== "baseline_failed" && status !== "failure_found") {
-    throw protocolError("sweep", `unexpected status '${String(status)}'`, exec);
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "sweep");
+  if (outcome !== "all_passed" && outcome !== "baseline_failed" && outcome !== "failure_found") {
+    throw protocolError("sweep", `unexpected outcome '${outcome}'`, exec);
   }
-  if (obj.outcome !== status) {
-    throw protocolError(
-      "sweep",
-      `outcome '${String(obj.outcome)}' contradicts status '${status}'`,
-      exec,
-    );
-  }
+  const typedOutcome: SweepOutcome = outcome;
 
-  const reason = optionalString(obj, "reason", "sweep", exec);
+  const reason = optionalString(data, "reason", "sweep", exec);
   const fault =
-    obj.fault !== undefined ? parseScheduledFault(obj.fault, "fault", "sweep", exec) : undefined;
+    data.fault !== undefined ? parseScheduledFault(data.fault, "fault", "sweep", exec) : undefined;
   const triggeredFault =
-    obj.triggered_fault !== undefined
-      ? parseTriggeredFault(obj.triggered_fault, "triggered_fault", "sweep", exec)
+    data.triggered_fault !== undefined
+      ? parseTriggeredFault(data.triggered_fault, "triggered_fault", "sweep", exec)
       : undefined;
-  const traceOut = optionalString(obj, "trace_out", "sweep", exec);
-  const extras = parseEnvelopeExtras(obj, "sweep", exec);
+  const traceOut = optionalString(data, "trace_out", "sweep", exec);
+  const extras = parseDataExtras(data, "sweep", exec);
 
   return {
-    ok: exec.exitCode === 0 && status === "all_passed",
+    ok: exec.exitCode === 0 && typedOutcome === "all_passed",
     exitCode: exec.exitCode,
-    outcome: status,
-    status,
-    durationMs: obj.duration_ms as number,
-    faultsTested: requireNonNegativeInt(obj, "faults_tested", "sweep", exec),
+    outcome: typedOutcome,
+    durationMs,
+    faultsTested: requireNonNegativeInt(data, "faults_tested", "sweep", exec),
     ...(reason !== undefined ? { reason } : {}),
     ...(fault !== undefined ? { fault } : {}),
     ...(triggeredFault !== undefined ? { triggeredFault } : {}),
     ...(traceOut !== undefined ? { traceOut } : {}),
-    observedSiteCount: requireNonNegativeInt(obj, "observed_site_count", "sweep", exec),
-    faultsFired: parseScheduledFaultArray(obj.faults_fired, "faults_fired", "sweep", exec),
-    deadlocks: parseDeadlocks(obj.deadlocks, "sweep", exec),
-    coverageFeatures: requireNonNegativeInt(obj, "coverage_features", "sweep", exec),
+    observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "sweep", exec),
+    faultsFired: parseScheduledFaultArray(data.faults_fired, "faults_fired", "sweep", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "sweep", exec),
+    coverageFeatures: requireNonNegativeInt(data, "coverage_features", "sweep", exec),
     ...extras,
     stderr: exec.stderr,
-    raw: freezeRawEnvelope(obj, "sweep", exec),
+    raw: freezeRawEnvelope(envelope, "sweep", exec),
   };
 }
 
 export function parseFuzzResult(exec: ExecResult): FuzzResult {
-  const obj = parseEnvelope(exec, "fuzz");
-  const status = obj.status;
-  if (status !== "all_passed" && status !== "failure_found") {
-    throw protocolError("fuzz", `unexpected status '${String(status)}'`, exec);
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "fuzz");
+  if (outcome !== "all_passed" && outcome !== "failure_found") {
+    throw protocolError("fuzz", `unexpected outcome '${outcome}'`, exec);
   }
-  if (obj.outcome !== status) {
-    throw protocolError(
-      "fuzz",
-      `outcome '${String(obj.outcome)}' contradicts status '${status}'`,
-      exec,
-    );
-  }
+  const typedOutcome: FuzzOutcome = outcome;
 
-  const corpusSize = optionalNonNegativeInt(obj, "corpus_size", "fuzz", exec);
-  const runIndex = optionalNonNegativeInt(obj, "run_index", "fuzz", exec);
-  const reason = optionalString(obj, "reason", "fuzz", exec);
+  const corpusSize = optionalNonNegativeInt(data, "corpus_size", "fuzz", exec);
+  const runIndex = optionalNonNegativeInt(data, "run_index", "fuzz", exec);
+  const reason = optionalString(data, "reason", "fuzz", exec);
   const input =
-    obj.input !== undefined ? parseEvolutionInput(obj.input, "input", "fuzz", exec) : undefined;
-  const traceOut = optionalString(obj, "trace_out", "fuzz", exec);
-  const extras = parseEnvelopeExtras(obj, "fuzz", exec);
+    data.input !== undefined ? parseEvolutionInput(data.input, "input", "fuzz", exec) : undefined;
+  const traceOut = optionalString(data, "trace_out", "fuzz", exec);
+  const extras = parseDataExtras(data, "fuzz", exec);
 
   return {
-    ok: exec.exitCode === 0 && status === "all_passed",
+    ok: exec.exitCode === 0 && typedOutcome === "all_passed",
     exitCode: exec.exitCode,
-    outcome: status,
-    status,
-    durationMs: obj.duration_ms as number,
-    runsExecuted: requireNonNegativeInt(obj, "runs_executed", "fuzz", exec),
-    runsAttempted: requireNonNegativeInt(obj, "runs_attempted", "fuzz", exec),
+    outcome: typedOutcome,
+    durationMs,
+    runsExecuted: requireNonNegativeInt(data, "runs_executed", "fuzz", exec),
+    runsAttempted: requireNonNegativeInt(data, "runs_attempted", "fuzz", exec),
     ...(corpusSize !== undefined ? { corpusSize } : {}),
-    totalFeatures: requireNonNegativeInt(obj, "total_features", "fuzz", exec),
+    coverageFeatures: requireNonNegativeInt(data, "coverage_features", "fuzz", exec),
     ...(runIndex !== undefined ? { runIndex } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(input !== undefined ? { input } : {}),
     ...(traceOut !== undefined ? { traceOut } : {}),
-    observedSiteCount: requireNonNegativeInt(obj, "observed_site_count", "fuzz", exec),
-    faultsFired: parseScheduledFaultArray(obj.faults_fired, "faults_fired", "fuzz", exec),
-    deadlocks: parseDeadlocks(obj.deadlocks, "fuzz", exec),
-    choices: parseChoiceDecisionArray(obj.choices, "choices", "fuzz", exec),
+    observedSiteCount: requireNonNegativeInt(data, "observed_site_count", "fuzz", exec),
+    faultsFired: parseScheduledFaultArray(data.faults_fired, "faults_fired", "fuzz", exec),
+    deadlocks: parseDeadlocks(data.deadlocks, "fuzz", exec),
+    choices: parseChoiceDecisionArray(data.choices, "choices", "fuzz", exec),
     ...extras,
     stderr: exec.stderr,
-    raw: freezeRawEnvelope(obj, "fuzz", exec),
+    raw: freezeRawEnvelope(envelope, "fuzz", exec),
   };
 }
 
 export function parseShrinkResult(exec: ExecResult): ShrinkResult {
-  const obj = parseEnvelope(exec, "shrink");
-  const outcome = obj.outcome;
+  const { outcome, durationMs, data, envelope } = parseEnvelope(exec, "shrink");
   if (outcome !== "reproduced" && outcome !== "not_reproduced") {
-    throw protocolError("shrink", `unexpected outcome '${String(outcome)}'`, exec);
-  }
-  if (typeof obj.reproduced !== "boolean") {
-    throw protocolError("shrink", "reproduced must be a boolean", exec);
-  }
-  if ((outcome === "reproduced") !== obj.reproduced) {
-    throw protocolError(
-      "shrink",
-      `outcome '${outcome}' contradicts reproduced=${String(obj.reproduced)}`,
-      exec,
-    );
+    throw protocolError("shrink", `unexpected outcome '${outcome}'`, exec);
   }
 
-  const traceOut = optionalString(obj, "trace_out", "shrink", exec);
-  const extras = parseEnvelopeExtras(obj, "shrink", exec);
+  const initialSize = requireNonNegativeInt(data, "initial_size", "shrink", exec);
+  const evaluations = requireNonNegativeInt(data, "evaluations", "shrink", exec);
+
+  if (outcome === "not_reproduced") {
+    return {
+      ok: false,
+      exitCode: exec.exitCode,
+      outcome,
+      durationMs,
+      initialSize,
+      evaluations,
+      workers: [],
+      faults: [],
+      preemptions: [],
+      choices: [],
+      stderr: exec.stderr,
+      raw: freezeRawEnvelope(envelope, "shrink", exec),
+    };
+  }
+
+  const traceOut = optionalString(data, "trace_out", "shrink", exec);
+  const nextCommands =
+    data.next_commands !== undefined
+      ? parseNextCommands(data.next_commands, "next_commands", "shrink", exec)
+      : undefined;
 
   return {
-    ok: exec.exitCode === 0 && outcome === "reproduced" && obj.reproduced,
+    ok: exec.exitCode === 0,
     exitCode: exec.exitCode,
     outcome,
-    reproduced: obj.reproduced,
-    durationMs: obj.duration_ms as number,
-    initialSize: requireNonNegativeInt(obj, "initial_size", "shrink", exec),
-    finalSize: requireNonNegativeInt(obj, "final_size", "shrink", exec),
-    evaluations: requireNonNegativeInt(obj, "evaluations", "shrink", exec),
-    workers: parseWorkerIdArray(obj.workers, "workers", "shrink", exec),
-    faults: parseScheduledFaultArray(obj.faults, "faults", "shrink", exec),
-    preemptions: parsePreemptionPointArray(obj.preemptions, "preemptions", "shrink", exec),
-    choices: parseChoiceDecisionArray(obj.choices, "choices", "shrink", exec),
+    durationMs,
+    initialSize,
+    finalSize: requireNonNegativeInt(data, "final_size", "shrink", exec),
+    evaluations,
+    workers: parseWorkerIdArray(data.workers, "workers", "shrink", exec),
+    faults: parseScheduledFaultArray(data.faults, "faults", "shrink", exec),
+    preemptions: parsePreemptionPointArray(data.preemptions, "preemptions", "shrink", exec),
+    choices: parseChoiceDecisionArray(data.choices, "choices", "shrink", exec),
     ...(traceOut !== undefined ? { traceOut } : {}),
-    ...extras,
+    ...(nextCommands !== undefined ? { nextCommands } : {}),
     stderr: exec.stderr,
-    raw: freezeRawEnvelope(obj, "shrink", exec),
+    raw: freezeRawEnvelope(envelope, "shrink", exec),
   };
 }

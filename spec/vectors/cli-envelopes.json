@@ -1,0 +1,580 @@
+{
+  "schema_version": 1,
+  "envelopes": [
+    {
+      "name": "doctor_healthy",
+      "payload": {
+        "schema_version": 1,
+        "command": "doctor",
+        "outcome": "healthy",
+        "duration_ms": 14,
+        "data": {
+          "detected_isolation": "read_committed",
+          "checks": [
+            {
+              "name": "connection",
+              "status": "pass",
+              "detail": "connected"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "doctor_unhealthy",
+      "payload": {
+        "schema_version": 1,
+        "command": "doctor",
+        "outcome": "unhealthy",
+        "duration_ms": 19,
+        "data": {
+          "detected_isolation": "read_committed",
+          "checks": [
+            {
+              "name": "deadlock_timeout",
+              "status": "warn",
+              "detail": "deadlock_timeout is 1s (recommended 30ms)"
+            },
+            {
+              "name": "autovacuum",
+              "status": "fail",
+              "detail": "autovacuum must be disabled"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "inspect_ok",
+      "payload": {
+        "schema_version": 1,
+        "command": "inspect",
+        "outcome": "ok",
+        "duration_ms": 3,
+        "data": {
+          "format_version": 1,
+          "seed": 42,
+          "mode": "bounded_exhaustive",
+          "workers": [1, 2],
+          "faults": [
+            {
+              "worker": 1,
+              "site_index": 2,
+              "kind": "ambiguous_commit"
+            }
+          ],
+          "events": [
+            {
+              "type": "step",
+              "step": 0,
+              "worker": 1,
+              "meta": {
+                "commands": [
+                  { "kind": "begin" },
+                  { "kind": "savepoint" },
+                  { "kind": "insert", "rows": "one" },
+                  { "kind": "update", "rows": "zero" },
+                  { "kind": "delete", "rows": "many" },
+                  { "kind": "merge", "rows": "one" },
+                  { "kind": "select", "rows": "many" },
+                  { "kind": "copy", "rows": "zero" },
+                  { "kind": "release" },
+                  { "kind": "commit" },
+                  { "kind": "rollback" },
+                  { "kind": "other" }
+                ],
+                "tx_status": "in_transaction",
+                "sqlstate": "40001",
+                "sql_fingerprint": "0123456789abcdef",
+                "blocked_by": [2]
+              }
+            },
+            {
+              "type": "checkpoint",
+              "step": 1,
+              "worker": 1,
+              "label": "after_insert"
+            },
+            {
+              "type": "fault_injected",
+              "step": 2,
+              "worker": 1,
+              "site_index": 2,
+              "kind": "ambiguous_commit"
+            },
+            {
+              "type": "wakeup_observed",
+              "step": 3,
+              "worker": 2
+            },
+            {
+              "type": "deadlock_observed",
+              "step": 4,
+              "cycle": [1, 2]
+            },
+            {
+              "type": "teardown_completed",
+              "step": 5,
+              "worker": 1
+            },
+            {
+              "type": "choice_made",
+              "step": 6,
+              "index": 0,
+              "worker": 1,
+              "domain_len": 4,
+              "value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "diff_identical",
+      "payload": {
+        "schema_version": 1,
+        "command": "diff",
+        "outcome": "identical",
+        "duration_ms": 2,
+        "data": {
+          "diff": {
+            "status": "identical",
+            "event_count": 7
+          }
+        }
+      }
+    },
+    {
+      "name": "diff_different",
+      "payload": {
+        "schema_version": 1,
+        "command": "diff",
+        "outcome": "different",
+        "duration_ms": 4,
+        "data": {
+          "diff": {
+            "status": "different",
+            "seed_diff": [42, 99],
+            "mode_diff": null,
+            "workers_diff": null,
+            "faults_diff": null,
+            "left_event_count": 2,
+            "right_event_count": 1,
+            "first_event_divergence": {
+              "kind": "left_extra",
+              "index": 1,
+              "event": {
+                "type": "wakeup_observed",
+                "step": 1,
+                "worker": 2
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "diff_different_modified",
+      "payload": {
+        "schema_version": 1,
+        "command": "diff",
+        "outcome": "different",
+        "duration_ms": 5,
+        "data": {
+          "diff": {
+            "status": "different",
+            "seed_diff": null,
+            "mode_diff": null,
+            "workers_diff": null,
+            "faults_diff": null,
+            "left_event_count": 2,
+            "right_event_count": 2,
+            "first_event_divergence": {
+              "kind": "modified",
+              "index": 1,
+              "left": {
+                "type": "checkpoint",
+                "step": 1,
+                "worker": 1,
+                "label": "left_branch"
+              },
+              "right": {
+                "type": "checkpoint",
+                "step": 1,
+                "worker": 1,
+                "label": "right_branch"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "diff_different_right_extra",
+      "payload": {
+        "schema_version": 1,
+        "command": "diff",
+        "outcome": "different",
+        "duration_ms": 4,
+        "data": {
+          "diff": {
+            "status": "different",
+            "seed_diff": null,
+            "mode_diff": null,
+            "workers_diff": null,
+            "faults_diff": null,
+            "left_event_count": 1,
+            "right_event_count": 2,
+            "first_event_divergence": {
+              "kind": "right_extra",
+              "index": 1,
+              "event": {
+                "type": "teardown_completed",
+                "step": 1,
+                "worker": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sweep_all_passed",
+      "payload": {
+        "schema_version": 1,
+        "command": "sweep",
+        "outcome": "all_passed",
+        "duration_ms": 80,
+        "data": {
+          "faults_tested": 4,
+          "observed_site_count": 5,
+          "faults_fired": [],
+          "deadlocks": [],
+          "coverage_features": 12
+        }
+      }
+    },
+    {
+      "name": "sweep_baseline_failed",
+      "payload": {
+        "schema_version": 1,
+        "command": "sweep",
+        "outcome": "baseline_failed",
+        "duration_ms": 55,
+        "data": {
+          "faults_tested": 0,
+          "reason": "baseline invariant violated",
+          "observed_site_count": 3,
+          "faults_fired": [],
+          "deadlocks": [],
+          "coverage_features": 6,
+          "harness_exit_code": 1,
+          "trace_out": "baseline.trace",
+          "next_commands": {
+            "inspect": "pgsim inspect baseline.trace",
+            "replay": "pgsim replay baseline.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "shrink": "pgsim shrink baseline.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
+          }
+        }
+      }
+    },
+    {
+      "name": "sweep_failure_found_with_shrunk",
+      "payload": {
+        "schema_version": 1,
+        "command": "sweep",
+        "outcome": "failure_found",
+        "duration_ms": 210,
+        "data": {
+          "faults_tested": 2,
+          "reason": "invariant violated",
+          "fault": {
+            "worker": 1,
+            "site_index": 3,
+            "kind": "ambiguous_commit"
+          },
+          "triggered_fault": {
+            "worker": 1,
+            "site_index": 3,
+            "kind": "ambiguous_commit",
+            "site_kind": "commit_boundary",
+            "sql_fingerprint": "0123456789abcdef",
+            "isolation": "repeatable_read"
+          },
+          "observed_site_count": 4,
+          "faults_fired": [
+            {
+              "worker": 1,
+              "site_index": 3,
+              "kind": "ambiguous_commit"
+            }
+          ],
+          "deadlocks": [],
+          "coverage_features": 9,
+          "harness_stdout_tail": "out\n",
+          "harness_stderr_tail": "err\n",
+          "harness_exit_code": 1,
+          "trace_out": "failing.trace",
+          "next_commands": {
+            "inspect": "pgsim inspect failing.trace",
+            "replay": "pgsim replay failing.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "shrink": "pgsim shrink failing.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
+          },
+          "shrunk": {
+            "outcome": "reproduced",
+            "initial_size": 5,
+            "final_size": 2,
+            "evaluations": 6,
+            "workers": [1],
+            "faults": [
+              {
+                "worker": 1,
+                "site_index": 3,
+                "kind": "ambiguous_commit"
+              }
+            ],
+            "preemptions": [],
+            "choices": []
+          }
+        }
+      }
+    },
+    {
+      "name": "shrink_reproduced",
+      "payload": {
+        "schema_version": 1,
+        "command": "shrink",
+        "outcome": "reproduced",
+        "duration_ms": 150,
+        "data": {
+          "initial_size": 8,
+          "final_size": 3,
+          "evaluations": 11,
+          "workers": [1],
+          "faults": [
+            {
+              "worker": 1,
+              "site_index": 3,
+              "kind": "ambiguous_commit"
+            }
+          ],
+          "preemptions": [
+            {
+              "step": 2,
+              "next_worker": 1
+            }
+          ],
+          "choices": [
+            {
+              "index": 0,
+              "worker": 1,
+              "domain_len": 4,
+              "value": 2
+            }
+          ],
+          "trace_out": "minimal.trace",
+          "next_commands": {
+            "inspect": "pgsim inspect minimal.trace",
+            "replay": "pgsim replay minimal.trace --upstream postgres://pg@127.0.0.1:5432/db",
+            "shrink": "pgsim shrink minimal.trace --upstream postgres://pg@127.0.0.1:5432/db -- <cmd>"
+          }
+        }
+      }
+    },
+    {
+      "name": "shrink_not_reproduced",
+      "payload": {
+        "schema_version": 1,
+        "command": "shrink",
+        "outcome": "not_reproduced",
+        "duration_ms": 20,
+        "data": {
+          "initial_size": 8,
+          "evaluations": 1
+        }
+      }
+    },
+    {
+      "name": "explore_all_passed",
+      "payload": {
+        "schema_version": 1,
+        "command": "explore",
+        "outcome": "all_passed",
+        "duration_ms": 95,
+        "data": {
+          "runs_executed": 6,
+          "pruned_branches": 2,
+          "diverged_branches": 1,
+          "choices": [],
+          "observed_site_count": 0,
+          "deadlocks": [],
+          "coverage_features": 0
+        }
+      }
+    },
+    {
+      "name": "explore_failure_found",
+      "payload": {
+        "schema_version": 1,
+        "command": "explore",
+        "outcome": "failure_found",
+        "duration_ms": 142,
+        "data": {
+          "runs_executed": 4,
+          "run_index": 3,
+          "reason": "hidden branch failed",
+          "choices": [
+            {
+              "index": 0,
+              "worker": 1,
+              "domain_len": 2,
+              "value": 1
+            }
+          ],
+          "observed_site_count": 4,
+          "deadlocks": [[1, 2]],
+          "coverage_features": 7,
+          "harness_exit_code": 1,
+          "shrunk": {
+            "outcome": "not_reproduced",
+            "initial_size": 2,
+            "evaluations": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "fuzz_all_passed",
+      "payload": {
+        "schema_version": 1,
+        "command": "fuzz",
+        "outcome": "all_passed",
+        "duration_ms": 300,
+        "data": {
+          "runs_executed": 20,
+          "runs_attempted": 24,
+          "corpus_size": 5,
+          "coverage_features": 42,
+          "observed_site_count": 0,
+          "faults_fired": [],
+          "deadlocks": [],
+          "choices": []
+        }
+      }
+    },
+    {
+      "name": "fuzz_failure_found",
+      "payload": {
+        "schema_version": 1,
+        "command": "fuzz",
+        "outcome": "failure_found",
+        "duration_ms": 220,
+        "data": {
+          "runs_executed": 8,
+          "runs_attempted": 10,
+          "coverage_features": 19,
+          "run_index": 7,
+          "reason": "lost update",
+          "input": {
+            "seed": 7,
+            "max_preemptions": 2,
+            "yield_budget": 16,
+            "faults": [
+              {
+                "worker": 1,
+                "site_index": 3,
+                "kind": "ambiguous_commit"
+              }
+            ],
+            "choice_prefix": [1],
+            "preemption_overrides": {
+              "3": 2
+            }
+          },
+          "observed_site_count": 4,
+          "faults_fired": [
+            {
+              "worker": 1,
+              "site_index": 3,
+              "kind": "ambiguous_commit"
+            }
+          ],
+          "deadlocks": [],
+          "choices": [
+            {
+              "index": 0,
+              "worker": 1,
+              "domain_len": 2,
+              "value": 1
+            }
+          ],
+          "harness_exit_code": 1
+        }
+      }
+    },
+    {
+      "name": "error_invalid_trace",
+      "payload": {
+        "schema_version": 1,
+        "command": "inspect",
+        "outcome": "error",
+        "error": {
+          "code": "invalid_trace",
+          "message": "expected value at line 1 column 1"
+        }
+      }
+    }
+  ],
+  "server_events": [
+    {
+      "name": "ready",
+      "payload": {
+        "schema_version": 1,
+        "event": "ready",
+        "protocol_version": 1,
+        "pgsim_version": "0.1.0-dev",
+        "proxy_listen": "127.0.0.1:6432",
+        "rpc_listen": "127.0.0.1:6433"
+      }
+    },
+    {
+      "name": "completed",
+      "payload": {
+        "schema_version": 1,
+        "event": "completed",
+        "trace": {
+          "format_version": 1,
+          "seed": 7,
+          "mode": "pct",
+          "workers": [1],
+          "faults": [],
+          "events": []
+        },
+        "observed_sites": [
+          {
+            "worker": 1,
+            "site_index": 0,
+            "kind": "executable_query",
+            "tx_control": "regular"
+          }
+        ],
+        "faults_fired": [],
+        "deadlocks": [],
+        "choices": [],
+        "coverage_features": 3,
+        "duration_ms": 45
+      }
+    },
+    {
+      "name": "error",
+      "payload": {
+        "schema_version": 1,
+        "event": "error",
+        "error": {
+          "code": "schedule_diverged",
+          "message": "schedule diverged"
+        }
+      }
+    }
+  ]
+}

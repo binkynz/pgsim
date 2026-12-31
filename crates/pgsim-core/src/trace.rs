@@ -34,13 +34,35 @@ pub struct Trace {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 struct TraceWire {
+    #[cfg_attr(feature = "schema", schemars(schema_with = "trace_version_schema"))]
     format_version: u32,
     seed: ids::Seed,
     mode: policy::ExplorationMode,
     workers: Vec<ids::WorkerId>,
     faults: Vec<fault::ScheduledFault>,
     events: Vec<TraceEvent>,
+}
+
+#[cfg(feature = "schema")]
+fn trace_version_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "integer",
+        "const": TRACE_FORMAT_VERSION
+    })
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Trace {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Trace")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        TraceWire::json_schema(generator)
+    }
 }
 
 #[derive(Debug, Deserialize)]

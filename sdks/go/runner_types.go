@@ -384,11 +384,26 @@ func (f FaultSpec) String() string {
 
 // ChoiceDecision records one deterministic any() choice decision reported in CLI JSON output.
 type ChoiceDecision struct {
-	Index  int      `json:"index"`
-	Worker WorkerID `json:"worker"`
-	Domain int      `json:"domain"`
-	Value  int      `json:"value"`
+	Index     int      `json:"index"`
+	Worker    WorkerID `json:"worker"`
+	DomainLen int      `json:"domain_len"`
+	Value     int      `json:"value"`
 }
+
+// ShrunkSummary holds the minimized failure summary attached when --auto-shrink runs.
+type ShrunkSummary struct {
+	Outcome     string            `json:"outcome"`
+	InitialSize int               `json:"initial_size"`
+	FinalSize   *int              `json:"final_size,omitempty"`
+	Evaluations int               `json:"evaluations"`
+	Workers     []WorkerID        `json:"workers,omitempty"`
+	Faults      []ScheduledFault  `json:"faults,omitempty"`
+	Preemptions []PreemptionPoint `json:"preemptions,omitempty"`
+	Choices     []ChoiceDecision  `json:"choices,omitempty"`
+}
+
+// Reproduced reports whether auto-shrinking reproduced the failure.
+func (s ShrunkSummary) Reproduced() bool { return s.Outcome == "reproduced" }
 
 // NextCommands holds suggested follow-up pgsim CLI commands emitted on failure.
 type NextCommands struct {
@@ -430,30 +445,30 @@ type EvolutionInput struct {
 	PreemptionOverrides map[StepIndex]WorkerID `json:"preemption_overrides"`
 }
 
-// ExploreOptions configures Explore (`pgsim explore --json`).
+// ExploreOptions configures Explore (`pgsim explore`).
 type ExploreOptions struct {
 	Upstream       string
 	Binary         string
 	ResetSQL       string
 	TraceOut       string
 	MaxChoiceDepth *int
-	MaxChoiceRuns  *int
+	MaxChoiceRuns  int
 	MaxPreemptions *uint32
-	MaxDporRuns    *int
-	MaxSteps       *int
+	MaxDporRuns    int
+	MaxSteps       int
 	Divergence     ExploreDivergence
+	AutoShrink     bool
 	Env            []string
 	ExtraArgs      []string
 }
 
-// ExploreResult is the parsed JSON envelope returned by `pgsim explore --json`.
+// ExploreResult is the parsed JSON envelope returned by `pgsim explore`.
 type ExploreResult struct {
 	OK                bool             `json:"-"`
 	ExitCode          int              `json:"-"`
 	SchemaVersion     uint32           `json:"schema_version"`
 	Command           string           `json:"command"`
 	Outcome           string           `json:"outcome"`
-	Status            string           `json:"status"`
 	DurationMS        uint64           `json:"duration_ms"`
 	RunsExecuted      int              `json:"runs_executed"`
 	PrunedBranches    *int             `json:"pruned_branches,omitempty"`
@@ -469,10 +484,11 @@ type ExploreResult struct {
 	HarnessStderrTail string           `json:"harness_stderr_tail,omitempty"`
 	HarnessExitCode   *int             `json:"harness_exit_code,omitempty"`
 	NextCommands      *NextCommands    `json:"next_commands,omitempty"`
+	Shrunk            *ShrunkSummary   `json:"shrunk,omitempty"`
 	Raw               json.RawMessage  `json:"-"`
 }
 
-// SweepOptions configures Sweep (`pgsim sweep --json`).
+// SweepOptions configures Sweep (`pgsim sweep`).
 type SweepOptions struct {
 	Upstream         string
 	Binary           string
@@ -480,7 +496,7 @@ type SweepOptions struct {
 	TraceOut         string
 	Seed             *uint64
 	MaxPreemptions   *uint32
-	YieldBudget      *int
+	YieldBudget      int
 	FaultKinds       []FaultKind
 	FaultPolicy      FaultPolicy
 	MaxFaults        *int
@@ -489,18 +505,18 @@ type SweepOptions struct {
 	Fingerprints     []SQLFingerprint
 	Sampling         SamplingStrategy
 	IncludeTxControl bool
+	AutoShrink       bool
 	Env              []string
 	ExtraArgs        []string
 }
 
-// SweepResult is the parsed JSON envelope returned by `pgsim sweep --json`.
+// SweepResult is the parsed JSON envelope returned by `pgsim sweep`.
 type SweepResult struct {
 	OK                bool             `json:"-"`
 	ExitCode          int              `json:"-"`
 	SchemaVersion     uint32           `json:"schema_version"`
 	Command           string           `json:"command"`
 	Outcome           string           `json:"outcome"`
-	Status            string           `json:"status"`
 	DurationMS        uint64           `json:"duration_ms"`
 	FaultsTested      int              `json:"faults_tested"`
 	Reason            string           `json:"reason,omitempty"`
@@ -515,40 +531,41 @@ type SweepResult struct {
 	HarnessStderrTail string           `json:"harness_stderr_tail,omitempty"`
 	HarnessExitCode   *int             `json:"harness_exit_code,omitempty"`
 	NextCommands      *NextCommands    `json:"next_commands,omitempty"`
+	Shrunk            *ShrunkSummary   `json:"shrunk,omitempty"`
 	Raw               json.RawMessage  `json:"-"`
 }
 
-// FuzzOptions configures Fuzz (`pgsim fuzz --json`).
+// FuzzOptions configures Fuzz (`pgsim fuzz`).
 type FuzzOptions struct {
 	Upstream       string
 	Binary         string
 	ResetSQL       string
 	TraceOut       string
 	Seed           *uint64
-	MaxIterations  *int
+	MaxIterations  int
 	InitialSeeds   *int
 	MaxFaults      *int
 	FaultKinds     []FaultKind
 	FaultPolicy    FaultPolicy
 	MaxPreemptions *uint32
-	YieldBudget    *int
+	YieldBudget    int
+	AutoShrink     bool
 	Env            []string
 	ExtraArgs      []string
 }
 
-// FuzzResult is the parsed JSON envelope returned by `pgsim fuzz --json`.
+// FuzzResult is the parsed JSON envelope returned by `pgsim fuzz`.
 type FuzzResult struct {
 	OK                bool             `json:"-"`
 	ExitCode          int              `json:"-"`
 	SchemaVersion     uint32           `json:"schema_version"`
 	Command           string           `json:"command"`
 	Outcome           string           `json:"outcome"`
-	Status            string           `json:"status"`
 	DurationMS        uint64           `json:"duration_ms"`
 	RunsExecuted      int              `json:"runs_executed"`
 	RunsAttempted     int              `json:"runs_attempted"`
 	CorpusSize        *int             `json:"corpus_size,omitempty"`
-	TotalFeatures     int              `json:"total_features"`
+	CoverageFeatures  int              `json:"coverage_features"`
 	RunIndex          *int             `json:"run_index,omitempty"`
 	Reason            string           `json:"reason,omitempty"`
 	Input             *EvolutionInput  `json:"input,omitempty"`
@@ -561,41 +578,41 @@ type FuzzResult struct {
 	HarnessStderrTail string           `json:"harness_stderr_tail,omitempty"`
 	HarnessExitCode   *int             `json:"harness_exit_code,omitempty"`
 	NextCommands      *NextCommands    `json:"next_commands,omitempty"`
+	Shrunk            *ShrunkSummary   `json:"shrunk,omitempty"`
 	Raw               json.RawMessage  `json:"-"`
 }
 
-// ShrinkOptions configures Shrink (`pgsim shrink --json`).
+// ShrinkOptions configures Shrink (`pgsim shrink`).
 type ShrinkOptions struct {
 	Upstream    string
 	Binary      string
 	ResetSQL    string
 	TraceOut    string
-	YieldBudget *int
+	YieldBudget int
 	FaultPolicy FaultPolicy
 	Env         []string
 	ExtraArgs   []string
 }
 
-// ShrinkResult is the parsed JSON envelope returned by `pgsim shrink --json`.
+// ShrinkResult is the parsed JSON envelope returned by `pgsim shrink`.
 type ShrinkResult struct {
-	OK                bool              `json:"-"`
-	ExitCode          int               `json:"-"`
-	SchemaVersion     uint32            `json:"schema_version"`
-	Command           string            `json:"command"`
-	Outcome           string            `json:"outcome"`
-	DurationMS        uint64            `json:"duration_ms"`
-	Reproduced        bool              `json:"reproduced"`
-	InitialSize       int               `json:"initial_size"`
-	FinalSize         int               `json:"final_size"`
-	Evaluations       int               `json:"evaluations"`
-	Workers           []WorkerID        `json:"workers"`
-	Faults            []ScheduledFault  `json:"faults"`
-	Preemptions       []PreemptionPoint `json:"preemptions"`
-	Choices           []ChoiceDecision  `json:"choices"`
-	TraceOut          string            `json:"trace_out,omitempty"`
-	HarnessStdoutTail string            `json:"harness_stdout_tail,omitempty"`
-	HarnessStderrTail string            `json:"harness_stderr_tail,omitempty"`
-	HarnessExitCode   *int              `json:"harness_exit_code,omitempty"`
-	NextCommands      *NextCommands     `json:"next_commands,omitempty"`
-	Raw               json.RawMessage   `json:"-"`
+	OK            bool              `json:"-"`
+	ExitCode      int               `json:"-"`
+	SchemaVersion uint32            `json:"schema_version"`
+	Command       string            `json:"command"`
+	Outcome       string            `json:"outcome"`
+	DurationMS    uint64            `json:"duration_ms"`
+	InitialSize   int               `json:"initial_size"`
+	FinalSize     *int              `json:"final_size,omitempty"`
+	Evaluations   int               `json:"evaluations"`
+	Workers       []WorkerID        `json:"workers,omitempty"`
+	Faults        []ScheduledFault  `json:"faults,omitempty"`
+	Preemptions   []PreemptionPoint `json:"preemptions,omitempty"`
+	Choices       []ChoiceDecision  `json:"choices,omitempty"`
+	TraceOut      string            `json:"trace_out,omitempty"`
+	NextCommands  *NextCommands     `json:"next_commands,omitempty"`
+	Raw           json.RawMessage   `json:"-"`
 }
+
+// Reproduced reports whether the trace reproduced (derived from Outcome).
+func (r ShrinkResult) Reproduced() bool { return r.Outcome == "reproduced" }

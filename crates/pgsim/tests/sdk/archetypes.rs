@@ -137,7 +137,7 @@ async fn run_dpor_int_check<FOp, FOpFut, FPred>(
     verify_sql: &'static str,
     worker_op: FOp,
     predicate: FPred,
-) -> explore::BoundedExhaustiveOutcome
+) -> explore::ExploreOutcome
 where
     FOp: Fn(ids::WorkerId, tokio_postgres::Client) -> FOpFut + Clone + Send + Sync + 'static,
     FOpFut: Future<Output = Result<(), String>> + Send + 'static,
@@ -216,7 +216,7 @@ where
 async fn run_lost_update_dpor(
     db: &pgsim_testdb::TestDb,
     lock_clause: &'static str,
-) -> explore::BoundedExhaustiveOutcome {
+) -> explore::ExploreOutcome {
     let fixture = DporFixture {
         seed: ids::Seed(101),
         gate_table: "lu_gate",
@@ -319,7 +319,7 @@ async fn run_write_skew_dpor(
     db: &pgsim_testdb::TestDb,
     isolation_sql: &'static str,
     retry_policy: RetryPolicy,
-) -> explore::BoundedExhaustiveOutcome {
+) -> explore::ExploreOutcome {
     let fixture = DporFixture {
         seed: ids::Seed(202),
         gate_table: "ws_gate",
@@ -478,7 +478,7 @@ where
     init.batch_execute(fixture.setup_sql).await.unwrap();
     drop(init);
 
-    let sweeper = sweep::SweepRunner::new(vec![fixture.fault_kind], fault::FaultPolicy::strict());
+    let sweeper = sweep::SweepRunner::new(fixture.fault_kind, fault::FaultPolicy::strict());
     let seed = fixture.seed;
     let reset_sql = fixture.reset_sql;
     let verify_sql = fixture.verify_sql;
@@ -528,7 +528,7 @@ async fn archetype_lost_update_caught_and_fixed_with_for_update() {
         let buggy = run_lost_update_dpor(&db, "").await;
 
         match buggy {
-            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+            explore::ExploreOutcome::FailureFound { reason, .. } => {
                 assert!(reason.contains("lost update"), "reason={reason}");
             }
             other => panic!("expected FailureFound for buggy lost update, got {other:?}"),
@@ -537,7 +537,7 @@ async fn archetype_lost_update_caught_and_fixed_with_for_update() {
         let fixed = run_lost_update_dpor(&db, " FOR UPDATE").await;
 
         assert!(
-            matches!(fixed, explore::BoundedExhaustiveOutcome::AllPassed { .. }),
+            matches!(fixed, explore::ExploreOutcome::AllPassed { .. }),
             "expected AllPassed with FOR UPDATE, got {fixed:?}"
         );
     })
@@ -551,7 +551,7 @@ async fn archetype_write_skew_caught_under_rr_and_fixed_under_serializable() {
         let buggy = run_write_skew_dpor(&db, "REPEATABLE READ", RetryPolicy::FailImmediately).await;
 
         match buggy {
-            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+            explore::ExploreOutcome::FailureFound { reason, .. } => {
                 assert!(reason.contains("write skew"), "reason={reason}");
             }
             other => panic!("expected FailureFound under REPEATABLE READ, got {other:?}"),
@@ -560,7 +560,7 @@ async fn archetype_write_skew_caught_under_rr_and_fixed_under_serializable() {
         let no_retry = run_write_skew_dpor(&db, "SERIALIZABLE", RetryPolicy::FailImmediately).await;
 
         match no_retry {
-            explore::BoundedExhaustiveOutcome::FailureFound { reason, .. } => {
+            explore::ExploreOutcome::FailureFound { reason, .. } => {
                 assert!(
                     reason.contains("failed:"),
                     "expected worker error failure under SERIALIZABLE without retry, got: {reason}"
@@ -579,7 +579,7 @@ async fn archetype_write_skew_caught_under_rr_and_fixed_under_serializable() {
         .await;
 
         assert!(
-            matches!(fixed, explore::BoundedExhaustiveOutcome::AllPassed { .. }),
+            matches!(fixed, explore::ExploreOutcome::AllPassed { .. }),
             "expected AllPassed under SERIALIZABLE + retry, got {fixed:?}"
         );
     })
@@ -689,7 +689,7 @@ async fn sweep_tracks_dynamic_repeatable_read_isolation_without_override() {
         let injected_sites = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let injected_ref = std::sync::Arc::clone(&injected_sites);
         let sweeper = sweep::SweepRunner::new(
-            vec![fault::FaultKind::SerializationFailure],
+            fault::FaultKind::SerializationFailure,
             fault::FaultPolicy::strict(),
         );
 

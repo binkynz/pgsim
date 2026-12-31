@@ -46,6 +46,7 @@ allowed_ws_deps = {
     "pgsim-proxy": {"pgwire-core", "pgsim-core"},
     "pgsim": {"pgwire-core", "pgsim-core", "pgsim-proxy"},
     "pgsim-cli": {"pgsim", "pgsim-proxy", "pgsim-core", "pgwire-core"},
+    "pgsim-examples": {"pgsim", "pgsim-proxy", "pgsim-core", "pgwire-core"},
     "pgsim-testdb": {"pgsim", "pgsim-proxy", "pgsim-core", "pgwire-core"},
 }
 

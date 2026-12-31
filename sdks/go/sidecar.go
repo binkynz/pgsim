@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// ProxySidecar owns a `pgsim proxy --json` or `pgsim replay --json` subprocess and its ControlRPCClient.
+// ProxySidecar owns a `pgsim proxy` or `pgsim replay` subprocess and its ControlRPCClient.
 type ProxySidecar struct {
 	cmd             *exec.Cmd
 	rpcPtr          atomic.Pointer[ControlRPCClient]
@@ -31,8 +31,15 @@ type ProxySidecar struct {
 	closeErr   error
 }
 
-// StartSidecar launches `pgsim proxy --json` with mode-safe proxy options.
-func StartSidecar(ctx context.Context, upstream Endpoint, opts ...ProxyOption) (*ProxySidecar, error) {
+// StartSidecar launches `pgsim proxy` with mode-safe proxy options.
+func StartSidecar(ctx context.Context, upstreamURL string, opts ...ProxyOption) (*ProxySidecar, error) {
+	if strings.TrimSpace(upstreamURL) == "" {
+		return nil, newSidecarError("config", "upstream endpoint must not be empty", "", ErrInvalidEndpoint)
+	}
+	upstream, err := ParseEndpoint(upstreamURL)
+	if err != nil {
+		return nil, newSidecarError("config", err.Error(), "", err)
+	}
 	common := defaultCommonSidecarConfig(upstream)
 	mode := &proxyModeConfig{}
 	for _, opt := range opts {
@@ -46,8 +53,15 @@ func StartSidecar(ctx context.Context, upstream Endpoint, opts ...ProxyOption) (
 	return launchSidecar(ctx, common, mode)
 }
 
-// ReplaySidecar launches `pgsim replay <tracePath> --json` with mode-safe replay options.
-func ReplaySidecar(ctx context.Context, upstream Endpoint, tracePath string, opts ...ReplayOption) (*ProxySidecar, error) {
+// ReplaySidecar launches `pgsim replay <tracePath>` with mode-safe replay options.
+func ReplaySidecar(ctx context.Context, upstreamURL, tracePath string, opts ...ReplayOption) (*ProxySidecar, error) {
+	if strings.TrimSpace(upstreamURL) == "" {
+		return nil, newSidecarError("config", "upstream endpoint must not be empty", "", ErrInvalidEndpoint)
+	}
+	upstream, err := ParseEndpoint(upstreamURL)
+	if err != nil {
+		return nil, newSidecarError("config", err.Error(), "", err)
+	}
 	if strings.TrimSpace(tracePath) == "" {
 		return nil, newSidecarError("config", "tracePath must not be empty", "", nil)
 	}
@@ -230,18 +244,18 @@ func (s *ProxySidecar) ConnectionURL(base Endpoint, appName string) Endpoint {
 	return base.Rewrite(s.readyEvent.ProxyEndpoint, appName)
 }
 
-// Worker returns an unregistered Worker handle bound to this sidecar's RPC client, proxy endpoint,
-// and upstream URL.
-func (s *ProxySidecar) Worker(id WorkerID) *Worker {
+// UnregisteredWorker returns an unregistered Worker handle bound to this sidecar's RPC client,
+// proxy endpoint, and upstream URL.
+func (s *ProxySidecar) UnregisteredWorker(id WorkerID) *Worker {
 	return NewWorkerWithURL(id, s.rpcPtr.Load(), s.readyEvent.ProxyEndpoint, s.upstream)
 }
 
-// StartWorker constructs and registers a Worker with the broker using ctx.
-func (s *ProxySidecar) StartWorker(ctx context.Context, id WorkerID) (*Worker, error) {
+// Worker constructs and automatically registers a Worker with the broker using ctx.
+func (s *ProxySidecar) Worker(ctx context.Context, id WorkerID) (*Worker, error) {
 	if s.closed.Load() {
 		return nil, newSidecarError("worker", ErrSidecarClosed.Error(), "", ErrSidecarClosed)
 	}
-	w := s.Worker(id)
+	w := s.UnregisteredWorker(id)
 	if err := w.Register(ctx); err != nil {
 		return nil, err
 	}

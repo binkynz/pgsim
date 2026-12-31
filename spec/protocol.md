@@ -1,0 +1,66 @@
+# pgsim Protocol Reference (v1)
+
+This document summarizes the language-neutral contracts enforced across `pgsim`, `pgsim-proxy`, `pgsim-core`, and external SDKs. Authoritative schemas live in `spec/schemas/`, and machine-readable constants live in `spec/constants.json`.
+
+## Environment Variables
+
+- `DATABASE_URL` — fallback for `--upstream` on `doctor`, `proxy`, `replay`, `sweep`, `shrink`, `explore`, and `fuzz`.
+- `PGSIM_PROXY_ADDR` — bound TCP address (`host:port` or `[ipv6]:port`) of the PostgreSQL proxy listener.
+- `PGSIM_PROXY_URL` — upstream URL rewritten to route through `PGSIM_PROXY_ADDR`.
+- `PGSIM_RPC_ADDR` — bound TCP address of the NDJSON Control RPC listener.
+- `PGSIM_UPSTREAM_URL` — original upstream PostgreSQL connection URL.
+- `PGSIM_RUN_INDEX` — monotonic zero-based run index within the current CLI command.
+- `PGSIM_PHASE` — one of `baseline`, `fault`, `shrink`, `explore`, or `fuzz`.
+- `PGSIM_WORKERS` — optional comma-separated `u32` worker IDs during `shrink` (removed for non-subset runs).
+- `PGSIM_BIN` — SDK override for the `pgsim` binary path.
+- `PGSIM_TEST_DATABASE_URL` — enables live SDK integration tests.
+
+## Exit Codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `0` | `success` | Completed without domain, usage, or runtime failure. |
+| `1` | `domain_failure` | Invariant violation, `diff` different, `shrink` not reproduced, or `doctor` unhealthy. |
+| `2` | `usage_or_input_error` | Invalid CLI flag, malformed fault/worker spec, or malformed `.trace` input. |
+| `3` | `runtime_error` | PostgreSQL unreachable, proxy/RPC I/O failure, spawn failure, or strict replay divergence. |
+| `130` | `sigint` | Terminated cleanly by `SIGINT`. |
+| `143` | `sigterm` | Terminated cleanly by `SIGTERM`. |
+
+## Control RPC (NDJSON, protocol v1)
+
+Requests are single-line UTF-8 JSON objects tagged by `"op"` (max 64 KiB per request line); responses are tagged by `"status"`.
+
+- `hello` negotiates `protocol_version: 1` and returns capabilities (`checkpoint`, `reset_sql`, `replay`).
+- `register`, `checkpoint`, `parked`, `unparked`, `done`, `choose` (`domain_len >= 1`), `status`, `shutdown`.
+
+## `.trace` v1 Format
+
+Redacted JSON with `format_version: 1`, `seed`, `mode`, `workers`, `faults`, and `events`.
+
+- Events are internally tagged by `"type"`: `step`, `checkpoint`, `fault_injected`, `wakeup_observed`, `deadlock_observed`, `teardown_completed`, `choice_made`.
+- Command buckets inside `step.meta.commands` are internally tagged by `"kind"` (with `"rows": "zero"|"one"|"many"` on DML/`SELECT`/`COPY`).
+- `choice_made` and `ChoiceDecision` always use `"domain_len"`.
+- `FaultSite`, `ScheduledFault`, and `TriggeredFault` always use `"site_index"`.
+- `TraceDiff` is internally tagged by `"status"` (`identical` | `different`); `EventDivergence` is internally tagged by `"kind"` (`modified` | `left_extra` | `right_extra`).
+- `CheckpointLabel` validation enforces a 128 UTF-8 byte maximum in Rust; JSON Schema Draft 2020-12 `maxLength: 128` counts Unicode scalar values (code points), so 65–128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.
+
+## CLI Output Envelope (v1)
+
+Non-streaming commands emit JSON only (pretty on TTY, compact when piped; override with `--pretty` or `--compact`):
+
+```json
+{
+  "schema_version": 1,
+  "command": "explore",
+  "outcome": "failure_found",
+  "duration_ms": 142,
+  "data": {}
+}
+```
+
+- `outcome` on the outer envelope is the single source of truth (no duplicate `status`, `reproduced`, or `healthy` fields inside `data`; `diff` intentionally embeds `TraceDiff`'s internal `"status"` tag under `data.diff`).
+- `inspect` places the validated `.trace` v1 object directly under `data`.
+- `fuzz` reports `coverage_features` (matching `proxy`, `replay`, `sweep`, and `explore`).
+- When `--auto-shrink` runs on a failing `explore`, `sweep`, or `fuzz`, `data.shrunk` carries the minimized summary (`outcome: "reproduced"|"not_reproduced"`), and `--trace-out` is overwritten only when a strictly smaller reproducing trace is found.
+- Errors emit `{ "schema_version": 1, "command": "...", "outcome": "error", "error": { "code": "...", "message": "..." } }`.
+- Streaming commands (`proxy`, `replay`) emit NDJSON lines with `schema_version: 1` and `"event": "ready"|"completed"|"error"`.

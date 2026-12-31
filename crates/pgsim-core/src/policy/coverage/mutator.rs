@@ -271,11 +271,12 @@ impl Mutator {
     /// Returns all configured fault kinds permitted at `site` under its effective isolation level.
     #[must_use]
     pub fn permitted_fault_kinds_for_site(&self, site: &fault::FaultSite) -> Vec<fault::FaultKind> {
-        self.config
-            .fault
-            .fault_kinds
+        let Some(kinds) = self.config.fault.faults.kinds() else {
+            return Vec::new();
+        };
+
+        kinds
             .iter()
-            .copied()
             .filter(|&kind| self.is_fault_permitted_at_site(kind, site))
             .collect()
     }
@@ -309,16 +310,24 @@ impl Mutator {
     }
 
     fn permitted_fault_kinds_for_id(&self, id: SiteId) -> Vec<fault::FaultKind> {
-        self.config
-            .fault
-            .fault_kinds
+        let Some(kinds) = self.config.fault.faults.kinds() else {
+            return Vec::new();
+        };
+
+        kinds
             .iter()
-            .copied()
             .filter(|&kind| self.is_fault_permitted_at_id(kind, id))
             .collect()
     }
 
     fn sanitize_faults(&self, faults: &mut Vec<fault::ScheduledFault>) {
+        let max_faults = self.config.fault.faults.max_per_run();
+
+        if max_faults == 0 {
+            faults.clear();
+            return;
+        }
+
         let mut seen = BTreeSet::new();
 
         faults.retain(|scheduled| {
@@ -329,7 +338,7 @@ impl Mutator {
 
             self.is_fault_permitted_at_id(scheduled.kind, id) && seen.insert(id)
         });
-        faults.truncate(self.config.fault.max_faults_per_run);
+        faults.truncate(max_faults);
     }
 
     fn eligible_choice_domains(
@@ -358,7 +367,7 @@ impl Mutator {
             MutationKind::PerturbYieldBudget,
         ];
 
-        if base.faults.len() < self.config.fault.max_faults_per_run
+        if base.faults.len() < self.config.fault.faults.max_per_run()
             && !self.addable_sites(base).is_empty()
         {
             ops.push(MutationKind::AddFault);
@@ -487,7 +496,7 @@ impl Mutator {
     }
 
     fn apply_add_fault(&self, rng: &mut ChaCha8Rng, child: &mut super::EvolutionInput) {
-        if child.faults.len() >= self.config.fault.max_faults_per_run {
+        if child.faults.len() >= self.config.fault.faults.max_per_run() {
             return;
         }
 
@@ -614,7 +623,7 @@ impl Mutator {
                 index: scheduled.site_index,
             };
 
-            if faults.len() >= self.config.fault.max_faults_per_run {
+            if faults.len() >= self.config.fault.faults.max_per_run() {
                 break;
             }
 

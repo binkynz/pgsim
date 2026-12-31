@@ -26,19 +26,77 @@ pub const DEFAULT_MAX_ITERATIONS: NonZeroUsize = NonZeroUsize::MIN.saturating_ad
 pub const DEFAULT_INITIAL_SEEDS: usize = 4;
 
 /// Default maximum number of scheduled faults injected in a single mutated run.
-pub const DEFAULT_MAX_FAULTS_PER_RUN: usize = 2;
+pub const DEFAULT_MAX_FAULTS_PER_RUN: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2 - 1);
 
 /// Default upper bound on mutated PCT preemption counts.
 pub const DEFAULT_MAX_PREEMPTION_BOUND: ids::PreemptionBound = ids::PreemptionBound(4);
 
+/// Proof-carrying fault-mutation settings preventing empty fault sets paired with positive limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FuzzFaults {
+    /// Disable fault mutation completely; explore schedules and `any()` choices only.
+    Disabled,
+    /// Inject up to `max_per_run` faults chosen from the non-empty `kinds` set.
+    Enabled {
+        /// Guaranteed non-empty set of eligible fault classes.
+        kinds: fault::FaultSet,
+        /// Guaranteed non-zero maximum faults injected per mutated run.
+        max_per_run: NonZeroUsize,
+    },
+}
+
+impl FuzzFaults {
+    /// Enables fault mutation up to `max_per_run` faults from `kinds`.
+    #[must_use]
+    pub fn up_to_per_run(max_per_run: NonZeroUsize, kinds: impl Into<fault::FaultSet>) -> Self {
+        Self::Enabled {
+            kinds: kinds.into(),
+            max_per_run,
+        }
+    }
+
+    /// Enables all built-in fault classes up to `max_per_run` faults per mutated run.
+    #[must_use]
+    pub const fn all_up_to(max_per_run: NonZeroUsize) -> Self {
+        Self::Enabled {
+            kinds: fault::FaultSet::ALL,
+            max_per_run,
+        }
+    }
+
+    /// Returns the maximum faults permitted per mutated run (`0` when [`Self::Disabled`]).
+    #[must_use]
+    pub const fn max_per_run(&self) -> usize {
+        match self {
+            Self::Disabled => 0,
+            Self::Enabled { max_per_run, .. } => max_per_run.get(),
+        }
+    }
+
+    /// Returns the non-empty [`fault::FaultSet`] when enabled, or `None` when disabled.
+    #[must_use]
+    pub const fn kinds(&self) -> Option<fault::FaultSet> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled { kinds, .. } => Some(*kinds),
+        }
+    }
+}
+
+impl Default for FuzzFaults {
+    fn default() -> Self {
+        Self::all_up_to(DEFAULT_MAX_FAULTS_PER_RUN)
+    }
+}
+
 /// Fault-injection mutation limits and policy configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FaultMutationConfig {
-    /// Maximum number of scheduled faults allowed in one generated input.
-    pub max_faults_per_run: usize,
-    /// Fault classes eligible for injection during mutation.
-    pub fault_kinds: BTreeSet<fault::FaultKind>,
+    /// Fault classes and per-run mutation budget.
+    pub faults: FuzzFaults,
     /// Isolation gating policy applied when generating faults.
     pub fault_policy: fault::FaultPolicy,
 }
@@ -47,28 +105,17 @@ impl FaultMutationConfig {
     /// Creates default fault-mutation settings with all built-in fault kinds enabled under
     /// [`fault::FaultPolicy::strict`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            max_faults_per_run: DEFAULT_MAX_FAULTS_PER_RUN,
-            fault_kinds: fault::FaultKind::ALL.into_iter().collect(),
+            faults: FuzzFaults::all_up_to(DEFAULT_MAX_FAULTS_PER_RUN),
             fault_policy: fault::FaultPolicy::strict(),
         }
     }
 
-    /// Sets the maximum number of scheduled faults allowed in one generated input.
+    /// Replaces the fault-mutation mode, classes, and per-run budget.
     #[must_use]
-    pub const fn with_max_faults_per_run(mut self, max_faults_per_run: usize) -> Self {
-        self.max_faults_per_run = max_faults_per_run;
-        self
-    }
-
-    /// Replaces the set of eligible fault classes.
-    #[must_use]
-    pub fn with_fault_kinds(
-        mut self,
-        fault_kinds: impl IntoIterator<Item = fault::FaultKind>,
-    ) -> Self {
-        self.fault_kinds = fault_kinds.into_iter().collect();
+    pub const fn with_faults(mut self, faults: FuzzFaults) -> Self {
+        self.faults = faults;
         self
     }
 
@@ -186,7 +233,7 @@ impl CoverageGuidedConfig {
 
     /// Replaces the fault-mutation configuration.
     #[must_use]
-    pub fn with_fault(mut self, fault: FaultMutationConfig) -> Self {
+    pub const fn with_fault(mut self, fault: FaultMutationConfig) -> Self {
         self.fault = fault;
         self
     }

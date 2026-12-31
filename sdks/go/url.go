@@ -1,5 +1,5 @@
 // Package pgsim provides a zero-dependency client SDK for pgsim's NDJSON Control RPC
-// protocol and `pgsim proxy --json` / `pgsim replay --json` sidecar lifecycle management.
+// protocol and `pgsim proxy` / `pgsim replay` sidecar lifecycle management.
 package pgsim
 
 import (

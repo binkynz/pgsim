@@ -2,10 +2,10 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo run -p pgsim --example ambiguous_commit
+//! cargo run -p pgsim-examples --example ambiguous_commit
 //! ```
 
-use pgsim::prelude::*;
+use pgsim::{BoxResult, prelude::*};
 
 const SEED: Seed = Seed(303);
 
@@ -25,7 +25,11 @@ const FIXED_INSERT_SQL: &str = "\
     ON CONFLICT (idempotency_key) DO NOTHING";
 
 fn is_connection_reset(err: &tokio_postgres::Error) -> bool {
-    err.is_closed() || std::error::Error::source(err).is_some_and(|src| src.is::<std::io::Error>())
+    err.is_closed()
+        || std::error::Error::source(err).is_some_and(|src| {
+            let io_err: Option<&std::io::Error> = src.downcast_ref();
+            io_err.is_some()
+        })
 }
 
 async fn run_variant(
@@ -33,16 +37,16 @@ async fn run_variant(
     reset_sql: &'static str,
     insert_sql: &'static str,
 ) -> Result<SweepOutcome, SimError> {
-    let outcome = Scenario::try_new(db.database_url())?
+    Scenario::connect(db.database_url())?
         .seed(SEED)
         .reset_sql(reset_sql)
-        .add_worker(move |worker| async move {
+        .worker(move |worker| async move {
             let client = worker.connect().await?;
             client.simple_query("BEGIN").await?;
             client.simple_query(insert_sql).await?;
 
             match client.simple_query("COMMIT").await {
-                Ok(_) => Ok::<_, SimError>(()),
+                Ok(_) => Ok(()),
                 Err(err) if is_connection_reset(&err) => {
                     drop(client);
                     let retry = worker.connect().await?;
@@ -55,43 +59,34 @@ async fn run_variant(
             }
         })
         .sweep()
-        .faults([FaultKind::AmbiguousCommit])
+        .faults(FaultKind::AmbiguousCommit)
         .check(|ctx| async move {
             let rows: i64 = ctx
                 .query_scalar("SELECT count(*) FROM ex_ac_ledger")
                 .await?;
 
-            if rows == 1 {
-                ctx.pass()
-            } else {
-                ctx.fail(format!(
-                    "ambiguous commit duplicate: expected 1 ledger row, got {rows}"
-                ))
-            }
+            ctx.ensure_eq(rows, 1, "ambiguous commit duplicate")
         })
-        .await?;
+        .await
+}
 
-    Ok(outcome.sweep)
+async fn run_example(db: pgsim_testdb::TestDb) -> BoxResult<()> {
+    let buggy = run_variant(&db, BUGGY_RESET_SQL, BUGGY_INSERT_SQL).await?;
+    buggy.assert_failed();
+    if let SweepOutcome::FailureFound { reason, .. } = buggy {
+        println!("buggy (blind retry): caught -> {reason}");
+    }
+
+    let fixed = run_variant(&db, FIXED_RESET_SQL, FIXED_INSERT_SQL).await?;
+    fixed.assert_passed();
+    if let SweepOutcome::AllPassed { faults_tested, .. } = fixed {
+        println!("fixed (ON CONFLICT DO NOTHING): passed ({faults_tested} fault tested)");
+    }
+
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> BoxResult<()> {
-    pgsim_testdb::TestPostgres::with_db(|db| async move {
-        match run_variant(&db, BUGGY_RESET_SQL, BUGGY_INSERT_SQL).await? {
-            SweepOutcome::FailureFound { reason, .. } => {
-                println!("buggy (blind retry): caught -> {reason}");
-            }
-            other => return Err(format!("expected duplicate failure, got {other:?}").into()),
-        }
-
-        match run_variant(&db, FIXED_RESET_SQL, FIXED_INSERT_SQL).await? {
-            SweepOutcome::AllPassed { faults_tested, .. } => {
-                println!("fixed (ON CONFLICT DO NOTHING): passed ({faults_tested} fault tested)");
-            }
-            other => return Err(format!("expected idempotent retry to pass, got {other:?}").into()),
-        }
-
-        Ok::<_, BoxError>(())
-    })
-    .await?
+    pgsim_testdb::TestPostgres::with_db(run_example).await?
 }

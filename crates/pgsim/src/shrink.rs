@@ -1,10 +1,61 @@
-//! Asynchronous driver for [`pgsim_core::shrink::ScenarioShrinker`] (`ddmin`).
+//! Asynchronous driver for [`pgsim_core::shrink::ScenarioShrinker`] (`ddmin`) and unified
+//! [`ShrinkOutcome`].
 
 use std::future::Future;
 
-use pgsim_core::shrink;
+use pgsim_core::{shrink, trace};
 
 use crate::error;
+
+/// Result returned by [`crate::scenario::Scenario::shrink`] and `auto_shrink()`, pairing the
+/// delta-debugging report with the trace of the smallest reproducing candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShrinkOutcome {
+    /// Four-stage delta-debugging minimization report.
+    pub report: shrink::ShrinkReport,
+    /// Validated redacted trace captured for the smallest candidate that reproduced failure during
+    /// shrinking, if at least one candidate reproduced failure.
+    pub trace: Option<trace::Trace>,
+}
+
+impl ShrinkOutcome {
+    /// Creates a [`ShrinkOutcome`] from a minimization report and optional reproducing trace.
+    #[must_use]
+    pub const fn new(report: shrink::ShrinkReport, trace: Option<trace::Trace>) -> Self {
+        Self { report, trace }
+    }
+
+    /// Returns the size of the initial candidate before shrinking.
+    #[must_use]
+    pub const fn initial_size(&self) -> usize {
+        self.report.initial_size
+    }
+
+    /// Returns the size of the minimized candidate after shrinking.
+    #[must_use]
+    pub const fn final_size(&self) -> usize {
+        self.report.final_size
+    }
+
+    /// Returns the total number of oracle evaluations executed during shrinking.
+    #[must_use]
+    pub const fn evaluations(&self) -> usize {
+        self.report.evaluations
+    }
+
+    /// Returns the minimized causally valid candidate.
+    #[must_use]
+    pub const fn minimal(&self) -> &shrink::ShrinkCandidate {
+        &self.report.minimal
+    }
+
+    /// Returns the trace captured for the smallest reproducing candidate, if available.
+    #[must_use]
+    pub const fn trace(&self) -> Option<&trace::Trace> {
+        self.trace.as_ref()
+    }
+}
 
 /// Minimizes `initial` across faults, preemptions, choices, and workers using an async oracle
 /// parameterized over caller error type `E`.

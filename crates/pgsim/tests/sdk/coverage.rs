@@ -305,8 +305,10 @@ async fn coverage_guided_runner_finds_fault_and_choice_bug_and_replays() {
         let base_url = db.database_url().to_owned();
         let w1 = ids::WorkerId(1);
         let fault_cfg = policy::coverage::FaultMutationConfig::new()
-            .with_max_faults_per_run(1)
-            .with_fault_kinds([fault::FaultKind::DeadlockDetected])
+            .with_faults(policy::coverage::FuzzFaults::up_to_per_run(
+                pgsim::nz!(1),
+                fault::FaultKind::DeadlockDetected,
+            ))
             .with_fault_policy(fault::FaultPolicy::strict());
         let cfg = policy::coverage::CoverageGuidedConfig::new(ids::Seed(19))
             .with_max_iterations(std::num::NonZeroUsize::new(64).unwrap())
@@ -350,11 +352,11 @@ async fn coverage_guided_runner_finds_fault_and_choice_bug_and_replays() {
             .unwrap();
 
         let failing_outcome = match result {
-            fuzz::CoverageGuidedOutcome::FailureFound {
+            fuzz::FuzzOutcome::FailureFound {
                 run_index,
                 outcome,
                 reason,
-                total_features,
+                coverage_features,
                 ..
             } => {
                 assert!(
@@ -366,8 +368,8 @@ async fn coverage_guided_runner_finds_fault_and_choice_bug_and_replays() {
                     "unexpected reason: {reason}"
                 );
                 assert!(
-                    total_features >= 4,
-                    "expected coverage growth: {total_features}"
+                    coverage_features >= 4,
+                    "expected coverage growth: {coverage_features}"
                 );
                 outcome
             }

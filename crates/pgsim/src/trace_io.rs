@@ -1,4 +1,4 @@
-//! Hardened atomic `.trace` v1 persistence helpers for [`super::Scenario`] builders.
+//! Hardened atomic `.trace` v1 persistence helpers for loading and saving recorded traces.
 
 use std::{
     fs,
@@ -22,21 +22,79 @@ const MAX_TEMP_STEM_BYTES: usize = 128;
 /// Monotonic suffix ensuring sibling temporary trace files do not collide within a process.
 static TRACE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically writes `failing_trace` to `trace_path` when both are present.
-pub(super) async fn save_trace_if_set(
-    trace_path: Option<&Path>,
-    failing_trace: Option<&trace::Trace>,
-) -> Result<(), error::SimError> {
-    if let (Some(path), Some(recorded)) = (trace_path, failing_trace) {
-        let json = recorded.to_json()?;
-        let dest = path.to_path_buf();
+/// Reads and validates a `.trace` v1 JSON file synchronously from `path`.
+///
+/// # Errors
+///
+/// Returns [`error::SimError::Io`] if reading fails, or [`error::SimError::Core`] if decoding or
+/// schema validation fails.
+pub fn load_trace(path: impl AsRef<Path>) -> Result<trace::Trace, error::SimError> {
+    let raw = fs::read_to_string(path)?;
+    let recorded = trace::Trace::from_json(&raw)?;
 
-        tokio::task::spawn_blocking(move || write_trace_atomic(&dest, json.as_bytes()))
-            .await
-            .map_err(|err| error::SimError::Io(io::Error::other(err)))??;
-    }
+    Ok(recorded)
+}
+
+/// Atomically writes `recorded` as `.trace` v1 JSON to `path`.
+///
+/// # Errors
+///
+/// Returns [`error::SimError::Core`] if encoding fails, or [`error::SimError::Io`] if creating,
+/// syncing, or renaming the temporary file fails.
+pub fn save_trace(path: impl AsRef<Path>, recorded: &trace::Trace) -> Result<(), error::SimError> {
+    let json = recorded.to_json()?;
+
+    write_trace_atomic(path.as_ref(), json.as_bytes())?;
 
     Ok(())
+}
+
+/// Reads and validates a `.trace` v1 JSON file off the async runtime thread pool.
+///
+/// # Errors
+///
+/// Returns [`error::SimError::Io`] if reading or task joining fails, or [`error::SimError::Core`]
+/// if decoding or schema validation fails.
+pub async fn load_trace_async(path: impl AsRef<Path>) -> Result<trace::Trace, error::SimError> {
+    let path = path.as_ref().to_path_buf();
+
+    tokio::task::spawn_blocking(move || load_trace(&path))
+        .await
+        .map_err(|err| error::SimError::Io(io::Error::other(err)))?
+}
+
+/// Atomically writes `recorded` as `.trace` v1 JSON to `path` off the async runtime thread pool.
+///
+/// # Errors
+///
+/// Returns [`error::SimError::Core`] if encoding fails, or [`error::SimError::Io`] if writing or
+/// task joining fails.
+pub async fn save_trace_async(
+    path: impl AsRef<Path>,
+    recorded: &trace::Trace,
+) -> Result<(), error::SimError> {
+    let json = recorded.to_json()?;
+    let dest = path.as_ref().to_path_buf();
+
+    tokio::task::spawn_blocking(move || write_trace_atomic(&dest, json.as_bytes()))
+        .await
+        .map_err(|err| error::SimError::Io(io::Error::other(err)))??;
+
+    Ok(())
+}
+
+/// Atomically writes `failing_trace` to `trace_path` when both are present, returning the path
+/// written (if any).
+pub(crate) async fn save_trace_if_set(
+    trace_path: Option<&Path>,
+    failing_trace: Option<&trace::Trace>,
+) -> Result<Option<PathBuf>, error::SimError> {
+    if let (Some(path), Some(recorded)) = (trace_path, failing_trace) {
+        save_trace_async(path, recorded).await?;
+        return Ok(Some(path.to_path_buf()));
+    }
+
+    Ok(None)
 }
 
 fn write_trace_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -120,7 +178,7 @@ mod tests {
     #[test]
     fn write_trace_atomic_retries_past_collision_and_truncates_long_name() {
         let dir = std::env::temp_dir().join(format!(
-            "pgsim_scenario_trace_io_{}_{}",
+            "pgsim_trace_io_{}_{}",
             process::id(),
             TRACE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));

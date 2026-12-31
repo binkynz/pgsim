@@ -1,4 +1,6 @@
-//! Top-level error types for `pgsim` simulation and shrinking runs.
+//! Top-level error types for `pgsim` simulation, worker callbacks, and shrinking runs.
+
+use std::num::TryFromIntError;
 
 use pgsim_core::{error as core_error, ids};
 use thiserror::Error;
@@ -8,6 +10,69 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Convenience result alias using [`BoxError`].
 pub type BoxResult<T> = Result<T, BoxError>;
+
+/// Error returned by a [`crate::scenario::Scenario`] worker closure.
+///
+/// Implements [`From`] for common error types so worker closures can use `?` and return `Ok(())`
+/// without turbofish annotations.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct WorkerError(BoxError);
+
+impl From<SimError> for WorkerError {
+    fn from(err: SimError) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+#[cfg(feature = "tokio-postgres")]
+impl From<tokio_postgres::Error> for WorkerError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+impl From<core_error::CoreError> for WorkerError {
+    fn from(err: core_error::CoreError) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+impl From<pgsim_proxy::error::ProxyError> for WorkerError {
+    fn from(err: pgsim_proxy::error::ProxyError) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+impl From<std::io::Error> for WorkerError {
+    fn from(err: std::io::Error) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+impl From<TryFromIntError> for WorkerError {
+    fn from(err: TryFromIntError) -> Self {
+        Self(Box::new(err))
+    }
+}
+
+impl From<BoxError> for WorkerError {
+    fn from(err: BoxError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<String> for WorkerError {
+    fn from(msg: String) -> Self {
+        Self(BoxError::from(msg))
+    }
+}
+
+impl From<&str> for WorkerError {
+    fn from(msg: &str) -> Self {
+        Self(BoxError::from(msg))
+    }
+}
 
 /// Top-level error returned by `pgsim` simulation runs.
 #[derive(Debug, Error)]
@@ -21,9 +86,9 @@ pub enum SimError {
     Core(#[from] core_error::CoreError),
     /// Execution diverged from its forced DPOR prefix under fail-fast divergence policy.
     ///
-    /// Runs driven via `SimBuilder` or `Scenario::replay_trace` surface the same condition
-    /// wrapped in [`Self::Proxy`] (`CoreError::ScheduleDiverged`); use
-    /// [`Self::is_schedule_diverged`] to match uniformly across entry points.
+    /// Runs driven via `SimBuilder` or `Scenario::replay` surface the same condition wrapped in
+    /// [`Self::Proxy`] (`CoreError::ScheduleDiverged`); use [`Self::is_schedule_diverged`] to
+    /// match uniformly across entry points.
     #[error("schedule diverged; expected worker {expected:?}")]
     ScheduleDiverged {
         /// Worker expected by the forced prefix, if any.
@@ -41,21 +106,13 @@ pub enum SimError {
         /// Panic join error description.
         detail: String,
     },
-    /// Simulation was started without registering at least one worker.
+    /// Low-level [`crate::sim::SimBuilder`] was started without registering at least one worker.
     #[error("no workers registered for simulation")]
     NoWorkersRegistered,
-    /// A builder configuration bound or option was invalid (for example, `0` where `>= 1` is required).
-    #[error("invalid configuration for `{parameter}`: {detail}")]
-    InvalidConfig {
-        /// Name of the invalid parameter.
-        parameter: &'static str,
-        /// Human-readable validation reason.
-        detail: &'static str,
-    },
-    /// The same worker ID was registered more than once on a builder.
+    /// The same worker ID was registered more than once on a builder or scenario.
     #[error("duplicate worker id {0}")]
     DuplicateWorker(ids::WorkerId),
-    /// A worker returned an application error during [`crate::scenario::Scenario::run`].
+    /// A worker returned an application error while worker errors were configured to fail.
     #[error("worker {worker} failed: {message}")]
     WorkerFailed {
         /// Worker identifier that reported failure.
@@ -73,7 +130,7 @@ pub enum SimError {
 
 impl SimError {
     /// Returns `true` if this error represents a schedule-divergence condition regardless of
-    /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay_trace`.
+    /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay`.
     #[must_use]
     pub const fn is_schedule_diverged(&self) -> bool {
         matches!(
@@ -87,7 +144,7 @@ impl SimError {
     }
 
     /// Returns `true` if this error represents a choice-oracle divergence condition regardless of
-    /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay_trace`.
+    /// whether it originated from `ScenarioExplore`, `SimBuilder`, or `Scenario::replay`.
     #[must_use]
     pub const fn is_choice_diverged(&self) -> bool {
         matches!(

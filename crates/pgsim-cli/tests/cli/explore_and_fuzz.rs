@@ -50,7 +50,6 @@ async fn explore_finds_hidden_choice_branch_writes_trace_and_outputs_json() {
             "4",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -68,26 +67,18 @@ async fn explore_finds_hidden_choice_branch_writes_trace_and_outputs_json() {
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::ExploreOutputJson> =
-            serde_json::from_str(&out.stdout).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(raw["data"].get("status").is_none());
+        let env: output::CommandEnvelope<output::ExploreFailureFoundData> =
+            serde_json::from_value(raw).unwrap();
         assert_eq!(env.schema_version, output::CLI_SCHEMA_VERSION);
         assert_eq!(env.command, "explore");
         assert_eq!(env.outcome, "failure_found");
-        match env.payload {
-            output::ExploreOutputJson::FailureFound {
-                run_index,
-                choices,
-                saved_trace,
-                ..
-            } => {
-                assert_eq!(run_index, 3);
-                assert_eq!(choices.len(), 2);
-                assert_eq!(choices[0].value(), choice::ChoiceValue(1));
-                assert_eq!(choices[1].value(), choice::ChoiceValue(1));
-                assert!(saved_trace.and_then(|s| s.next_commands).is_some());
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        assert_eq!(env.data.run_index, 3);
+        assert_eq!(env.data.choices.len(), 2);
+        assert_eq!(env.data.choices[0].value(), choice::ChoiceValue(1));
+        assert_eq!(env.data.choices[1].value(), choice::ChoiceValue(1));
+        assert!(env.data.next_commands.is_some());
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -125,7 +116,6 @@ async fn explore_all_passed_exits_zero_without_writing_trace_and_runs_multiple_b
             "4",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -146,14 +136,10 @@ async fn explore_all_passed_exits_zero_without_writing_trace_and_runs_multiple_b
             "--trace-out must not be created on AllPassed"
         );
 
-        let env: output::CommandEnvelope<output::ExploreOutputJson> =
+        let env: output::CommandEnvelope<output::ExploreAllPassedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match env.payload {
-            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
-                assert!(runs_executed >= 2);
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "all_passed");
+        assert!(env.data.runs_executed >= 2);
 
         assert_zero_backends(&db).await;
     })
@@ -165,7 +151,7 @@ async fn run_explore_sql_mode(
     url: &str,
     reset_sql: &str,
     mode: &str,
-) -> output::CommandEnvelope<output::ExploreOutputJson> {
+) -> output::CommandEnvelope<output::ExploreAllPassedData> {
     let fixture = process_support::harness_fixture_path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
     process_support::configure_python_sdk(&mut cmd);
@@ -181,7 +167,6 @@ async fn run_explore_sql_mode(
         "8",
         "--reset-sql",
         reset_sql,
-        "--json",
         "--",
         "python3",
         fixture.to_str().unwrap(),
@@ -214,39 +199,22 @@ async fn explore_two_worker_sql_exercises_relation_locks_and_sleep_set_pruning()
              INSERT INTO cli_dpor_b VALUES (1, 0);";
 
         let disjoint = run_explore_sql_mode(&url, reset_sql, "disjoint").await;
-        match &disjoint.payload {
-            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
-                assert_eq!(
-                    *runs_executed, 1,
-                    "expected WaitAndRelationLocks disjoint tables to prune to 1 DPOR run, got {disjoint:?}"
-                );
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert_eq!(
+            disjoint.data.runs_executed, 1,
+            "expected WaitAndRelationLocks disjoint tables to prune to 1 DPOR run, got {disjoint:?}"
+        );
 
         let conflict = run_explore_sql_mode(&url, reset_sql, "conflict").await;
-        match &conflict.payload {
-            output::ExploreOutputJson::AllPassed { runs_executed, .. } => {
-                assert!(
-                    *runs_executed >= 2,
-                    "expected WaitAndRelationLocks conflict to trigger >=2 DPOR runs, got {conflict:?}"
-                );
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert!(
+            conflict.data.runs_executed >= 2,
+            "expected WaitAndRelationLocks conflict to trigger >=2 DPOR runs, got {conflict:?}"
+        );
 
         let sleep = run_explore_sql_mode(&url, reset_sql, "sleep_prune").await;
-        match &sleep.payload {
-            output::ExploreOutputJson::AllPassed {
-                pruned_branches, ..
-            } => {
-                assert!(
-                    *pruned_branches >= 1,
-                    "expected SleepSetPruned passthrough to report pruned_branches >= 1, got {sleep:?}"
-                );
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert!(
+            sleep.data.pruned_branches >= 1,
+            "expected SleepSetPruned passthrough to report pruned_branches >= 1, got {sleep:?}"
+        );
 
         assert_zero_backends(&db).await;
     })
@@ -344,7 +312,6 @@ async fn fuzz_finds_ambiguous_commit_writes_trace_and_outputs_json() {
             "CREATE TABLE IF NOT EXISTS cli_fuzz_items (id int); TRUNCATE cli_fuzz_items;",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -366,32 +333,20 @@ async fn fuzz_finds_ambiguous_commit_writes_trace_and_outputs_json() {
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::FuzzOutputJson> =
-            serde_json::from_str(&out.stdout).unwrap();
-        match &env.payload {
-            output::FuzzOutputJson::FailureFound {
-                total_features,
-                faults_fired,
-                runs_attempted,
-                saved_trace,
-                ..
-            } => {
-                assert!(*total_features > 0);
-                assert!(
-                    !faults_fired.is_empty(),
-                    "expected non-empty faults_fired in JSON output: {:?}",
-                    env.payload
-                );
-                assert!(*runs_attempted >= 1);
-                assert!(
-                    saved_trace
-                        .as_ref()
-                        .and_then(|s| s.next_commands.as_ref())
-                        .is_some()
-                );
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        let raw: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(raw["data"].get("total_features").is_none());
+        assert!(raw["data"].get("status").is_none());
+        let env: output::CommandEnvelope<output::FuzzFailureFoundData> =
+            serde_json::from_value(raw).unwrap();
+        assert_eq!(env.outcome, "failure_found");
+        assert!(env.data.coverage_features > 0);
+        assert!(
+            !env.data.faults_fired.is_empty(),
+            "expected non-empty faults_fired in JSON output: {:?}",
+            env.data
+        );
+        assert!(env.data.runs_attempted >= 1);
+        assert!(env.data.next_commands.is_some());
 
         let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
         let recorded = trace::Trace::from_json(&raw_trace).unwrap();
@@ -438,7 +393,6 @@ async fn fuzz_all_passed_exits_zero_without_writing_trace_and_counts_exact_runs(
             "0",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -461,21 +415,12 @@ async fn fuzz_all_passed_exits_zero_without_writing_trace_and_counts_exact_runs(
             "--trace-out must not be created on AllPassed"
         );
 
-        let env: output::CommandEnvelope<output::FuzzOutputJson> =
+        let env: output::CommandEnvelope<output::FuzzAllPassedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match env.payload {
-            output::FuzzOutputJson::AllPassed {
-                runs_executed,
-                runs_attempted,
-                total_features,
-                ..
-            } => {
-                assert_eq!(runs_executed, 3);
-                assert_eq!(runs_attempted, 3);
-                assert!(total_features > 0);
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "all_passed");
+        assert_eq!(env.data.runs_executed, 3);
+        assert_eq!(env.data.runs_attempted, 3);
+        assert!(env.data.coverage_features > 0);
 
         assert_zero_backends(&db).await;
     })
@@ -503,7 +448,6 @@ async fn fuzz_skips_choice_diverged_mutants_and_reports_runs_attempted() {
             "1",
             "--max-faults",
             "0",
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -520,23 +464,15 @@ async fn fuzz_skips_choice_diverged_mutants_and_reports_runs_attempted() {
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::FuzzOutputJson> =
+        let env: output::CommandEnvelope<output::FuzzAllPassedData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match &env.payload {
-            output::FuzzOutputJson::AllPassed {
-                runs_executed,
-                runs_attempted,
-                ..
-            } => {
-                assert_eq!(*runs_attempted, 20);
-                assert!(
-                    *runs_executed > 0 && *runs_executed < 20,
-                    "expected skipped ChoiceDiverged mutants (0 < runs_executed < 20 == runs_attempted), got {:?}",
-                    env.payload
-                );
-            }
-            other => panic!("expected AllPassed, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "all_passed");
+        assert_eq!(env.data.runs_attempted, 20);
+        assert!(
+            env.data.runs_executed > 0 && env.data.runs_executed < 20,
+            "expected skipped ChoiceDiverged mutants (0 < runs_executed < 20 == runs_attempted), got {:?}",
+            env.data
+        );
 
         assert_zero_backends(&db).await;
     })
@@ -571,7 +507,6 @@ async fn fuzz_permissive_policy_injects_serialization_failure_under_read_committ
             "permissive",
             "--trace-out",
             trace_file.path().to_str().unwrap(),
-            "--json",
             "--",
             "python3",
             fixture.to_str().unwrap(),
@@ -591,20 +526,17 @@ async fn fuzz_permissive_policy_injects_serialization_failure_under_read_committ
             out.stderr
         );
 
-        let env: output::CommandEnvelope<output::FuzzOutputJson> =
+        let env: output::CommandEnvelope<output::FuzzFailureFoundData> =
             serde_json::from_str(&out.stdout).unwrap();
-        match &env.payload {
-            output::FuzzOutputJson::FailureFound { faults_fired, .. } => {
-                assert!(
-                    faults_fired
-                        .iter()
-                        .any(|entry| entry.kind == fault::FaultKind::SerializationFailure),
-                    "expected SerializationFailure in faults_fired: {:?}",
-                    env.payload
-                );
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        assert_eq!(env.outcome, "failure_found");
+        assert!(
+            env.data
+                .faults_fired
+                .iter()
+                .any(|entry| entry.kind == fault::FaultKind::SerializationFailure),
+            "expected SerializationFailure in faults_fired: {:?}",
+            env.data
+        );
 
         assert_zero_backends(&db).await;
     })
@@ -709,24 +641,18 @@ async fn explore_emits_structured_json_with_harness_stderr_tail_on_failure() {
             process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
 
         assert_eq!(out.status.code(), Some(1));
-        let env: output::CommandEnvelope<output::ExploreOutputJson> =
+        let env: output::CommandEnvelope<output::ExploreFailureFoundData> =
             serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(env.outcome, "failure_found");
-        match env.payload {
-            output::ExploreOutputJson::FailureFound {
-                reason, harness, ..
-            } => {
-                assert!(reason.contains("line1 line2  line3"));
-                assert!(
-                    harness
-                        .harness_stderr_tail
-                        .as_deref()
-                        .is_some_and(|s| s.contains("line1\nline2\r\nline3\n"))
-                );
-                assert_eq!(harness.harness_exit_code, Some(1));
-            }
-            other => panic!("expected FailureFound, got {other:?}"),
-        }
+        assert!(env.data.reason.contains("line1 line2  line3"));
+        assert!(
+            env.data
+                .harness
+                .harness_stderr_tail
+                .as_deref()
+                .is_some_and(|s| s.contains("line1\nline2\r\nline3\n"))
+        );
+        assert_eq!(env.data.harness.harness_exit_code, Some(1));
     })
     .await
     .unwrap();
@@ -830,6 +756,74 @@ async fn explore_sigterm_interrupts_and_reaps_child_and_backends() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        assert_zero_backends(&db).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn explore_auto_shrink_attaches_shrunk_summary_and_keeps_trace() {
+    pgsim_testdb::TestPostgres::with_db(|db| async move {
+        let url = db.database_url().to_owned();
+        let trace_file = pgsim_testdb::TempTraceFile::new("cli_explore_auto_shrink");
+        let fixture = process_support::harness_fixture_path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pgsim"));
+        process_support::configure_python_sdk(&mut cmd);
+        cmd.args([
+            "explore",
+            "--upstream",
+            &url,
+            "--max-choice-depth",
+            "2",
+            "--max-choice-runs",
+            "8",
+            "--max-dpor-runs",
+            "4",
+            "--auto-shrink",
+            "--trace-out",
+            trace_file.path().to_str().unwrap(),
+            "--",
+            "python3",
+            fixture.to_str().unwrap(),
+            "--mode",
+            "explore_choice_bug",
+        ]);
+        let out =
+            process_support::run_cli_with_timeout(cmd, process_support::COMMAND_TIMEOUT).await;
+
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 on failure\nstdout:\n{}\nstderr:\n{}",
+            out.stdout,
+            out.stderr
+        );
+
+        let env: output::CommandEnvelope<output::ExploreFailureFoundData> =
+            serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(env.outcome, "failure_found");
+        match env.data.shrunk {
+            Some(output::ShrunkSummaryJson::Reproduced {
+                initial_size,
+                final_size,
+                evaluations,
+                choices,
+                ..
+            }) => {
+                assert!(evaluations >= 1);
+                assert!(final_size <= initial_size);
+                assert_eq!(choices.len(), 2);
+                assert_eq!(choices[0].value(), choice::ChoiceValue(1));
+                assert_eq!(choices[1].value(), choice::ChoiceValue(1));
+            }
+            other => panic!("expected Reproduced shrunk summary, got {other:?}"),
+        }
+
+        let raw_trace = fs::read_to_string(trace_file.path()).unwrap();
+        let recorded = trace::Trace::from_json(&raw_trace).unwrap();
+        assert_eq!(recorded.to_choice_decisions().len(), 2);
 
         assert_zero_backends(&db).await;
     })

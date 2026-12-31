@@ -398,8 +398,10 @@ fn coverage_policy_honors_runnable_override_and_falls_back_to_pct() {
 #[test]
 fn coverage_explorer_discovers_multi_stage_synthetic_bug() {
     let fault_cfg = policy::coverage::FaultMutationConfig::new()
-        .with_max_faults_per_run(2)
-        .with_fault_kinds([fault::FaultKind::DeadlockDetected])
+        .with_faults(policy::coverage::FuzzFaults::up_to_per_run(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            fault::FaultKind::DeadlockDetected,
+        ))
         .with_fault_policy(fault::FaultPolicy::strict());
     let cfg = policy::coverage::CoverageGuidedConfig::new(ids::Seed(13))
         .with_max_iterations(std::num::NonZeroUsize::new(80).unwrap())
@@ -726,8 +728,10 @@ fn corpus_empty_entry_has_lower_energy_than_common_feature_entries() {
 #[test]
 fn mutator_honors_per_site_isolation_override() {
     let fault_cfg = policy::coverage::FaultMutationConfig::new()
-        .with_max_faults_per_run(2)
-        .with_fault_kinds([fault::FaultKind::SerializationFailure])
+        .with_faults(policy::coverage::FuzzFaults::up_to_per_run(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            fault::FaultKind::SerializationFailure,
+        ))
         .with_fault_policy(fault::FaultPolicy::strict());
     let cfg = policy::coverage::CoverageGuidedConfig::new(ids::Seed(31)).with_fault(fault_cfg);
     let mut mutator = policy::coverage::Mutator::new(&cfg);

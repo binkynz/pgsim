@@ -153,6 +153,20 @@ impl From<TransactionStatus> for u8 {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TransactionStatus {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TransactionStatus")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": ["idle", "in_transaction", "failed"]
+        })
+    }
+}
+
 /// Zero-copy decoded view of a PostgreSQL backend (server-to-client) frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

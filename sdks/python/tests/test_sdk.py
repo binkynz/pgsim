@@ -25,20 +25,46 @@ if str(SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(SDK_ROOT))
 
 from pgsim import (  # noqa: E402
-    ActiveWorkers,
     AsyncControlRpcClient,
     AsyncHarness,
     AsyncProxySidecar,
     AsyncWorker,
+    ChoiceDecision,
+    ControlRpcClient,
+    ControlRpcError,
+    EvolutionInput,
+    ExploreResult,
+    FuzzResult,
+    Harness,
+    NextCommands,
+    PgsimError,
+    PreemptionPoint,
+    ProtocolMismatchError,
+    ProxySidecar,
+    ScheduledFault,
+    ShrinkResult,
+    ShrunkSummary,
+    SidecarError,
+    SidecarProtocolError,
+    SidecarStartupError,
+    SidecarStateError,
+    SweepResult,
+    TriggeredFault,
+    Worker,
+    explore,
+    fuzz,
+    resolve_binary,
+    shrink,
+    sweep,
+)
+from pgsim.protocol import (  # noqa: E402
+    ActiveWorkers,
     CheckpointLabel,
     CheckpointRequest,
-    ChoiceDecision,
     ChoiceDomain,
     ChoiceResponse,
     ChooseRequest,
     CompletedEvent,
-    ControlRpcClient,
-    ControlRpcError,
     DEFAULT_MAX_LINE_BYTES,
     DEFAULT_RPC_TIMEOUT_SECONDS,
     DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
@@ -47,13 +73,9 @@ from pgsim import (  # noqa: E402
     DoneRequest,
     ErrorEvent,
     ErrorResponse,
-    EvolutionInput,
     ExploreDivergence,
-    ExploreResult,
     FaultKind,
     FaultPolicy,
-    FuzzResult,
-    Harness,
     HarnessEnv,
     HelloRequest,
     HelloResponse,
@@ -62,39 +84,25 @@ from pgsim import (  # noqa: E402
     ListenAddress,
     MAX_CHECKPOINT_LABEL_BYTES,
     MAX_WORKER_ID,
-    NextCommands,
     NonEmptyCommand,
     OkResponse,
     PROTOCOL_VERSION,
     ParkedRequest,
-    PgsimError,
     PostgresEndpoint,
-    PreemptionPoint,
-    ProtocolMismatchError,
     ProxyMode,
-    ProxySidecar,
     ReadyEvent,
     RegisterRequest,
     ReplayMode,
     RpcRequest,
     SamplingStrategy,
-    ScheduledFault,
-    ShrinkResult,
     ShutdownRequest,
     SidecarConfig,
-    SidecarError,
     SidecarMode,
-    SidecarProtocolError,
-    SidecarStartupError,
-    SidecarStateError,
     SiteKind,
     SqlFingerprint,
     StatusRequest,
     StatusResponse,
-    SweepResult,
-    TriggeredFault,
     UnparkedRequest,
-    Worker,
     WorkerId,
     decode_response_line,
     encode_request_line,
@@ -102,15 +110,10 @@ from pgsim import (  # noqa: E402
     expect_hello,
     expect_ok,
     expect_status,
-    explore,
-    fuzz,
     parse_active_workers,
     parse_host_port,
     parse_sidecar_event_line,
-    resolve_binary,
     rewrite_endpoint_with_app_name,
-    shrink,
-    sweep,
     validate_checkpoint_label,
 )
 from pgsim import pytest_helpers  # noqa: E402
@@ -1843,15 +1846,17 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                 "    sys.exit(2)\n"
                 "if mode == 'bad_fp':\n"
                 "    print(json.dumps({\n"
-                "        'schema_version': 1, 'command': 'sweep', 'outcome': 'failure_found',\n"
-                "        'status': 'failure_found', 'duration_ms': 5, 'faults_tested': 1,\n"
-                "        'fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'},\n"
-                "        'triggered_fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit', 'sql_fingerprint': '0xDEADBEEF'},\n"
-                "        'observed_site_count': 3, 'faults_fired': [], 'deadlocks': [], 'coverage_features': 1,\n"
+                "        'schema_version': 1, 'command': 'sweep', 'outcome': 'failure_found', 'duration_ms': 5,\n"
+                "        'data': {\n"
+                "            'faults_tested': 1,\n"
+                "            'fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'},\n"
+                "            'triggered_fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit', 'sql_fingerprint': '0xDEADBEEF'},\n"
+                "            'observed_site_count': 3, 'faults_fired': [], 'deadlocks': [], 'coverage_features': 1,\n"
+                "        },\n"
                 "    }))\n"
                 "    sys.exit(1)\n"
                 "if mode == 'missing_required':\n"
-                "    print(json.dumps({'schema_version': 1, 'command': args[0], 'outcome': 'all_passed', 'status': 'all_passed', 'duration_ms': 1}))\n"
+                "    print(json.dumps({'schema_version': 1, 'command': args[0], 'outcome': 'all_passed', 'duration_ms': 1, 'data': {}}))\n"
                 "    sys.exit(0)\n"
                 "next_cmds = {\n"
                 "    'inspect': 'pgsim inspect /tmp/out.trace',\n"
@@ -1861,93 +1866,109 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                 "if args[0] == 'explore':\n"
                 "    if mode == 'fail':\n"
                 "        print(json.dumps({\n"
-                "            'schema_version': 1, 'command': 'explore', 'outcome': 'failure_found',\n"
-                "            'status': 'failure_found', 'duration_ms': 12, 'runs_executed': 3,\n"
-                "            'run_index': 2, 'reason': 'lost update',\n"
-                "            'choices': [{'index': 0, 'worker': 1, 'domain': 2, 'value': 1}],\n"
-                "            'trace_out': '/tmp/e.trace', 'observed_site_count': 4,\n"
-                "            'deadlocks': [[1, 2]], 'coverage_features': 2,\n"
-                "            'harness_stdout_tail': 'out', 'harness_stderr_tail': 'err', 'harness_exit_code': 1,\n"
-                "            'next_commands': next_cmds, 'argv': args, 'cwd': cwd,\n"
+                "            'schema_version': 1, 'command': 'explore', 'outcome': 'failure_found', 'duration_ms': 12,\n"
+                "            'data': {\n"
+                "                'runs_executed': 3, 'run_index': 2, 'reason': 'lost update',\n"
+                "                'choices': [{'index': 0, 'worker': 1, 'domain_len': 2, 'value': 1}],\n"
+                "                'trace_out': '/tmp/e.trace', 'observed_site_count': 4,\n"
+                "                'deadlocks': [[1, 2]], 'coverage_features': 2,\n"
+                "                'harness_stdout_tail': 'out', 'harness_stderr_tail': 'err', 'harness_exit_code': 1,\n"
+                "                'next_commands': next_cmds,\n"
+                "                'shrunk': {'outcome': 'not_reproduced', 'initial_size': 3, 'evaluations': 1},\n"
+                "            },\n"
+                "            'argv': args, 'cwd': cwd,\n"
                 "        }))\n"
                 "        sys.exit(1)\n"
                 "    print(json.dumps({\n"
-                "        'schema_version': 1, 'command': 'explore', 'outcome': 'all_passed',\n"
-                "        'status': 'all_passed', 'duration_ms': 5, 'runs_executed': 6,\n"
-                "        'pruned_branches': 2, 'diverged_branches': 1, 'choices': [],\n"
-                "        'observed_site_count': 4, 'deadlocks': [], 'coverage_features': 3,\n"
+                "        'schema_version': 1, 'command': 'explore', 'outcome': 'all_passed', 'duration_ms': 5,\n"
+                "        'data': {\n"
+                "            'runs_executed': 6, 'pruned_branches': 2, 'diverged_branches': 1, 'choices': [],\n"
+                "            'observed_site_count': 4, 'deadlocks': [], 'coverage_features': 3,\n"
+                "        },\n"
                 "        'argv': args, 'cwd': cwd,\n"
                 "    }))\n"
                 "elif args[0] == 'sweep':\n"
                 "    if mode == 'fail':\n"
                 "        print(json.dumps({\n"
-                "            'schema_version': 1, 'command': 'sweep', 'outcome': 'failure_found',\n"
-                "            'status': 'failure_found', 'duration_ms': 9, 'faults_tested': 2,\n"
-                "            'reason': 'dup ledger',\n"
-                "            'fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'},\n"
-                "            'triggered_fault': {\n"
-                "                'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit',\n"
-                "                'site_kind': 'commit_boundary', 'sql_fingerprint': 'deadbeef01234567',\n"
-                "                'isolation': 'read_committed',\n"
+                "            'schema_version': 1, 'command': 'sweep', 'outcome': 'failure_found', 'duration_ms': 9,\n"
+                "            'data': {\n"
+                "                'faults_tested': 2, 'reason': 'dup ledger',\n"
+                "                'fault': {'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'},\n"
+                "                'triggered_fault': {\n"
+                "                    'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit',\n"
+                "                    'site_kind': 'commit_boundary', 'sql_fingerprint': 'deadbeef01234567',\n"
+                "                    'isolation': 'read_committed',\n"
+                "                },\n"
+                "                'trace_out': '/tmp/s.trace', 'observed_site_count': 3,\n"
+                "                'faults_fired': [{'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'}],\n"
+                "                'deadlocks': [], 'coverage_features': 1,\n"
+                "                'harness_stdout_tail': 'sw-out', 'harness_stderr_tail': 'sw-err', 'harness_exit_code': 1,\n"
+                "                'next_commands': next_cmds,\n"
+                "                'shrunk': {\n"
+                "                    'outcome': 'reproduced', 'initial_size': 5, 'final_size': 2, 'evaluations': 6,\n"
+                "                    'workers': [1], 'faults': [{'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'}],\n"
+                "                    'preemptions': [], 'choices': [],\n"
+                "                },\n"
                 "            },\n"
-                "            'trace_out': '/tmp/s.trace', 'observed_site_count': 3,\n"
-                "            'faults_fired': [{'worker': 1, 'site_index': 2, 'kind': 'ambiguous_commit'}],\n"
-                "            'deadlocks': [], 'coverage_features': 1,\n"
-                "            'harness_stdout_tail': 'sw-out', 'harness_stderr_tail': 'sw-err', 'harness_exit_code': 1,\n"
-                "            'next_commands': next_cmds, 'argv': args, 'cwd': cwd,\n"
-                "        }))\n"
-                "        sys.exit(1)\n"
-                "    print(json.dumps({\n"
-                "        'schema_version': 1, 'command': 'sweep', 'outcome': 'all_passed',\n"
-                "        'status': 'all_passed', 'duration_ms': 5, 'faults_tested': 4,\n"
-                "        'observed_site_count': 3, 'faults_fired': [], 'deadlocks': [],\n"
-                "        'coverage_features': 2, 'argv': args, 'cwd': cwd,\n"
-                "    }))\n"
-                "elif args[0] == 'fuzz':\n"
-                "    if mode == 'fail':\n"
-                "        print(json.dumps({\n"
-                "            'schema_version': 1, 'command': 'fuzz', 'outcome': 'failure_found',\n"
-                "            'status': 'failure_found', 'duration_ms': 44, 'runs_executed': 5,\n"
-                "            'runs_attempted': 7, 'total_features': 11, 'run_index': 4,\n"
-                "            'reason': 'fuzz bug',\n"
-                "            'input': {\n"
-                "                'seed': 99, 'max_preemptions': 3, 'yield_budget': 8,\n"
-                "                'faults': [{'worker': 1, 'site_index': 0, 'kind': 'statement_timeout'}],\n"
-                "                'choice_prefix': [1, 0],\n"
-                "                'preemption_overrides': {'2': 1},\n"
-                "            },\n"
-                "            'trace_out': '/tmp/f.trace', 'observed_site_count': 6,\n"
-                "            'faults_fired': [{'worker': 1, 'site_index': 0, 'kind': 'statement_timeout'}],\n"
-                "            'deadlocks': [[1, 2]],\n"
-                "            'choices': [{'index': 0, 'worker': 1, 'domain': 3, 'value': 2}],\n"
-                "            'harness_stdout_tail': 'fz-out', 'harness_stderr_tail': 'fz-err', 'harness_exit_code': 1,\n"
-                "            'next_commands': next_cmds, 'argv': args, 'cwd': cwd,\n"
-                "        }))\n"
-                "        sys.exit(1)\n"
-                "    print(json.dumps({\n"
-                "        'schema_version': 1, 'command': 'fuzz', 'outcome': 'all_passed',\n"
-                "        'status': 'all_passed', 'duration_ms': 30, 'runs_executed': 10,\n"
-                "        'runs_attempted': 12, 'corpus_size': 4, 'total_features': 15,\n"
-                "        'observed_site_count': 0, 'faults_fired': [], 'deadlocks': [],\n"
-                "        'choices': [], 'argv': args, 'cwd': cwd,\n"
-                "    }))\n"
-                "elif args[0] == 'shrink':\n"
-                "    if mode == 'not_reproduced':\n"
-                "        print(json.dumps({\n"
-                "            'schema_version': 1, 'command': 'shrink', 'outcome': 'not_reproduced',\n"
-                "            'reproduced': False, 'duration_ms': 7, 'initial_size': 5, 'final_size': 5,\n"
-                "            'evaluations': 1, 'workers': [], 'faults': [], 'preemptions': [], 'choices': [],\n"
                 "            'argv': args, 'cwd': cwd,\n"
                 "        }))\n"
                 "        sys.exit(1)\n"
                 "    print(json.dumps({\n"
-                "        'schema_version': 1, 'command': 'shrink', 'outcome': 'reproduced',\n"
-                "        'reproduced': True, 'duration_ms': 25, 'initial_size': 8, 'final_size': 2,\n"
-                "        'evaluations': 14, 'workers': [1, 2],\n"
-                "        'faults': [{'worker': 1, 'site_index': 1, 'kind': 'disconnect'}],\n"
-                "        'preemptions': [{'step': 3, 'next_worker': 2}],\n"
-                "        'choices': [{'index': 0, 'worker': 1, 'domain': 2, 'value': 0}],\n"
-                "        'trace_out': '/tmp/min.trace', 'next_commands': next_cmds,\n"
+                "        'schema_version': 1, 'command': 'sweep', 'outcome': 'all_passed', 'duration_ms': 5,\n"
+                "        'data': {\n"
+                "            'faults_tested': 4, 'observed_site_count': 3, 'faults_fired': [], 'deadlocks': [],\n"
+                "            'coverage_features': 2,\n"
+                "        },\n"
+                "        'argv': args, 'cwd': cwd,\n"
+                "    }))\n"
+                "elif args[0] == 'fuzz':\n"
+                "    if mode == 'fail':\n"
+                "        print(json.dumps({\n"
+                "            'schema_version': 1, 'command': 'fuzz', 'outcome': 'failure_found', 'duration_ms': 44,\n"
+                "            'data': {\n"
+                "                'runs_executed': 5, 'runs_attempted': 7, 'coverage_features': 11, 'run_index': 4,\n"
+                "                'reason': 'fuzz bug',\n"
+                "                'input': {\n"
+                "                    'seed': 99, 'max_preemptions': 3, 'yield_budget': 8,\n"
+                "                    'faults': [{'worker': 1, 'site_index': 0, 'kind': 'statement_timeout'}],\n"
+                "                    'choice_prefix': [1, 0],\n"
+                "                    'preemption_overrides': {'2': 1},\n"
+                "                },\n"
+                "                'trace_out': '/tmp/f.trace', 'observed_site_count': 6,\n"
+                "                'faults_fired': [{'worker': 1, 'site_index': 0, 'kind': 'statement_timeout'}],\n"
+                "                'deadlocks': [[1, 2]],\n"
+                "                'choices': [{'index': 0, 'worker': 1, 'domain_len': 3, 'value': 2}],\n"
+                "                'harness_stdout_tail': 'fz-out', 'harness_stderr_tail': 'fz-err', 'harness_exit_code': 1,\n"
+                "                'next_commands': next_cmds,\n"
+                "            },\n"
+                "            'argv': args, 'cwd': cwd,\n"
+                "        }))\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({\n"
+                "        'schema_version': 1, 'command': 'fuzz', 'outcome': 'all_passed', 'duration_ms': 30,\n"
+                "        'data': {\n"
+                "            'runs_executed': 10, 'runs_attempted': 12, 'corpus_size': 4, 'coverage_features': 15,\n"
+                "            'observed_site_count': 0, 'faults_fired': [], 'deadlocks': [], 'choices': [],\n"
+                "        },\n"
+                "        'argv': args, 'cwd': cwd,\n"
+                "    }))\n"
+                "elif args[0] == 'shrink':\n"
+                "    if mode == 'not_reproduced':\n"
+                "        print(json.dumps({\n"
+                "            'schema_version': 1, 'command': 'shrink', 'outcome': 'not_reproduced', 'duration_ms': 7,\n"
+                "            'data': {'initial_size': 5, 'evaluations': 1},\n"
+                "            'argv': args, 'cwd': cwd,\n"
+                "        }))\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({\n"
+                "        'schema_version': 1, 'command': 'shrink', 'outcome': 'reproduced', 'duration_ms': 25,\n"
+                "        'data': {\n"
+                "            'initial_size': 8, 'final_size': 2, 'evaluations': 14, 'workers': [1, 2],\n"
+                "            'faults': [{'worker': 1, 'site_index': 1, 'kind': 'disconnect'}],\n"
+                "            'preemptions': [{'step': 3, 'next_worker': 2}],\n"
+                "            'choices': [{'index': 0, 'worker': 1, 'domain_len': 2, 'value': 0}],\n"
+                "            'trace_out': '/tmp/min.trace', 'next_commands': next_cmds,\n"
+                "        },\n"
                 "        'argv': args, 'cwd': cwd,\n"
                 "    }))\n",
                 encoding="utf-8",
@@ -1966,6 +1987,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                 max_preemptions=1,
                 max_steps=50,
                 divergence="skip_and_continue",
+                auto_shrink=True,
                 trace_out="/tmp/e.trace",
                 binary=str(fake_bin),
                 extra_args=("--compact",),
@@ -1974,7 +1996,6 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertIsInstance(exp_ok, ExploreResult)
             self.assertTrue(exp_ok.ok)
             self.assertEqual(exp_ok.outcome, "all_passed")
-            self.assertEqual(exp_ok.status, "all_passed")
             self.assertEqual(exp_ok.duration_ms, 5)
             self.assertEqual(exp_ok.runs_executed, 6)
             self.assertEqual(exp_ok.pruned_branches, 2)
@@ -1986,6 +2007,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertEqual(exp_ok.deadlocks, ())
             self.assertEqual(exp_ok.coverage_features, 3)
             self.assertIsNone(exp_ok.next_commands)
+            self.assertIsNone(exp_ok.shrunk)
             self.assertEqual(exp_ok.returncode, 0)
             self.assertEqual(exp_ok.raw["cwd"], str(cwd_dir))
             self.assertEqual(
@@ -2008,10 +2030,10 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     "50",
                     "--divergence",
                     "skip_and_continue",
+                    "--auto-shrink",
                     "--trace-out",
                     "/tmp/e.trace",
                     "--compact",
-                    "--json",
                     "--",
                     sys.executable,
                     "app.py",
@@ -2027,21 +2049,26 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             )
             self.assertFalse(exp_fail.ok)
             self.assertEqual(exp_fail.outcome, "failure_found")
-            self.assertEqual(exp_fail.status, "failure_found")
             self.assertEqual(exp_fail.duration_ms, 12)
             self.assertEqual(exp_fail.runs_executed, 3)
             self.assertEqual(exp_fail.run_index, 2)
             self.assertEqual(exp_fail.reason, "lost update")
-            self.assertEqual(exp_fail.choices, (ChoiceDecision(index=0, worker=1, domain=2, value=1),))
+            self.assertEqual(exp_fail.choices, (ChoiceDecision(index=0, worker=1, domain_len=2, value=1),))
             self.assertEqual(exp_fail.deadlocks, ((1, 2),))
             self.assertEqual(exp_fail.harness_stdout_tail, "out")
             self.assertEqual(exp_fail.harness_stderr_tail, "err")
             self.assertEqual(exp_fail.harness_exit_code, 1)
             self.assertIsInstance(exp_fail.next_commands, NextCommands)
+            self.assertEqual(
+                exp_fail.shrunk,
+                ShrunkSummary(outcome="not_reproduced", initial_size=3, evaluations=1),
+            )
+            assert exp_fail.shrunk is not None
+            self.assertFalse(exp_fail.shrunk.reproduced)
             self.assertEqual(exp_fail.trace_out, "/tmp/e.trace")
             self.assertEqual(exp_fail.returncode, 1)
 
-            # Sweep all_passed with all flags including seed, max_preemptions, yield_budget, sampling, extra_args, cwd.
+            # Sweep all_passed with all flags including seed, max_preemptions, yield_budget, sampling, auto_shrink, extra_args, cwd.
             sw_ok = sweep(
                 [sys.executable, "app.py"],
                 upstream=upstream,
@@ -2056,6 +2083,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                 sampling="prefix",
                 include_tx_control=True,
                 max_faults=10,
+                auto_shrink=True,
                 reset_sql="TRUNCATE t;",
                 trace_out="/tmp/s.trace",
                 binary=str(fake_bin),
@@ -2065,10 +2093,10 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertIsInstance(sw_ok, SweepResult)
             self.assertTrue(sw_ok.ok)
             self.assertEqual(sw_ok.outcome, "all_passed")
-            self.assertEqual(sw_ok.status, "all_passed")
             self.assertEqual(sw_ok.faults_tested, 4)
             self.assertIsNone(sw_ok.fault)
             self.assertIsNone(sw_ok.triggered_fault)
+            self.assertIsNone(sw_ok.shrunk)
             self.assertEqual(sw_ok.raw["cwd"], str(cwd_dir))
             self.assertEqual(
                 sw_ok.raw["argv"],
@@ -2103,19 +2131,19 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     "--include-tx-control",
                     "--max-faults",
                     "10",
+                    "--auto-shrink",
                     "--reset-sql",
                     "TRUNCATE t;",
                     "--trace-out",
                     "/tmp/s.trace",
                     "--compact",
-                    "--json",
                     "--",
                     sys.executable,
                     "app.py",
                 ],
             )
 
-            # Sweep domain failure returns ok=False with snake_case ScheduledFault & TriggeredFault.
+            # Sweep domain failure returns ok=False with snake_case ScheduledFault, TriggeredFault, and ShrunkSummary.
             sw_fail = sweep(
                 ["app"],
                 upstream=upstream,
@@ -2124,7 +2152,6 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             )
             self.assertFalse(sw_fail.ok)
             self.assertEqual(sw_fail.outcome, "failure_found")
-            self.assertEqual(sw_fail.status, "failure_found")
             self.assertEqual(sw_fail.faults_tested, 2)
             self.assertEqual(sw_fail.reason, "dup ledger")
             self.assertEqual(
@@ -2150,10 +2177,16 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertEqual(sw_fail.harness_stderr_tail, "sw-err")
             self.assertEqual(sw_fail.harness_exit_code, 1)
             self.assertIsInstance(sw_fail.next_commands, NextCommands)
+            assert sw_fail.shrunk is not None
+            self.assertTrue(sw_fail.shrunk.reproduced)
+            self.assertEqual(sw_fail.shrunk.initial_size, 5)
+            self.assertEqual(sw_fail.shrunk.final_size, 2)
+            self.assertEqual(sw_fail.shrunk.evaluations, 6)
+            self.assertEqual(sw_fail.shrunk.workers, (1,))
             self.assertEqual(sw_fail.trace_out, "/tmp/s.trace")
             self.assertEqual(sw_fail.returncode, 1)
 
-            # Fuzz all_passed with all flags.
+            # Fuzz all_passed with all flags including auto_shrink.
             fz_ok = fuzz(
                 [sys.executable, "app.py"],
                 upstream=upstream,
@@ -2165,6 +2198,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                 fault_policy="permissive",
                 max_preemptions=4,
                 yield_budget=16,
+                auto_shrink=True,
                 reset_sql="TRUNCATE t;",
                 trace_out="/tmp/f.trace",
                 binary=str(fake_bin),
@@ -2174,12 +2208,12 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertIsInstance(fz_ok, FuzzResult)
             self.assertTrue(fz_ok.ok)
             self.assertEqual(fz_ok.outcome, "all_passed")
-            self.assertEqual(fz_ok.status, "all_passed")
             self.assertEqual(fz_ok.runs_executed, 10)
             self.assertEqual(fz_ok.runs_attempted, 12)
             self.assertEqual(fz_ok.corpus_size, 4)
-            self.assertEqual(fz_ok.total_features, 15)
+            self.assertEqual(fz_ok.coverage_features, 15)
             self.assertIsNone(fz_ok.input)
+            self.assertIsNone(fz_ok.shrunk)
             self.assertEqual(fz_ok.raw["cwd"], str(cwd_dir))
             self.assertEqual(
                 fz_ok.raw["argv"],
@@ -2203,12 +2237,12 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     "4",
                     "--yield-budget",
                     "16",
+                    "--auto-shrink",
                     "--reset-sql",
                     "TRUNCATE t;",
                     "--trace-out",
                     "/tmp/f.trace",
                     "--compact",
-                    "--json",
                     "--",
                     sys.executable,
                     "app.py",
@@ -2224,6 +2258,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             )
             self.assertFalse(fz_fail.ok)
             self.assertEqual(fz_fail.outcome, "failure_found")
+            self.assertEqual(fz_fail.coverage_features, 11)
             self.assertEqual(fz_fail.run_index, 4)
             self.assertEqual(fz_fail.reason, "fuzz bug")
             self.assertEqual(
@@ -2240,7 +2275,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertEqual(fz_fail.deadlocks, ((1, 2),))
             self.assertEqual(
                 fz_fail.choices,
-                (ChoiceDecision(index=0, worker=1, domain=3, value=2),),
+                (ChoiceDecision(index=0, worker=1, domain_len=3, value=2),),
             )
             self.assertIsInstance(fz_fail.next_commands, NextCommands)
 
@@ -2275,7 +2310,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             )
             self.assertEqual(
                 sh_ok.choices,
-                (ChoiceDecision(index=0, worker=1, domain=2, value=0),),
+                (ChoiceDecision(index=0, worker=1, domain_len=2, value=0),),
             )
             self.assertIsInstance(sh_ok.next_commands, NextCommands)
             self.assertEqual(sh_ok.raw["cwd"], str(cwd_dir))
@@ -2295,7 +2330,6 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     "/tmp/min.trace",
                     "--compact",
                     "/tmp/in.trace",
-                    "--json",
                     "--",
                     sys.executable,
                     "app.py",
@@ -2313,7 +2347,7 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
             self.assertFalse(sh_nr.reproduced)
             self.assertEqual(sh_nr.outcome, "not_reproduced")
             self.assertEqual(sh_nr.initial_size, 5)
-            self.assertEqual(sh_nr.final_size, 5)
+            self.assertIsNone(sh_nr.final_size)
             self.assertEqual(sh_nr.evaluations, 1)
 
             # Exception hierarchy and error paths.
@@ -2500,12 +2534,19 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
 
             bad_json_cases = [
                 (
-                    "exp_outcome_mismatch",
+                    "exp_missing_data",
                     lambda b: explore(["app"], upstream=upstream, binary=str(b)),
                     {
-                        "schema_version": 1, "command": "explore", "outcome": "failure_found",
-                        "status": "all_passed", "duration_ms": 1, "runs_executed": 0,
-                        "choices": [], "observed_site_count": 0, "deadlocks": [], "coverage_features": 0,
+                        "schema_version": 1, "command": "explore", "outcome": "all_passed",
+                        "duration_ms": 1,
+                    },
+                ),
+                (
+                    "exp_unexpected_outcome",
+                    lambda b: explore(["app"], upstream=upstream, binary=str(b)),
+                    {
+                        "schema_version": 1, "command": "explore", "outcome": "bogus",
+                        "duration_ms": 1, "data": {},
                     },
                 ),
                 (
@@ -2513,9 +2554,11 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: explore(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "explore", "outcome": "all_passed",
-                        "status": "all_passed", "duration_ms": 1, "runs_executed": 0,
-                        "pruned_branches": None, "choices": [], "observed_site_count": 0,
-                        "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "runs_executed": 0, "pruned_branches": None, "choices": [],
+                            "observed_site_count": 0, "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
@@ -2523,9 +2566,25 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: explore(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "explore", "outcome": "all_passed",
-                        "status": "all_passed", "duration_ms": 1, "runs_executed": 0,
-                        "choices": [{"index": 0, "worker": 1, "domain": 2, "value": 0, "extra": 1}],
-                        "observed_site_count": 0, "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "runs_executed": 0,
+                            "choices": [{"index": 0, "worker": 1, "domain_len": 2, "value": 0, "extra": 1}],
+                            "observed_site_count": 0, "deadlocks": [], "coverage_features": 0,
+                        },
+                    },
+                ),
+                (
+                    "exp_choice_old_domain_key",
+                    lambda b: explore(["app"], upstream=upstream, binary=str(b)),
+                    {
+                        "schema_version": 1, "command": "explore", "outcome": "all_passed",
+                        "duration_ms": 1,
+                        "data": {
+                            "runs_executed": 0,
+                            "choices": [{"index": 0, "worker": 1, "domain": 2, "value": 0}],
+                            "observed_site_count": 0, "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
@@ -2533,9 +2592,12 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: sweep(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "sweep", "outcome": "failure_found",
-                        "status": "failure_found", "duration_ms": 1, "faults_tested": 1,
-                        "triggered_fault": {"worker": 1, "site_index": 0, "kind": "disconnect", "sql_fingerprint": None},
-                        "observed_site_count": 1, "faults_fired": [], "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "faults_tested": 1,
+                            "triggered_fault": {"worker": 1, "site_index": 0, "kind": "disconnect", "sql_fingerprint": None},
+                            "observed_site_count": 1, "faults_fired": [], "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
@@ -2543,9 +2605,11 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: sweep(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "sweep", "outcome": "all_passed",
-                        "status": "all_passed", "duration_ms": 1, "faults_tested": 0,
-                        "fault": None, "observed_site_count": 0, "faults_fired": [],
-                        "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "faults_tested": 0, "fault": None, "observed_site_count": 0,
+                            "faults_fired": [], "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
@@ -2553,9 +2617,11 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: sweep(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "sweep", "outcome": "all_passed",
-                        "status": "all_passed", "duration_ms": 1, "faults_tested": 0,
-                        "triggered_fault": None, "observed_site_count": 0, "faults_fired": [],
-                        "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "faults_tested": 0, "triggered_fault": None, "observed_site_count": 0,
+                            "faults_fired": [], "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
@@ -2563,37 +2629,35 @@ class ErgonomicsAndRunnerTests(unittest.TestCase):
                     lambda b: sweep(["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "sweep", "outcome": "all_passed",
-                        "status": "all_passed", "duration_ms": 1, "faults_tested": 0,
-                        "reason": None, "observed_site_count": 0, "faults_fired": [],
-                        "deadlocks": [], "coverage_features": 0,
+                        "duration_ms": 1,
+                        "data": {
+                            "faults_tested": 0, "reason": None, "observed_site_count": 0,
+                            "faults_fired": [], "deadlocks": [], "coverage_features": 0,
+                        },
                     },
                 ),
                 (
-                    "sw_outcome_mismatch",
-                    lambda b: sweep(["app"], upstream=upstream, binary=str(b)),
-                    {
-                        "schema_version": 1, "command": "sweep", "outcome": "failure_found",
-                        "status": "all_passed", "duration_ms": 1, "faults_tested": 0,
-                        "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "coverage_features": 0,
-                    },
-                ),
-                (
-                    "fz_outcome_mismatch",
+                    "fz_old_total_features",
                     lambda b: fuzz(["app"], upstream=upstream, binary=str(b)),
                     {
-                        "schema_version": 1, "command": "fuzz", "outcome": "failure_found",
-                        "status": "all_passed", "duration_ms": 1, "runs_executed": 0, "runs_attempted": 0,
-                        "total_features": 0, "observed_site_count": 0, "faults_fired": [],
-                        "deadlocks": [], "choices": [],
+                        "schema_version": 1, "command": "fuzz", "outcome": "all_passed",
+                        "duration_ms": 1,
+                        "data": {
+                            "runs_executed": 0, "runs_attempted": 0, "total_features": 0,
+                            "observed_site_count": 0, "faults_fired": [], "deadlocks": [], "choices": [],
+                        },
                     },
                 ),
                 (
-                    "sh_outcome_mismatch",
+                    "sh_repro_missing_final_size",
                     lambda b: shrink("/tmp/in.trace", ["app"], upstream=upstream, binary=str(b)),
                     {
                         "schema_version": 1, "command": "shrink", "outcome": "reproduced",
-                        "reproduced": False, "duration_ms": 1, "initial_size": 1, "final_size": 1,
-                        "evaluations": 1, "workers": [], "faults": [], "preemptions": [], "choices": [],
+                        "duration_ms": 1,
+                        "data": {
+                            "initial_size": 1, "evaluations": 1, "workers": [],
+                            "faults": [], "preemptions": [], "choices": [],
+                        },
                     },
                 ),
             ]
@@ -2736,7 +2800,6 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         exp_res = ExploreResult(
             ok=True,
             outcome="all_passed",
-            status="all_passed",
             duration_ms=1,
             runs_executed=1,
             pruned_branches=None,
@@ -2763,7 +2826,6 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
             ExploreResult(
                 ok=True,
                 outcome="failure_found",
-                status="failure_found",
                 duration_ms=1,
                 runs_executed=1,
                 pruned_branches=None,
@@ -2819,9 +2881,9 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fuzz(["app"], upstream=upstream, binary="/usr/bin/pgsim", seed=2**64)
         with self.assertRaises(ValueError):
-            ChoiceDecision(index=0, worker=1, domain=2, value=2)
+            ChoiceDecision(index=0, worker=1, domain_len=2, value=2)
         with self.assertRaises(ValueError):
-            ChoiceDecision(index=0, worker=1, domain=2, value=5)
+            ChoiceDecision(index=0, worker=1, domain_len=2, value=5)
         with self.assertRaises(ValueError):
             ActiveWorkers.parse("01")
         with self.assertRaises(ValueError):
@@ -2841,6 +2903,97 @@ class ParseDontValidateRefactorTests(unittest.TestCase):
         self.assertIsInstance(tf.kind, FaultKind)
         self.assertIsInstance(tf.site_kind, SiteKind)
         self.assertIsInstance(tf.isolation, IsolationLevel)
+
+    def test_trimmed_public_exports_and_cli_envelopes_vectors(self) -> None:
+        import pgsim
+        import pgsim.protocol as protocol_mod
+
+        self.assertEqual(len(pgsim.__all__), 31)
+        self.assertNotIn("encode_request_line", pgsim.__all__)
+        self.assertNotIn("WorkerId", pgsim.__all__)
+        self.assertNotIn("SweepSampling", pgsim.__all__)
+        self.assertIn("ShrunkSummary", pgsim.__all__)
+        self.assertIn("encode_request_line", protocol_mod.__all__)
+        self.assertIn("WorkerId", protocol_mod.__all__)
+
+        doc = json.loads((VECTORS_DIR / "cli-envelopes.json").read_text(encoding="utf-8"))
+        for ev in doc["server_events"]:
+            with self.subTest(server_event=ev["name"]):
+                parsed = parse_sidecar_event_line(
+                    (json.dumps(ev["payload"]) + "\n").encode("utf-8"),
+                    DEFAULT_MAX_LINE_BYTES,
+                )
+                self.assertIsNotNone(parsed)
+
+        envelopes = {entry["name"]: entry["payload"] for entry in doc["envelopes"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            def _run_vector(name: str, exit_code: int, fn: Callable[[str], Any]) -> Any:
+                script = Path(tmp) / f"{name}.py"
+                script.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    f"print(json.dumps({envelopes[name]!r}))\n"
+                    f"sys.exit({exit_code})\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                return fn(str(script))
+
+            upstream = "postgres://postgres@127.0.0.1:5432/db"
+            sw_ok = _run_vector("sweep_all_passed", 0, lambda b: sweep(["app"], upstream=upstream, binary=b))
+            self.assertTrue(sw_ok.ok)
+            self.assertEqual(sw_ok.outcome, "all_passed")
+
+            sw_base = _run_vector("sweep_baseline_failed", 1, lambda b: sweep(["app"], upstream=upstream, binary=b))
+            self.assertFalse(sw_base.ok)
+            self.assertEqual(sw_base.outcome, "baseline_failed")
+
+            sw_fail = _run_vector("sweep_failure_found_with_shrunk", 1, lambda b: sweep(["app"], upstream=upstream, binary=b))
+            self.assertFalse(sw_fail.ok)
+            assert sw_fail.shrunk is not None
+            self.assertTrue(sw_fail.shrunk.reproduced)
+            self.assertEqual(sw_fail.shrunk.final_size, 2)
+
+            sh_ok = _run_vector("shrink_reproduced", 0, lambda b: shrink("/tmp/x.trace", ["app"], upstream=upstream, binary=b))
+            self.assertTrue(sh_ok.ok)
+            self.assertTrue(sh_ok.reproduced)
+            self.assertEqual(sh_ok.choices[0].domain_len, 4)
+
+            sh_nr = _run_vector("shrink_not_reproduced", 1, lambda b: shrink("/tmp/x.trace", ["app"], upstream=upstream, binary=b))
+            self.assertFalse(sh_nr.ok)
+            self.assertFalse(sh_nr.reproduced)
+            self.assertIsNone(sh_nr.final_size)
+
+            exp_ok = _run_vector("explore_all_passed", 0, lambda b: explore(["app"], upstream=upstream, binary=b))
+            self.assertTrue(exp_ok.ok)
+
+            exp_fail = _run_vector("explore_failure_found", 1, lambda b: explore(["app"], upstream=upstream, binary=b))
+            self.assertFalse(exp_fail.ok)
+            self.assertEqual(exp_fail.choices[0].domain_len, 2)
+            assert exp_fail.shrunk is not None
+            self.assertFalse(exp_fail.shrunk.reproduced)
+
+            fz_ok = _run_vector("fuzz_all_passed", 0, lambda b: fuzz(["app"], upstream=upstream, binary=b))
+            self.assertTrue(fz_ok.ok)
+            self.assertEqual(fz_ok.coverage_features, 42)
+
+            fz_fail = _run_vector("fuzz_failure_found", 1, lambda b: fuzz(["app"], upstream=upstream, binary=b))
+            self.assertFalse(fz_fail.ok)
+            self.assertEqual(fz_fail.coverage_features, 19)
+            self.assertEqual(fz_fail.choices[0].domain_len, 2)
+
+            from pgsim._runner_decode import _extract_envelope_data
+            from pgsim.errors import SidecarError
+
+            with self.assertRaises(SidecarError) as err_ctx:
+                _extract_envelope_data(
+                    envelopes["error_invalid_trace"],
+                    expected_command="inspect",
+                    valid_outcomes=frozenset({"ok"}),
+                    returncode=2,
+                    stderr="",
+                )
+            self.assertIn("invalid_trace", str(err_ctx.exception))
+            self.assertIn("expected value at line 1 column 1", str(err_ctx.exception))
 
 
 if __name__ == "__main__":

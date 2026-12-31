@@ -38,6 +38,11 @@
     "set": "Comma-separated unsigned 32-bit decimal worker IDs with optional surrounding ASCII whitespace. Duplicates deduplicate into a set; empty string, empty segments, signs, non-digits, or values > 4294967295 are errors."
   },
   "env_vars": {
+    "DATABASE_URL": {
+      "direction": "read_by_cli",
+      "format": "postgres:// or postgresql:// URL",
+      "description": "Fallback value for --upstream on doctor, proxy, replay, sweep, shrink, explore, and fuzz."
+    },
     "PGSIM_PROXY_ADDR": {
       "direction": "set_by_cli",
       "format": "host:port or [ipv6]:port",

@@ -14,7 +14,7 @@ import (
 // Ptr returns a pointer to v for populating optional struct fields such as MaxDporRuns.
 func Ptr[T any](v T) *T { return &v }
 
-// Explore runs `pgsim explore --json` against command.
+// Explore runs `pgsim explore` against command.
 //
 // On domain failure (non-zero exit code with a valid schema_version=1 explore JSON payload),
 // Explore returns (result, nil) with result.OK == false. A non-nil error is returned only
@@ -34,7 +34,7 @@ func Explore(ctx context.Context, command []string, opts ExploreOptions) (Explor
 	return parseExploreResult(stdout, stderr, exitCode)
 }
 
-// Sweep runs `pgsim sweep --json` against command.
+// Sweep runs `pgsim sweep` against command.
 //
 // On domain failure (non-zero exit code with a valid schema_version=1 sweep JSON payload),
 // Sweep returns (result, nil) with result.OK == false. A non-nil error is returned only
@@ -54,7 +54,7 @@ func Sweep(ctx context.Context, command []string, opts SweepOptions) (SweepResul
 	return parseSweepResult(stdout, stderr, exitCode)
 }
 
-// Fuzz runs `pgsim fuzz --json` against command.
+// Fuzz runs `pgsim fuzz` against command.
 //
 // On domain failure (non-zero exit code with a valid schema_version=1 fuzz JSON payload),
 // Fuzz returns (result, nil) with result.OK == false. A non-nil error is returned only
@@ -74,10 +74,10 @@ func Fuzz(ctx context.Context, command []string, opts FuzzOptions) (FuzzResult, 
 	return parseFuzzResult(stdout, stderr, exitCode)
 }
 
-// Shrink runs `pgsim shrink --json` to minimize the failing .trace v1 file at tracePath.
+// Shrink runs `pgsim shrink` to minimize the failing .trace v1 file at tracePath.
 //
 // On non-reproduction (non-zero exit code with a valid schema_version=1 shrink JSON payload
-// reporting outcome "not_reproduced" and reproduced == false), Shrink returns (result, nil)
+// reporting outcome "not_reproduced"), Shrink returns (result, nil)
 // with result.OK == false. A non-nil error is returned only for invalid options, binary
 // resolution or spawn failures, context cancellation/timeout, CLI error envelopes, or invalid
 // JSON output.
@@ -140,7 +140,7 @@ func appendCommonRunnerArgs(args []string, common parsedRunnerCommon) []string {
 		args = append(args, "--trace-out", common.traceOut)
 	}
 	args = append(args, common.extraArgs...)
-	args = append(args, "--json", "--")
+	args = append(args, "--")
 	args = append(args, common.command.Args()...)
 	return args
 }
@@ -162,14 +162,14 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 	if opts.MaxChoiceDepth != nil && *opts.MaxChoiceDepth < 0 {
 		return nil, fmt.Errorf("pgsim explore: max_choice_depth must be >= 0, got %d", *opts.MaxChoiceDepth)
 	}
-	if opts.MaxChoiceRuns != nil && *opts.MaxChoiceRuns < 1 {
-		return nil, fmt.Errorf("pgsim explore: max_choice_runs must be >= 1, got %d", *opts.MaxChoiceRuns)
+	if opts.MaxChoiceRuns < 0 {
+		return nil, fmt.Errorf("pgsim explore: max_choice_runs must be >= 1, got %d", opts.MaxChoiceRuns)
 	}
-	if opts.MaxDporRuns != nil && *opts.MaxDporRuns < 1 {
-		return nil, fmt.Errorf("pgsim explore: max_dpor_runs must be >= 1, got %d", *opts.MaxDporRuns)
+	if opts.MaxDporRuns < 0 {
+		return nil, fmt.Errorf("pgsim explore: max_dpor_runs must be >= 1, got %d", opts.MaxDporRuns)
 	}
-	if opts.MaxSteps != nil && *opts.MaxSteps < 1 {
-		return nil, fmt.Errorf("pgsim explore: max_steps must be >= 1, got %d", *opts.MaxSteps)
+	if opts.MaxSteps < 0 {
+		return nil, fmt.Errorf("pgsim explore: max_steps must be >= 1, got %d", opts.MaxSteps)
 	}
 	if opts.Divergence != "" && !opts.Divergence.Valid() {
 		return nil, fmt.Errorf("pgsim explore: invalid divergence %q: expected %q or %q", opts.Divergence, ExploreDivergenceFailFast, ExploreDivergenceSkipAndContinue)
@@ -179,20 +179,23 @@ func buildExploreArgs(command []string, opts ExploreOptions) ([]string, error) {
 	if opts.MaxChoiceDepth != nil {
 		args = append(args, "--max-choice-depth", strconv.Itoa(*opts.MaxChoiceDepth))
 	}
-	if opts.MaxChoiceRuns != nil {
-		args = append(args, "--max-choice-runs", strconv.Itoa(*opts.MaxChoiceRuns))
+	if opts.MaxChoiceRuns > 0 {
+		args = append(args, "--max-choice-runs", strconv.Itoa(opts.MaxChoiceRuns))
 	}
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
-	if opts.MaxDporRuns != nil {
-		args = append(args, "--max-dpor-runs", strconv.Itoa(*opts.MaxDporRuns))
+	if opts.MaxDporRuns > 0 {
+		args = append(args, "--max-dpor-runs", strconv.Itoa(opts.MaxDporRuns))
 	}
-	if opts.MaxSteps != nil {
-		args = append(args, "--max-steps", strconv.Itoa(*opts.MaxSteps))
+	if opts.MaxSteps > 0 {
+		args = append(args, "--max-steps", strconv.Itoa(opts.MaxSteps))
 	}
 	if opts.Divergence != "" {
 		args = append(args, "--divergence", opts.Divergence.String())
+	}
+	if opts.AutoShrink {
+		args = append(args, "--auto-shrink")
 	}
 	return appendCommonRunnerArgs(args, common), nil
 }
@@ -202,8 +205,8 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.YieldBudget != nil && *opts.YieldBudget < 1 {
-		return nil, fmt.Errorf("pgsim sweep: yield_budget must be >= 1, got %d", *opts.YieldBudget)
+	if opts.YieldBudget < 0 {
+		return nil, fmt.Errorf("pgsim sweep: yield_budget must be >= 1, got %d", opts.YieldBudget)
 	}
 	if opts.MaxFaults != nil && *opts.MaxFaults < 0 {
 		return nil, fmt.Errorf("pgsim sweep: max_faults must be >= 0, got %d", *opts.MaxFaults)
@@ -235,8 +238,8 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
-	if opts.YieldBudget != nil {
-		args = append(args, "--yield-budget", strconv.Itoa(*opts.YieldBudget))
+	if opts.YieldBudget > 0 {
+		args = append(args, "--yield-budget", strconv.Itoa(opts.YieldBudget))
 	}
 	for _, kind := range opts.FaultKinds {
 		args = append(args, "--fault-kind", kind.String())
@@ -262,6 +265,9 @@ func buildSweepArgs(command []string, opts SweepOptions) ([]string, error) {
 	if opts.IncludeTxControl {
 		args = append(args, "--include-tx-control")
 	}
+	if opts.AutoShrink {
+		args = append(args, "--auto-shrink")
+	}
 	return appendCommonRunnerArgs(args, common), nil
 }
 
@@ -270,8 +276,8 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.MaxIterations != nil && *opts.MaxIterations < 1 {
-		return nil, fmt.Errorf("pgsim fuzz: max_iterations must be >= 1, got %d", *opts.MaxIterations)
+	if opts.MaxIterations < 0 {
+		return nil, fmt.Errorf("pgsim fuzz: max_iterations must be >= 1, got %d", opts.MaxIterations)
 	}
 	if opts.InitialSeeds != nil && *opts.InitialSeeds < 0 {
 		return nil, fmt.Errorf("pgsim fuzz: initial_seeds must be >= 0, got %d", *opts.InitialSeeds)
@@ -282,8 +288,8 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if opts.FaultPolicy != "" && !opts.FaultPolicy.Valid() {
 		return nil, fmt.Errorf("pgsim fuzz: invalid fault policy %q: expected %q or %q", opts.FaultPolicy, FaultPolicyStrict, FaultPolicyPermissive)
 	}
-	if opts.YieldBudget != nil && *opts.YieldBudget < 1 {
-		return nil, fmt.Errorf("pgsim fuzz: yield_budget must be >= 1, got %d", *opts.YieldBudget)
+	if opts.YieldBudget < 0 {
+		return nil, fmt.Errorf("pgsim fuzz: yield_budget must be >= 1, got %d", opts.YieldBudget)
 	}
 	if err := validateFaultKinds("fuzz", opts.FaultKinds); err != nil {
 		return nil, err
@@ -293,8 +299,8 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if opts.Seed != nil {
 		args = append(args, "--seed", strconv.FormatUint(*opts.Seed, 10))
 	}
-	if opts.MaxIterations != nil {
-		args = append(args, "--max-iterations", strconv.Itoa(*opts.MaxIterations))
+	if opts.MaxIterations > 0 {
+		args = append(args, "--max-iterations", strconv.Itoa(opts.MaxIterations))
 	}
 	if opts.InitialSeeds != nil {
 		args = append(args, "--initial-seeds", strconv.Itoa(*opts.InitialSeeds))
@@ -311,8 +317,11 @@ func buildFuzzArgs(command []string, opts FuzzOptions) ([]string, error) {
 	if opts.MaxPreemptions != nil {
 		args = append(args, "--max-preemptions", strconv.FormatUint(uint64(*opts.MaxPreemptions), 10))
 	}
-	if opts.YieldBudget != nil {
-		args = append(args, "--yield-budget", strconv.Itoa(*opts.YieldBudget))
+	if opts.YieldBudget > 0 {
+		args = append(args, "--yield-budget", strconv.Itoa(opts.YieldBudget))
+	}
+	if opts.AutoShrink {
+		args = append(args, "--auto-shrink")
 	}
 	return appendCommonRunnerArgs(args, common), nil
 }
@@ -325,16 +334,16 @@ func buildShrinkArgs(tracePath string, command []string, opts ShrinkOptions) ([]
 	if err != nil {
 		return nil, err
 	}
-	if opts.YieldBudget != nil && *opts.YieldBudget < 1 {
-		return nil, fmt.Errorf("pgsim shrink: yield_budget must be >= 1, got %d", *opts.YieldBudget)
+	if opts.YieldBudget < 0 {
+		return nil, fmt.Errorf("pgsim shrink: yield_budget must be >= 1, got %d", opts.YieldBudget)
 	}
 	if opts.FaultPolicy != "" && !opts.FaultPolicy.Valid() {
 		return nil, fmt.Errorf("pgsim shrink: invalid fault policy %q: expected %q or %q", opts.FaultPolicy, FaultPolicyStrict, FaultPolicyPermissive)
 	}
 
 	args := []string{"shrink", tracePath, "--upstream", common.upstream.String()}
-	if opts.YieldBudget != nil {
-		args = append(args, "--yield-budget", strconv.Itoa(*opts.YieldBudget))
+	if opts.YieldBudget > 0 {
+		args = append(args, "--yield-budget", strconv.Itoa(opts.YieldBudget))
 	}
 	if opts.FaultPolicy != "" {
 		args = append(args, "--fault-policy", opts.FaultPolicy.String())

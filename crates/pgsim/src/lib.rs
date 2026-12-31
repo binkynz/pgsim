@@ -11,6 +11,20 @@
 #[doc = include_str!("../README.md")]
 mod readme {}
 
+/// Constructs a compile-time-checked [`std::num::NonZeroUsize`].
+///
+/// Passing `0` fails to compile.
+#[macro_export]
+macro_rules! nz {
+    ($n:expr) => {{
+        const __NZ: ::std::num::NonZeroUsize = match ::std::num::NonZeroUsize::new($n) {
+            Some(v) => v,
+            None => panic!("nz! requires a non-zero usize"),
+        };
+        __NZ
+    }};
+}
+
 pub use pgsim_core as core;
 pub use pgsim_proxy::{
     broker::{BrokerOutcome, BrokerStatus, RunArtifacts},
@@ -22,6 +36,7 @@ pub use pgwire_core as wire;
 
 pub use crate::error::{BoxError, BoxResult};
 
+pub mod advanced;
 pub mod check;
 pub mod config;
 pub mod error;
@@ -34,4 +49,5 @@ pub mod sim;
 pub mod sweep;
 #[cfg(test)]
 mod test_support;
+pub mod trace_io;
 pub mod worker;

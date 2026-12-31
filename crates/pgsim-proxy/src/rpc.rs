@@ -33,6 +33,7 @@ pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Request sent from a harness or worker over the local NDJSON Control RPC socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RpcRequest {
@@ -90,6 +91,7 @@ pub enum RpcRequest {
 
 /// Response returned for each [`RpcRequest`] line over the NDJSON Control RPC socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RpcResponse {
@@ -113,6 +115,10 @@ pub enum RpcResponse {
     Status {
         /// Current lifecycle state for each registered worker.
         #[serde(with = "worker_map_serde")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "worker_map_serde::json_schema")
+        )]
         workers: BTreeMap<ids::WorkerId, coordinator::WorkerState>,
         /// Zero-based completed-step counter.
         step: ids::StepIndex,
@@ -146,6 +152,12 @@ mod worker_map_serde {
         encoded.serialize(serializer)
     }
 
+    fn is_canonical_decimal(key: &str) -> bool {
+        key == "0"
+            || (matches!(key.as_bytes().first(), Some(b'1'..=b'9'))
+                && key.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     pub(super) fn deserialize<'de, D>(
         deserializer: D,
     ) -> Result<BTreeMap<ids::WorkerId, coordinator::WorkerState>, D::Error>
@@ -156,6 +168,12 @@ mod worker_map_serde {
         let mut decoded = BTreeMap::new();
 
         for (key, state) in raw {
+            if !is_canonical_decimal(&key) {
+                return Err(D::Error::custom(format!(
+                    "invalid worker id key `{key}`: expected canonical non-negative decimal"
+                )));
+            }
+
             let id = key
                 .parse::<u32>()
                 .map_err(|err| D::Error::custom(format!("invalid worker id key `{key}`: {err}")))?;
@@ -163,6 +181,20 @@ mod worker_map_serde {
         }
 
         Ok(decoded)
+    }
+
+    #[cfg(feature = "schema")]
+    pub(super) fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let value_schema = generator.subschema_for::<coordinator::WorkerState>();
+
+        schemars::json_schema!({
+            "type": "object",
+            "propertyNames": {
+                "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "additionalProperties": value_schema,
+            "description": "Map of canonical non-negative decimal WorkerId keys (0..=u32::MAX) to WorkerState values."
+        })
     }
 }
 
@@ -550,5 +582,49 @@ impl ControlRpcClient {
     /// Propagates transport or server errors.
     pub async fn shutdown(&mut self) -> Result<RpcResponse, error::ProxyError> {
         self.send(&RpcRequest::Shutdown).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_json(workers: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "status": "status",
+            "workers": workers,
+            "step": 0
+        })
+    }
+
+    #[test]
+    fn status_workers_accepts_canonical_keys_only() {
+        let ok: RpcResponse = serde_json::from_value(status_json(serde_json::json!({
+            "0": "runnable",
+            "42": "done"
+        })))
+        .unwrap();
+
+        match ok {
+            RpcResponse::Status { workers, .. } => {
+                assert_eq!(
+                    workers.get(&ids::WorkerId(0)),
+                    Some(&coordinator::WorkerState::Runnable)
+                );
+                assert_eq!(
+                    workers.get(&ids::WorkerId(42)),
+                    Some(&coordinator::WorkerState::Done)
+                );
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        for bad_key in ["00", "01", "+1", "-1", "4294967296", "w1", ""] {
+            let mut map = serde_json::Map::new();
+            map.insert(bad_key.to_owned(), serde_json::json!("runnable"));
+            let res: Result<RpcResponse, _> =
+                serde_json::from_value(status_json(serde_json::Value::Object(map)));
+            assert!(res.is_err(), "expected key `{bad_key}` to be rejected");
+        }
     }
 }

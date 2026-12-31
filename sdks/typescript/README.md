@@ -1,8 +1,8 @@
 # pgsim TypeScript SDK
 
-Zero-dependency TypeScript SDK for deterministic simulation testing against real PostgreSQL. Run your normal `pg` code through `pgsim proxy` / `pgsim replay` over NDJSON Control RPC to control query interleaving, inject faults, explore `any()` choices, and replay redacted `.trace` v1 files.
+Zero-dependency TypeScript SDK for deterministic simulation testing against real PostgreSQL. Run your normal `pg` code through `pgsim proxy` / `pgsim replay` over NDJSON Control RPC to control query interleaving, inject faults, explore `any()` choices, shrink counterexamples, and replay redacted `.trace` v1 files.
 
-Ships compiled ESM + `.d.ts` output in `dist/` (and runs directly from `src/` on Node 22.6+ with `--experimental-strip-types`). Pure core modules (`errors`, `url`, `types`, `framing`, `protocol`) use web-standard APIs only. Drivers such as `pg` are optional.
+Ships compiled ESM + `.d.ts` output in `dist/` (and runs directly from `src/` on Node 22.6+ with `--experimental-strip-types`). Drivers such as `pg` are optional.
 
 ## Build, Typecheck & Test
 
@@ -10,15 +10,15 @@ Ships compiled ESM + `.d.ts` output in `dist/` (and runs directly from `src/` on
 cd sdks/typescript && npm install && npm run build && npm run typecheck && npm run typecheck:dist && npm test
 ```
 
-Binary resolution (`resolveBinary()`): explicit `binary` -> `PGSIM_BIN` -> optional `@pgsim/cli-<os>-<arch>` -> `"pgsim"`. Prebuilt `@pgsim/cli-*` packages target tagged Linux and macOS (`x64`/`arm64`) releases; during `0.1.0-dev` development or on Windows, build `pgsim` from source and set `PGSIM_BIN` or pass `binary`.
+Binary resolution (`resolveBinary()`): explicit `binary` -> `PGSIM_BIN` -> optional `@pgsim/cli-<os>-<arch>` -> `"pgsim"`. During `0.1.0-dev` development or on Windows, build `pgsim` from source and set `PGSIM_BIN` or pass `binary`.
 
-## Quickstart (`ProxySidecar`, `checkpoint`, `resetSql`, `replay`)
+## Quickstart (`ProxySidecar`)
 
-`ProxySidecar.start(upstream, options)` and `ProxySidecar.replay(tracePath, options)` accept either a `postgres://` URL string or a parsed `PostgresEndpoint`. Calling `await sidecar.worker(id)` creates a `Worker` bound to the proxy endpoint and upstream URL and auto-registers it over Control RPC before returning:
+`ProxySidecar.start(upstream, options)` and `ProxySidecar.replay(tracePath, options)` accept a `postgres://` URL string or parsed `PostgresEndpoint`. Calling `await sidecar.worker(id)` accepts a raw `number` or branded `WorkerId` and auto-registers the worker over Control RPC:
 
 ```ts
 import pg from "pg";
-import { ProxySidecar, parseWorkerId } from "@pgsim/sdk";
+import { ProxySidecar } from "@pgsim/sdk";
 
 const upstream = process.env.DATABASE_URL!;
 
@@ -27,7 +27,7 @@ await using sidecar = await ProxySidecar.start(upstream, {
   faultPolicy: "strict",
   resetSql: "TRUNCATE items;",
 });
-const worker = await sidecar.worker(parseWorkerId(1)); // auto-registered
+const worker = await sidecar.worker(1); // auto-registered
 await worker.checkpoint("after_register");
 const mode = await worker.anyChoice(["skip", "retry"]);
 
@@ -39,22 +39,51 @@ try {
   await client.end();
   await worker.done();
 }
-
-await using replay = await ProxySidecar.replay("/tmp/fail.trace", {
-  upstream,
-  resetSql: "TRUNCATE items;",
-  divergence: "strict",
-});
 ```
+
+## Catch -> Shrink -> Replay Loop
+
+```ts
+import { ProxySidecar, explore, shrink } from "@pgsim/sdk";
+
+const upstream = process.env.DATABASE_URL!;
+const cmd = ["node", "harness.js"];
+
+const exp = await explore(cmd, {
+  upstream,
+  resetSql: "TRUNCATE accounts;",
+  maxChoiceRuns: 1,
+  maxDporRuns: 16,
+  autoShrink: true,
+  traceOut: "/tmp/fail.trace",
+});
+
+if (!exp.ok) {
+  const shrunk = await shrink("/tmp/fail.trace", cmd, {
+    upstream,
+    resetSql: "TRUNCATE accounts;",
+    traceOut: "/tmp/minimal.trace",
+  });
+  if (shrunk.ok) {
+    await using replay = await ProxySidecar.replay("/tmp/minimal.trace", {
+      upstream,
+      resetSql: "TRUNCATE accounts;",
+      divergence: "strict",
+    });
+    const w = await replay.worker(1);
+    await w.done();
+  }
+}
+```
+
+`sweep(...)` and `fuzz(...)` follow the same pattern and also accept `autoShrink: true`.
 
 ## Harness (`pgsim sweep/shrink/explore/fuzz`)
 
-`Harness.fromEnv()` parses `PGSIM_*` + `PGSIM_WORKERS` into `HarnessEnv`, exposes `proxyUrlString`, `upstreamUrlString`, pre-binds `worker.url`, filters active workers, pre-registers all active workers sequentially before launching handlers concurrently via `Promise.allSettled`, guarantees `done()` (including on partial registration failure), and implements `Symbol.asyncDispose`.
-
-Use `harness.run(...)` for auto-numbered workers `1..=N`, or `harness.runWorkers(...)` for explicit worker IDs:
+`Harness.fromEnv()` parses `PGSIM_*` + `PGSIM_WORKERS`, filters active workers, pre-registers all active workers sequentially before launching handlers concurrently, guarantees `done()`, and implements `Symbol.asyncDispose`:
 
 ```ts
-import { Harness, parseWorkerId } from "@pgsim/sdk";
+import { Harness } from "@pgsim/sdk";
 
 await using harness = await Harness.fromEnv();
 const results = await harness.run(
@@ -64,60 +93,14 @@ const results = await harness.run(
   },
   async (w) => w.checkpoint("peer"),
 );
-const w1 = results.get(parseWorkerId(1));
 ```
 
-## CLI Runners (`explore`, `sweep`, `fuzz`, `shrink`)
+## Package Exports
 
-Typed wrappers around `pgsim explore|sweep|fuzz|shrink --json` reuse `resolveBinary()`, accept `upstream: PostgresEndpoint | string`, and parse stdout against `spec/schemas/cli-output.v1.schema.json` (with `snake_case` enums and 16-char lowercase hex `sql_fingerprint` validation). Domain failures (non-zero exit with a valid JSON payload) resolve with `ok: false`; spawn errors, timeouts, CLI error envelopes, and invalid JSON reject:
+- **Root (`@pgsim/sdk`)**: `Harness`, `Worker`, `ProxySidecar`, `ControlRpcClient`, `explore`, `sweep`, `fuzz`, `shrink`, `resolveBinary`, errors (`ParseError`, `ControlRpcError`, `SidecarError`), and option/result/DTO types (`ExploreOptions`, `ExploreResult`, `SweepOptions`, `SweepResult`, `FuzzOptions`, `FuzzResult`, `ShrinkOptions`, `ShrinkResult`, `ShrunkSummary`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `FaultKind`, `SiteKind`, `IsolationLevel`, `FaultPolicy`, `SamplingStrategy`, `ExploreDivergence`, `ReplayDivergence`, `ProxySidecarOptions`, `ReplaySidecarOptions`, `HarnessOptions`, `WorkerHandler`).
+- **Low-level (`@pgsim/sdk/protocol`)**: `LineFrameDecoder`, `encodeRpcRequestLine`, `parseRpcRequest`, `parseRpcResponse`, `parseSidecarEvent`, `buildSidecarArgs`, `CLI_SCHEMA_VERSION`, `PROTOCOL_VERSION`, `SDK_VERSION`, and all CLI/value parsers (`parseWorkerId`, `parsePostgresEndpoint`, `parseHostPort`, `parseActiveWorkers`, `parseHarnessEnv`, etc.).
 
-```ts
-import { explore, fuzz, shrink, sweep } from "@pgsim/sdk";
-
-const upstream = process.env.DATABASE_URL!;
-
-const exp = await explore(["node", "harness.js"], {
-  upstream,
-  resetSql: "TRUNCATE accounts;",
-  maxChoiceRuns: 1,
-  maxDporRuns: 16,
-  divergence: "skip_and_continue",
-});
-
-const sw = await sweep(["node", "harness.js"], {
-  upstream,
-  faultKinds: ["ambiguous_commit"],
-  siteKinds: ["commit_boundary"],
-  includeTxControl: false,
-  resetSql: "TRUNCATE payments, ledger;",
-});
-
-const fz = await fuzz(["node", "harness.js"], {
-  upstream,
-  seed: 7,
-  maxIterations: 32,
-  yieldBudget: 4,
-  faultKinds: ["statement_timeout", "read_only_transaction"],
-  traceOut: "/tmp/fuzz-fail.trace",
-});
-
-if (!fz.ok && fz.traceOut !== undefined) {
-  const shrunk = await shrink(fz.traceOut, ["node", "harness.js"], {
-    upstream,
-    yieldBudget: 4,
-    faultPolicy: "strict",
-    traceOut: "/tmp/fuzz-min.trace",
-  });
-  console.log(shrunk.initialSize, "->", shrunk.finalSize, shrunk.nextCommands);
-}
-```
-
-## Core Types & Errors
-
-- Value parsers: `parseWorkerId`, `workerApplicationName`, `parseChoiceDomain`, `choiceRange`, `parseCheckpointLabel`, `parseStepIndex`, `parseHostPort`, `formatHostPort`, `parsePostgresEndpoint`, `rewritePostgresEndpoint`, `formatPostgresEndpoint`, `parseActiveWorkers`, `isWorkerActive`, `parseHarnessEnv`.
-- Framing & codec: `LineFrameDecoder`, `encodeRpcRequestLine`, `parseRpcRequest`, `parseRpcResponse`, `parseSidecarEvent`, `buildSidecarArgs`.
-- Runners: `explore`, `sweep`, `fuzz`, `shrink` (`ExploreOptions`, `ExploreResult`, `ExploreDivergence`, `SweepOptions`, `SweepResult`, `FuzzOptions`, `FuzzResult`, `FuzzStatus`, `ShrinkOptions`, `ShrinkResult`, `ScheduledFault`, `TriggeredFault`, `ChoiceDecision`, `PreemptionPoint`, `NextCommands`, `EvolutionInput`, `FaultKind`, `SiteKind`, `IsolationLevel`).
-- Errors (all with `.code`): `ParseError`, `ControlRpcError`, `SidecarError`.
+All runners decode the v1 nested JSON envelope (`{ schema_version, command, outcome, duration_ms, data }`), normalized fields (`coverage_features`, `site_index`, `domain_len`), and `outcome` as the single source of truth.
 
 ## Live Tests
 

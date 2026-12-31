@@ -115,6 +115,7 @@ impl<'de> Deserialize<'de> for NonEmptyWorkers {
 
 /// Lifecycle state of a registered worker inside [`crate::coordinator::Coordinator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum WorkerState {

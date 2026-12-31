@@ -13,65 +13,98 @@ Deterministic simulation testing and bounded model checking for applications bac
 - **Database and failover faults** — serialization failures (`40001`), deadlocks (`40P01`), lock timeouts (`55P03`), statement timeouts (`57014`), read-only failover (`25006`), and abrupt disconnects.
 - **Nondeterministic workload paths** — bounded `any()` choice trees and wire-coverage-guided evolutionary fuzzing.
 
-## How It Works
+## The 6-Step Developer Loop
 
 ```text
-Workers (Rust / Python / TypeScript / Go drivers)
-        │  standard PostgreSQL wire protocol (v3.0 / v3.2)
-        ▼
-  pgsim proxy ◄── NDJSON Control RPC (register, checkpoint, any, done)
-        │  scheduled steps, fault injection, pg_blocking_pids / pg_locks
-        ▼
-  Real PostgreSQL (16–18)
+Catch ──► Shrink ──► Save ──► Replay ──► Fix ──► Re-verify
 ```
 
-1. **Connect normally:** Workers use their standard PostgreSQL driver (`tokio-postgres`, `sqlx`, `psycopg`, `pg`, `pgx`) pointed at `pgsim` and register over NDJSON Control RPC.
-2. **Schedule & observe:** `pgsim` frames wire traffic into deterministic steps and queries `pg_blocking_pids()` / `pg_locks` so blocked transactions never stall the scheduler and lock footprints prune redundant interleavings.
-3. **Record, shrink, replay:** On invariant failure, `pgsim` writes a redacted `.trace` v1 file (omitting raw SQL, auth payloads, and parameter values), minimizes it via 4-stage `ddmin` (`faults -> preemptions -> choices -> workers`), and replays it identically.
-4. **Reset cleanly:** Between runs, `pgsim` runs `pg_terminate_backend` until `pg_stat_activity` clears, then executes optional `reset_sql`.
+1. **Catch:** Run `explore()`, `sweep()`, or `fuzz()` against real PostgreSQL with your standard driver (`tokio-postgres`, `sqlx`, `psycopg`, `pg`, `pgx`).
+2. **Shrink:** Minimize the failing execution via 4-stage `ddmin` (`faults -> preemptions -> choices -> workers`) with `.auto_shrink()` / `--auto-shrink`.
+3. **Save:** Write a redacted `.trace` v1 file (omitting raw SQL, auth payloads, and parameter values) with `.save_trace(path)` / `--trace-out`.
+4. **Replay:** Reproduce the exact failure on run #1 without searching via `scenario.replay(&trace)` or `pgsim replay`.
+5. **Fix:** Add row locking, `SERIALIZABLE` retry, idempotency keys, or error recovery in your application.
+6. **Re-verify:** Replay the saved trace against the fixed code (`ReplayDivergence::Fallback` when query shapes change) to prove the invariant holds.
 
-## CLI Subcommands
+Run the full loop live:
 
-All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; `--pretty` and `--compact` override, and `--json` is accepted for compatibility). `proxy` and `replay` stream NDJSON events.
+```sh
+cargo run -p pgsim-examples --example catch_shrink_replay
+```
 
-| Command | Purpose |
-| --- | --- |
-| `explore` | Explore bounded `any()` choice trees and lock-driven DPOR schedules (`--divergence fail_fast\|skip_and_continue`). |
-| `sweep` | Run a clean baseline followed by single-fault sweeps against a harness. |
-| `fuzz` | Run wire-coverage-guided evolutionary fuzzing over schedules, choices, and faults. |
-| `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
-| `replay` | Replay a saved `.trace` v1 file deterministically (including `any()` choice oracles under `--divergence strict\|fallback`). |
-| `proxy` | Run the simulation proxy and Control RPC sidecar directly. |
-| `inspect` | Validate and print a redacted `.trace` v1 file as JSON. |
-| `diff` | Structurally compare two `.trace` v1 files and report the first divergence. |
-| `doctor` | Check PostgreSQL settings and `pg_stat_activity` visibility. |
+## Quickstart (Rust)
 
-See [crates/pgsim-cli/README.md](crates/pgsim-cli/README.md) for flags, fault syntax, and exit codes.
+```rust,no_run
+use pgsim::prelude::*;
 
-## Quickstart
+async fn check_transfers(database_url: &str) -> pgsim::BoxResult<()> {
+    let scenario = Scenario::connect(database_url)?
+        .seed(Seed(42))
+        .setup_sql("CREATE TABLE IF NOT EXISTS accounts (id int PRIMARY KEY, balance int NOT NULL);")
+        .reset_sql("TRUNCATE accounts; INSERT INTO accounts VALUES (1, 0);")
+        .workers(nz!(2), |worker| async move {
+            let client = worker.connect().await?;
+            client.simple_query("BEGIN").await?;
+            let bal: i32 = client
+                .query_one("SELECT balance FROM accounts WHERE id = 1 FOR UPDATE", &[])
+                .await?
+                .get(0);
+            client
+                .execute("UPDATE accounts SET balance = $1 WHERE id = 1", &[&(bal + 10)])
+                .await?;
+            client.simple_query("COMMIT").await?;
+            Ok(())
+        });
 
-Run the full workspace test suite:
+    let outcome = scenario
+        .explore()
+        .max_dpor_runs(nz!(16))
+        .auto_shrink()
+        .save_trace("failing.trace")
+        .check(|ctx| async move {
+            let bal: i64 = ctx
+                .query_scalar("SELECT balance::bigint FROM accounts WHERE id = 1")
+                .await?;
+            ctx.ensure_eq(bal, 20, "lost update")
+        })
+        .await?;
+
+    outcome.assert_passed();
+    Ok(())
+}
+```
+
+Run the workspace tests (4-tier discovery: `PGSIM_TEST_DATABASE_URL` / `DATABASE_URL` -> local `pg-up` -> native `initdb` -> Docker with `--features testcontainers`):
 
 ```sh
 cargo test --workspace --all-features
 ```
 
-`pgsim-testdb` automatically selects a PostgreSQL instance in order: `PGSIM_TEST_DATABASE_URL`/`DATABASE_URL` -> local `pg-up` -> native `initdb` -> Docker (with `--features testcontainers`).
+## CLI Subcommands
 
-Run a canonical concurrency bug and its fix against real PostgreSQL:
+All subcommands emit structured JSON (`schema_version: 1`, pretty on TTY / compact when piped; override with `--pretty` or `--compact`). `proxy` and `replay` stream NDJSON events. Commands that accept `--upstream` fall back to `DATABASE_URL`.
 
-```sh
-cargo run --manifest-path examples/rust/Cargo.toml -- --scenario 01-lost-update --mode buggy
-cargo run --manifest-path examples/rust/Cargo.toml -- --scenario 01-lost-update --mode fixed
-```
+| Command | Purpose |
+| --- | --- |
+| `explore` | Explore bounded `any()` choice trees and lock-driven DPOR schedules (`--auto-shrink`, `--divergence fail_fast\|skip_and_continue`). |
+| `sweep` | Run a clean baseline followed by single-fault sweeps (`--auto-shrink`). |
+| `fuzz` | Run wire-coverage-guided evolutionary fuzzing over schedules, choices, and faults (`--auto-shrink`). |
+| `shrink` | Minimize a failing `.trace` v1 file via 4-stage `ddmin`. |
+| `replay` | Replay a saved `.trace` v1 file deterministically (`--divergence strict\|fallback`). |
+| `proxy` | Run the simulation proxy and Control RPC sidecar directly. |
+| `inspect` | Validate and print a redacted `.trace` v1 file under `data`. |
+| `diff` | Structurally compare two `.trace` v1 files and report the first divergence. |
+| `doctor` | Check PostgreSQL settings and `pg_stat_activity` visibility. |
+
+See [crates/pgsim-cli/README.md](crates/pgsim-cli/README.md) for flags, fault syntax, and exit codes.
 
 ## SDKs & Examples
 
-- **Rust:** [crates/pgsim/README.md](crates/pgsim/README.md) (`Scenario`, `FaultRule`, `CheckContext`, `ScenarioShrinkOutcome`, runners, and re-exports)
-- **Python:** [sdks/python/README.md](sdks/python/README.md) (sync + `asyncio`, zero dependencies, `explore`/`sweep`/`fuzz`/`shrink` runners, optional `psycopg`)
-- **TypeScript:** [sdks/typescript/README.md](sdks/typescript/README.md) (ESM + `.d.ts`, zero dependencies, `explore`/`sweep`/`fuzz`/`shrink` runners, optional `pg`)
-- **Go:** [sdks/go/README.md](sdks/go/README.md) (Go 1.22+, zero dependencies, `Explore`/`Sweep`/`Fuzz`/`Shrink` runners, `pgx`-compatible)
-- **Examples:** [examples/README.md](examples/README.md) (lost update, write skew, ambiguous commit, timeout recovery, read-only failover)
+- **Rust:** [crates/pgsim/README.md](crates/pgsim/README.md) (`Scenario`, `FaultRule`, `CheckContext`, `ShrinkOutcome`, `prelude`)
+- **Python:** [sdks/python/README.md](sdks/python/README.md) (sync + `asyncio`, zero dependencies, optional `psycopg`)
+- **TypeScript:** [sdks/typescript/README.md](sdks/typescript/README.md) (ESM + `.d.ts`, zero dependencies, optional `pg`)
+- **Go:** [sdks/go/README.md](sdks/go/README.md) (Go 1.22+, zero dependencies, `pgx`-compatible)
+- **Examples:** [examples/README.md](examples/README.md) (Rust showcase examples in `examples/rust/` + polyglot suites in `examples/{python,typescript,go}/`)
 
 ## Workspace Crates
 
@@ -89,5 +122,5 @@ Dependency DAG: `pgwire-core -> pgsim-core -> pgsim-proxy -> pgsim -> pgsim-cli`
 ## Verification & Project Docs
 
 - Kani bounded proofs (`verification/kani`), Stateright state-space models (`verification/stateright`), and a PostgreSQL 16–18 CI matrix.
-- Protocol schemas and conformance vectors live in `spec/` (JSON v1 uses `snake_case` enums and 16-char lowercase hex `sql_fingerprint` values).
+- Generated JSON Schemas and conformance vectors live in [spec/README.md](spec/README.md) ([spec/protocol.md](spec/protocol.md)).
 - See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [AGENTS.md](AGENTS.md).

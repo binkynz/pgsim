@@ -36,15 +36,3 @@ pgsim-testdb.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-postgres.workspace = true
-
-[[example]]
-name = "ambiguous_commit"
-required-features = ["tokio-postgres"]
-
-[[example]]
-name = "lost_update"
-required-features = ["tokio-postgres"]
-
-[[example]]
-name = "write_skew"
-required-features = ["tokio-postgres"]

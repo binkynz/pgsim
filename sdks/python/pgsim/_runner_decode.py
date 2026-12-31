@@ -1,4 +1,4 @@
-"""Strict JSON decoders for ``pgsim`` CLI runner envelopes and DTOs."""
+"""Strict JSON decoders for ``pgsim`` CLI runner v1 nested envelopes and DTOs."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from ._runner_types import (
     NextCommands,
     PreemptionPoint,
     ScheduledFault,
+    ShrunkSummary,
     TriggeredFault,
     _CANONICAL_UINT_KEY_RE,
+    _MAX_U32,
+    _VALID_SHRINK_OUTCOMES,
 )
 from .errors import ProtocolMismatchError, SidecarError, SidecarProtocolError
 from .types import (
@@ -29,9 +32,26 @@ _SCHEDULED_FAULT_KEYS: Final[frozenset[str]] = frozenset({"worker", "site_index"
 _TRIGGERED_FAULT_KEYS: Final[frozenset[str]] = frozenset(
     {"worker", "site_index", "kind", "site_kind", "sql_fingerprint", "isolation"}
 )
-_CHOICE_DECISION_KEYS: Final[frozenset[str]] = frozenset({"index", "worker", "domain", "value"})
+_CHOICE_DECISION_KEYS: Final[frozenset[str]] = frozenset(
+    {"index", "worker", "domain_len", "value"}
+)
 _PREEMPTION_POINT_KEYS: Final[frozenset[str]] = frozenset({"step", "next_worker"})
 _NEXT_COMMANDS_KEYS: Final[frozenset[str]] = frozenset({"inspect", "replay", "shrink"})
+_SHRUNK_REPRODUCED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "outcome",
+        "initial_size",
+        "final_size",
+        "evaluations",
+        "workers",
+        "faults",
+        "preemptions",
+        "choices",
+    }
+)
+_SHRUNK_NOT_REPRODUCED_KEYS: Final[frozenset[str]] = frozenset(
+    {"outcome", "initial_size", "evaluations"}
+)
 _EVOLUTION_INPUT_KEYS: Final[frozenset[str]] = frozenset(
     {
         "seed",
@@ -185,22 +205,6 @@ def _optional_parsed(
         raise SidecarProtocolError(f"{context}: {exc}", stderr=stderr) from exc
 
 
-def _require_bool(
-    mapping: Mapping[str, Any],
-    field: str,
-    context: str,
-    *,
-    stderr: str,
-) -> bool:
-    value = mapping.get(field)
-    if not isinstance(value, bool):
-        raise SidecarProtocolError(
-            f"{context}: expected boolean for {field!r}, got {value!r}",
-            stderr=stderr,
-        )
-    return value
-
-
 def _parse_scheduled_fault(raw: object, context: str, *, stderr: str) -> ScheduledFault:
     if not isinstance(raw, Mapping):
         raise SidecarProtocolError(
@@ -278,11 +282,11 @@ def _parse_choice_decisions(
                 stderr=stderr,
             )
         _assert_no_unknown_keys(item, _CHOICE_DECISION_KEYS, item_ctx, stderr=stderr)
-        domain = _require_int(item, "domain", item_ctx, stderr=stderr, minimum=1)
+        domain_len = _require_int(item, "domain_len", item_ctx, stderr=stderr, minimum=1)
         value = _require_int(item, "value", item_ctx, stderr=stderr, minimum=0)
-        if value >= domain:
+        if value >= domain_len:
             raise SidecarProtocolError(
-                f"{item_ctx}: value ({value}) must be < domain ({domain})",
+                f"{item_ctx}: value ({value}) must be < domain_len ({domain_len})",
                 stderr=stderr,
             )
         decisions.append(
@@ -291,7 +295,7 @@ def _parse_choice_decisions(
                 worker=_require_int(
                     item, "worker", item_ctx, stderr=stderr, minimum=0, maximum=MAX_WORKER_ID
                 ),
-                domain=domain,
+                domain_len=domain_len,
                 value=value,
             )
         )
@@ -415,6 +419,47 @@ def _parse_next_commands(raw: object, context: str, *, stderr: str) -> NextComma
     )
 
 
+def _parse_optional_shrunk_summary(
+    mapping: Mapping[str, Any],
+    context: str,
+    *,
+    stderr: str,
+) -> ShrunkSummary | None:
+    if "shrunk" not in mapping:
+        return None
+    raw = mapping["shrunk"]
+    item_ctx = f"{context}.shrunk"
+    if not isinstance(raw, Mapping):
+        raise SidecarProtocolError(
+            f"{item_ctx}: expected object, got {type(raw).__name__}",
+            stderr=stderr,
+        )
+    outcome = _require_str(raw, "outcome", item_ctx, stderr=stderr, non_empty=True)
+    if outcome not in _VALID_SHRINK_OUTCOMES:
+        raise SidecarProtocolError(
+            f"{item_ctx}: unexpected outcome {outcome!r}",
+            stderr=stderr,
+        )
+    if outcome == "not_reproduced":
+        _assert_no_unknown_keys(raw, _SHRUNK_NOT_REPRODUCED_KEYS, item_ctx, stderr=stderr)
+        return ShrunkSummary(
+            outcome=outcome,
+            initial_size=_require_int(raw, "initial_size", item_ctx, stderr=stderr, minimum=0),
+            evaluations=_require_int(raw, "evaluations", item_ctx, stderr=stderr, minimum=0),
+        )
+    _assert_no_unknown_keys(raw, _SHRUNK_REPRODUCED_KEYS, item_ctx, stderr=stderr)
+    return ShrunkSummary(
+        outcome=outcome,
+        initial_size=_require_int(raw, "initial_size", item_ctx, stderr=stderr, minimum=0),
+        final_size=_require_int(raw, "final_size", item_ctx, stderr=stderr, minimum=0),
+        evaluations=_require_int(raw, "evaluations", item_ctx, stderr=stderr, minimum=0),
+        workers=_parse_workers(raw, "workers", item_ctx, stderr=stderr),
+        faults=_parse_scheduled_faults(raw, "faults", item_ctx, stderr=stderr),
+        preemptions=_parse_preemptions(raw, "preemptions", item_ctx, stderr=stderr),
+        choices=_parse_choice_decisions(raw, "choices", item_ctx, stderr=stderr),
+    )
+
+
 def _parse_evolution_input(raw: object, context: str, *, stderr: str) -> EvolutionInput:
     if not isinstance(raw, Mapping):
         raise SidecarProtocolError(
@@ -424,7 +469,7 @@ def _parse_evolution_input(raw: object, context: str, *, stderr: str) -> Evoluti
     _assert_no_unknown_keys(raw, _EVOLUTION_INPUT_KEYS, context, stderr=stderr)
     seed = _require_int(raw, "seed", context, stderr=stderr, minimum=0)
     max_preemptions = _require_int(
-        raw, "max_preemptions", context, stderr=stderr, minimum=0, maximum=MAX_WORKER_ID
+        raw, "max_preemptions", context, stderr=stderr, minimum=0, maximum=_MAX_U32
     )
     yield_budget = _require_int(raw, "yield_budget", context, stderr=stderr, minimum=1)
     faults = _parse_scheduled_faults(raw, "faults", context, stderr=stderr)
@@ -472,13 +517,14 @@ def _parse_evolution_input(raw: object, context: str, *, stderr: str) -> Evoluti
     )
 
 
-def _validate_envelope_header(
+def _extract_envelope_data(
     payload: Mapping[str, Any],
     *,
     expected_command: str,
+    valid_outcomes: frozenset[str],
     returncode: int,
     stderr: str,
-) -> tuple[str, int]:
+) -> tuple[str, int, Mapping[str, Any]]:
     raw_version = payload.get("schema_version")
     if _is_non_bool_int(raw_version) and isinstance(raw_version, int):
         if raw_version != CLI_SCHEMA_VERSION:
@@ -534,6 +580,12 @@ def _validate_envelope_header(
             stderr=stderr,
         )
 
+    if outcome not in valid_outcomes:
+        raise SidecarProtocolError(
+            f"pgsim {expected_command}: unexpected outcome {outcome!r}",
+            stderr=stderr,
+        )
+
     duration_ms = _require_int(
         payload,
         "duration_ms",
@@ -541,29 +593,13 @@ def _validate_envelope_header(
         stderr=stderr,
         minimum=0,
     )
-    return outcome, duration_ms
-
-
-def _validate_status(
-    payload: Mapping[str, Any],
-    *,
-    expected_command: str,
-    outcome: str,
-    valid_statuses: frozenset[str],
-    stderr: str,
-) -> str:
-    status = payload.get("status")
-    if not isinstance(status, str) or status not in valid_statuses:
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
         raise SidecarProtocolError(
-            f"pgsim {expected_command}: unexpected status {status!r}",
+            f"pgsim {expected_command}: missing or invalid 'data' object in JSON envelope",
             stderr=stderr,
         )
-    if outcome != status:
-        raise SidecarProtocolError(
-            f"pgsim {expected_command}: outcome {outcome!r} contradicts status {status!r}",
-            stderr=stderr,
-        )
-    return status
+    return outcome, duration_ms, data
 
 
 def _parse_harness_diagnostics(

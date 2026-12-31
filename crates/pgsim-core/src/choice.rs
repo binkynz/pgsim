@@ -18,6 +18,7 @@ pub const DEFAULT_MAX_CHOICE_RUNS: NonZeroUsize = NonZeroUsize::MIN.saturating_a
 
 /// Zero-based sequential index of a nondeterministic choice decision within a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChoiceIndex(pub u32);
 
 impl ChoiceIndex {
@@ -112,11 +113,23 @@ impl fmt::Display for ChoiceDomain {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ChoiceDomain {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ChoiceDomain")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        NonZeroUsize::json_schema(generator)
+    }
+}
+
 /// Value drawn from a choice domain or queued as a forced prefix entry for [`ChoiceTape`].
 ///
 /// Validation against a specific [`ChoiceDomain`] (`0 <= value < domain.len()`) is enforced by
 /// [`ChoiceValue::new`], [`ChoiceDraw::new`], and [`ChoiceDecision::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChoiceValue(pub usize);
 
 impl ChoiceValue {
@@ -214,9 +227,12 @@ pub struct ChoiceDecision {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 struct ChoiceDecisionWire {
     index: ChoiceIndex,
     worker: ids::WorkerId,
+    #[serde(rename = "domain_len")]
     domain: ChoiceDomain,
     value: ChoiceValue,
 }
@@ -226,6 +242,7 @@ struct ChoiceDecisionWire {
 struct RawChoiceDecision {
     index: ChoiceIndex,
     worker: ids::WorkerId,
+    #[serde(rename = "domain_len")]
     domain: ChoiceDomain,
     value: ChoiceValue,
 }
@@ -313,6 +330,17 @@ impl TryFrom<RawChoiceDecision> for ChoiceDecision {
 
     fn try_from(raw: RawChoiceDecision) -> Result<Self, Self::Error> {
         Self::new(raw.index, raw.worker, raw.domain, raw.value)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ChoiceDecision {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ChoiceDecision")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ChoiceDecisionWire::json_schema(generator)
     }
 }
 

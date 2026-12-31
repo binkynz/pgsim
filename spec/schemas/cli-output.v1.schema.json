@@ -1,261 +1,746 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/binkynz/pgsim/spec/schemas/cli-output.v1.schema.json",
-  "title": "pgsim CLI JSON / NDJSON Output v1",
-  "description": "Canonical schema_version=1 envelopes emitted by crates/pgsim-cli/src/output.rs.",
-  "oneOf": [
-    { "$ref": "#/$defs/commandEnvelope" },
-    { "$ref": "#/$defs/errorEnvelope" },
-    { "$ref": "#/$defs/serverEventEnvelope" }
+  "title": "CliOutputSchema",
+  "description": "Root schema union covering every CLI JSON envelope and streaming NDJSON event.",
+  "anyOf": [
+    {
+      "description": "`pgsim doctor` healthy envelope.",
+      "$ref": "#/$defs/DoctorHealthyEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim doctor` unhealthy envelope.",
+      "$ref": "#/$defs/DoctorUnhealthyEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim inspect` envelope (`data` is `.trace` v1 directly).",
+      "$ref": "#/$defs/InspectEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim diff` identical envelope.",
+      "$ref": "#/$defs/DiffIdenticalEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim diff` different envelope.",
+      "$ref": "#/$defs/DiffDifferentEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim sweep` all-passed envelope.",
+      "$ref": "#/$defs/SweepAllPassedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim sweep` baseline-failed envelope.",
+      "$ref": "#/$defs/SweepBaselineFailedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim sweep` failure-found envelope.",
+      "$ref": "#/$defs/SweepFailureFoundEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim shrink` reproduced envelope.",
+      "$ref": "#/$defs/ShrinkReproducedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim shrink` not-reproduced envelope.",
+      "$ref": "#/$defs/ShrinkNotReproducedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim explore` all-passed envelope.",
+      "$ref": "#/$defs/ExploreAllPassedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim explore` failure-found envelope.",
+      "$ref": "#/$defs/ExploreFailureFoundEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim fuzz` all-passed envelope.",
+      "$ref": "#/$defs/FuzzAllPassedEnvelopeSchema"
+    },
+    {
+      "description": "`pgsim fuzz` failure-found envelope.",
+      "$ref": "#/$defs/FuzzFailureFoundEnvelopeSchema"
+    },
+    {
+      "description": "Non-streaming fatal error envelope.",
+      "$ref": "#/$defs/ErrorEnvelopeJson"
+    },
+    {
+      "description": "Streaming NDJSON event emitted by `pgsim proxy` or `pgsim replay`.",
+      "$ref": "#/$defs/ServerEventEnvelopeJson"
+    }
   ],
   "$defs": {
-    "errorDetail": {
+    "CheckpointLabel": {
+      "description": "Non-empty label without ASCII control characters. Rust validation enforces a 128 UTF-8 byte maximum; JSON Schema Draft 2020-12 maxLength counts Unicode scalar values (code points), so 65-128-character multi-byte strings exceeding 128 UTF-8 bytes pass schema validation but fail deserialization.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "ChoiceDecision": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["code", "message"],
       "properties": {
-        "code": { "type": "string", "minLength": 1 },
-        "message": { "type": "string" }
-      }
-    },
-    "nextCommands": {
-      "type": "object",
+        "domain_len": {
+          "$ref": "#/$defs/ChoiceDomain"
+        },
+        "index": {
+          "$ref": "#/$defs/ChoiceIndex"
+        },
+        "value": {
+          "$ref": "#/$defs/ChoiceValue"
+        },
+        "worker": {
+          "$ref": "#/$defs/WorkerId"
+        }
+      },
       "additionalProperties": false,
-      "required": ["inspect", "replay", "shrink"],
-      "properties": {
-        "inspect": { "type": "string" },
-        "replay": { "type": "string" },
-        "shrink": { "type": "string" }
-      }
-    },
-    "isolationLevel": {
-      "type": "string",
-      "enum": ["read_uncommitted", "read_committed", "repeatable_read", "serializable"]
-    },
-    "siteKind": {
-      "type": "string",
-      "enum": ["executable_query", "commit_boundary", "autocommit_dml"]
-    },
-    "txControlSite": {
-      "type": "string",
-      "enum": ["regular", "tx_control"]
-    },
-    "faultKind": {
-      "type": "string",
-      "enum": [
-        "ambiguous_commit",
-        "serialization_failure",
-        "deadlock_detected",
-        "lock_not_available",
-        "statement_timeout",
-        "read_only_transaction",
-        "disconnect"
+      "required": [
+        "index",
+        "worker",
+        "domain_len",
+        "value"
       ]
     },
-    "scheduledFault": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["worker", "site_index", "kind"],
-      "properties": {
-        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-        "site_index": { "type": "integer", "minimum": 0 },
-        "kind": { "$ref": "#/$defs/faultKind" }
-      }
+    "ChoiceDomain": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 1
     },
-    "faultSite": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["worker", "index", "kind"],
-      "properties": {
-        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-        "index": { "type": "integer", "minimum": 0 },
-        "kind": { "$ref": "#/$defs/siteKind" },
-        "sql_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-        "isolation": { "$ref": "#/$defs/isolationLevel" },
-        "tx_control": { "$ref": "#/$defs/txControlSite" }
-      }
+    "ChoiceIndex": {
+      "description": "Zero-based sequential index of a nondeterministic choice decision within a run.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
     },
-    "triggeredFault": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["worker", "site_index", "kind"],
-      "properties": {
-        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-        "site_index": { "type": "integer", "minimum": 0 },
-        "kind": { "$ref": "#/$defs/faultKind" },
-        "site_kind": { "$ref": "#/$defs/siteKind" },
-        "sql_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-        "isolation": { "$ref": "#/$defs/isolationLevel" }
-      }
+    "ChoiceValue": {
+      "description": "Value drawn from a choice domain or queued as a forced prefix entry for [`ChoiceTape`].\n\nValidation against a specific [`ChoiceDomain`] (`0 <= value < domain.len()`) is enforced by\n[`ChoiceValue::new`], [`ChoiceDraw::new`], and [`ChoiceDecision::new`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
     },
-    "choiceDecision": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["index", "worker", "domain", "value"],
-      "properties": {
-        "index": { "type": "integer", "minimum": 0 },
-        "worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-        "domain": { "type": "integer", "minimum": 1 },
-        "value": { "type": "integer", "minimum": 0 }
-      }
+    "CommandBucket": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "begin"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "commit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rollback"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "savepoint"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "release"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "insert"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "update"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "delete"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "merge"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "select"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "copy"
+            },
+            "rows": {
+              "$ref": "#/$defs/RowCountBucket"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "other"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
     },
-    "waitCycle": {
+    "DiffDifferentEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "diff"
+        },
+        "data": {
+          "$ref": "#/$defs/DiffOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "different"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "DiffIdenticalEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "diff"
+        },
+        "data": {
+          "$ref": "#/$defs/DiffOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "identical"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "DiffOutputJson": {
+      "description": "Nested `\"data\"` payload for `pgsim diff`.",
+      "type": "object",
+      "properties": {
+        "diff": {
+          "description": "Full structured trace diff matching [`trace::TraceDiff`].",
+          "$ref": "#/$defs/TraceDiff"
+        }
+      },
+      "required": [
+        "diff"
+      ]
+    },
+    "DistinctPair_Array_of_ScheduledFault": {
       "type": "array",
-      "minItems": 1,
-      "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-    },
-    "eventDivergence": {
-      "oneOf": [
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["modified"],
-          "properties": {
-            "modified": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["index", "left", "right"],
-              "properties": {
-                "index": { "type": "integer", "minimum": 0 },
-                "left": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" },
-                "right": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
-              }
-            }
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["left_extra"],
-          "properties": {
-            "left_extra": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["index", "event"],
-              "properties": {
-                "index": { "type": "integer", "minimum": 0 },
-                "event": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["right_extra"],
-          "properties": {
-            "right_extra": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["index", "event"],
-              "properties": {
-                "index": { "type": "integer", "minimum": 0 },
-                "event": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
-              }
-            }
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
           }
         }
       ]
     },
-    "traceDiff": {
-      "oneOf": [
+    "DistinctPair_Array_of_WorkerId": {
+      "type": "array",
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["identical"],
-          "properties": {
-            "identical": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["event_count"],
-              "properties": {
-                "event_count": { "type": "integer", "minimum": 0 }
-              }
-            }
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["different"],
-          "properties": {
-            "different": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "seed_diff",
-                "mode_diff",
-                "workers_diff",
-                "faults_diff",
-                "left_event_count",
-                "right_event_count",
-                "first_event_divergence"
-              ],
-              "properties": {
-                "seed_diff": {
-                  "oneOf": [
-                    { "type": "null" },
-                    {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 2,
-                      "items": { "type": "integer", "minimum": 0 }
-                    }
-                  ]
-                },
-                "mode_diff": {
-                  "oneOf": [
-                    { "type": "null" },
-                    {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 2,
-                      "items": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" }
-                    }
-                  ]
-                },
-                "workers_diff": {
-                  "oneOf": [
-                    { "type": "null" },
-                    {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 2,
-                      "items": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-                      }
-                    }
-                  ]
-                },
-                "faults_diff": {
-                  "oneOf": [
-                    { "type": "null" },
-                    {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 2,
-                      "items": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } }
-                    }
-                  ]
-                },
-                "left_event_count": { "type": "integer", "minimum": 0 },
-                "right_event_count": { "type": "integer", "minimum": 0 },
-                "first_event_divergence": {
-                  "oneOf": [
-                    { "type": "null" },
-                    { "$ref": "#/$defs/eventDivergence" }
-                  ]
-                }
-              }
-            }
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
           }
         }
       ]
     },
-    "evolutionInput": {
+    "DistinctPair_ExplorationMode": {
+      "type": "array",
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/ExplorationMode"
+        },
+        {
+          "$ref": "#/$defs/ExplorationMode"
+        }
+      ]
+    },
+    "DistinctPair_Seed": {
+      "type": "array",
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/Seed"
+        },
+        {
+          "$ref": "#/$defs/Seed"
+        }
+      ]
+    },
+    "DoctorCheckJson": {
+      "description": "JSON representation of a single `doctor` preflight check.",
       "type": "object",
-      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "description": "Human-readable check diagnostic detail.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Short identifier of the preflight check.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Canonical lowercase status (`pass`, `warn`, `fail`, or `unknown`).",
+          "$ref": "#/$defs/DoctorStatusLabel"
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "detail"
+      ]
+    },
+    "DoctorHealthyEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "doctor"
+        },
+        "data": {
+          "$ref": "#/$defs/DoctorOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "healthy"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "DoctorOutputJson": {
+      "description": "Nested `\"data\"` payload for `pgsim doctor`.\n\nThe outer envelope `\"outcome\"` (`\"healthy\"` or `\"unhealthy\"`) is the single source of truth.",
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "Individual preflight check results.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DoctorCheckJson"
+          }
+        },
+        "detected_isolation": {
+          "description": "Server default transaction isolation level detected by `doctor`.",
+          "$ref": "#/$defs/IsolationLevel"
+        }
+      },
+      "required": [
+        "detected_isolation",
+        "checks"
+      ]
+    },
+    "DoctorStatusLabel": {
+      "description": "Canonical status label for a [`pg_control::DoctorStatus`] value.",
+      "oneOf": [
+        {
+          "description": "Preflight check passed.",
+          "type": "string",
+          "const": "pass"
+        },
+        {
+          "description": "Preflight check emitted a warning.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Preflight check failed.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Unrecognized future status variant.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "DoctorUnhealthyEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "doctor"
+        },
+        "data": {
+          "$ref": "#/$defs/DoctorOutputJson"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "unhealthy"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "ErrorDetailJson": {
+      "description": "Structured error body emitted inside fatal CLI error envelopes and NDJSON `error` events.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Stable `snake_case` error code.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable error message.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "ErrorEnvelopeJson": {
+      "description": "Fatal error envelope emitted on stdout when a non-streaming command returns `Err(CliError)`.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Subcommand name that failed.",
+          "type": "string"
+        },
+        "error": {
+          "description": "Structured error details.",
+          "$ref": "#/$defs/ErrorDetailJson"
+        },
+        "outcome": {
+          "description": "Always `\"error\"`.",
+          "type": "string",
+          "const": "error"
+        },
+        "schema_version": {
+          "description": "Envelope schema version (always [`CLI_SCHEMA_VERSION`]).",
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "error"
+      ]
+    },
+    "EventDivergence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "index": {
+              "$ref": "#/$defs/EventIndex"
+            },
+            "kind": {
+              "type": "string",
+              "const": "modified"
+            },
+            "left": {
+              "$ref": "#/$defs/TraceEvent"
+            },
+            "right": {
+              "$ref": "#/$defs/TraceEvent"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "index",
+            "left",
+            "right"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/TraceEvent"
+            },
+            "index": {
+              "$ref": "#/$defs/EventIndex"
+            },
+            "kind": {
+              "type": "string",
+              "const": "left_extra"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "index",
+            "event"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/TraceEvent"
+            },
+            "index": {
+              "$ref": "#/$defs/EventIndex"
+            },
+            "kind": {
+              "type": "string",
+              "const": "right_extra"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "index",
+            "event"
+          ]
+        }
+      ]
+    },
+    "EventIndex": {
+      "description": "Zero-based index of an event position inside a [`trace::Trace`] event stream.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "EvolutionInput": {
+      "description": "Complete mutable input defining one coverage-guided simulation run.",
+      "type": "object",
+      "properties": {
+        "choice_prefix": {
+          "description": "Forced `any()` choice prefix replayed by [`choice::ChoiceTape`].",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceValue"
+          }
+        },
+        "faults": {
+          "description": "Scheduled faults injected at observed worker sites.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "max_preemptions": {
+          "description": "Number of PCT priority-change points sampled for this run.",
+          "$ref": "#/$defs/PreemptionBound"
+        },
+        "preemption_overrides": {
+          "description": "Optional per-step worker overrides applied ahead of PCT when the target is runnable.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkerId"
+          },
+          "propertyNames": {
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        },
+        "seed": {
+          "description": "Deterministic seed driving PCT priorities and change points.",
+          "$ref": "#/$defs/Seed"
+        },
+        "yield_budget": {
+          "description": "Consecutive-step yield budget preventing spin-poller starvation.",
+          "$ref": "#/$defs/YieldBudget"
+        }
+      },
       "required": [
         "seed",
         "max_preemptions",
@@ -263,254 +748,881 @@
         "faults",
         "choice_prefix",
         "preemption_overrides"
-      ],
-      "properties": {
-        "seed": { "type": "integer", "minimum": 0 },
-        "max_preemptions": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-        "yield_budget": { "type": "integer", "minimum": 1 },
-        "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-        "choice_prefix": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-        "preemption_overrides": {
-          "type": "object",
-          "propertyNames": { "pattern": "^(0|[1-9][0-9]*)$" },
-          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-        }
-      }
+      ]
     },
-    "commandEnvelope": {
-      "type": "object",
-      "unevaluatedProperties": false,
-      "required": ["schema_version", "command", "outcome", "duration_ms"],
-      "properties": {
-        "schema_version": { "const": 1 },
-        "command": {
+    "ExplorationMode": {
+      "description": "Exploration strategy driving schedule and fault selection.",
+      "oneOf": [
+        {
+          "description": "Run once cleanly, then inject each fault at every observed commit/DML site.",
           "type": "string",
-          "enum": ["doctor", "inspect", "diff", "sweep", "shrink", "explore", "fuzz"]
-        },
-        "outcome": { "type": "string", "minLength": 1 },
-        "duration_ms": { "type": "integer", "minimum": 0 },
-        "harness_stdout_tail": { "type": "string" },
-        "harness_stderr_tail": { "type": "string" },
-        "harness_exit_code": { "type": "integer" },
-        "next_commands": { "$ref": "#/$defs/nextCommands" }
-      },
-      "allOf": [
-        {
-          "if": { "properties": { "command": { "const": "doctor" } } },
-          "then": {
-            "required": ["healthy", "detected_isolation", "checks"],
-            "properties": {
-              "healthy": { "type": "boolean" },
-              "detected_isolation": { "$ref": "#/$defs/isolationLevel" },
-              "checks": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["name", "status", "detail"],
-                  "properties": {
-                    "name": { "type": "string" },
-                    "status": { "type": "string", "enum": ["pass", "warn", "fail", "unknown"] },
-                    "detail": { "type": "string" }
-                  }
-                }
-              }
-            }
-          }
+          "const": "exhaustive_faults"
         },
         {
-          "if": { "properties": { "command": { "const": "inspect" } } },
-          "then": {
-            "required": ["format_version", "seed", "mode", "workers", "faults", "events"],
-            "properties": {
-              "format_version": { "const": 1 },
-              "seed": { "type": "integer", "minimum": 0 },
-              "mode": { "$ref": "./trace.v1.schema.json#/$defs/explorationMode" },
-              "workers": {
-                "type": "array",
-                "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-              },
-              "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-              "events": {
-                "type": "array",
-                "items": { "$ref": "./trace.v1.schema.json#/$defs/traceEvent" }
-              }
-            }
-          }
+          "description": "Enumerate bounded choice trees and preemptions with lock-driven DPOR pruning.",
+          "type": "string",
+          "const": "bounded_exhaustive"
         },
         {
-          "if": { "properties": { "command": { "const": "diff" } } },
-          "then": {
-            "required": ["diff"],
-            "properties": {
-              "diff": { "$ref": "#/$defs/traceDiff" }
-            }
-          }
+          "description": "Probabilistic Concurrency Testing with a per-worker consecutive-step yield budget.",
+          "type": "string",
+          "const": "pct"
         },
         {
-          "if": { "properties": { "command": { "const": "sweep" } } },
-          "then": {
-            "required": [
-              "status",
-              "faults_tested",
-              "observed_site_count",
-              "faults_fired",
-              "deadlocks",
-              "coverage_features"
-            ],
-            "properties": {
-              "status": {
-                "type": "string",
-                "enum": ["all_passed", "baseline_failed", "failure_found"]
-              },
-              "faults_tested": { "type": "integer", "minimum": 0 },
-              "reason": { "type": "string" },
-              "fault": { "$ref": "#/$defs/scheduledFault" },
-              "triggered_fault": { "$ref": "#/$defs/triggeredFault" },
-              "trace_out": { "type": "string" },
-              "observed_site_count": { "type": "integer", "minimum": 0 },
-              "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
-              "coverage_features": { "type": "integer", "minimum": 0 }
-            }
-          }
+          "description": "Evolutionary search guided by wire- and trace-level coverage novelty.",
+          "type": "string",
+          "const": "coverage_guided"
         },
         {
-          "if": { "properties": { "command": { "const": "shrink" } } },
-          "then": {
-            "required": [
-              "reproduced",
-              "initial_size",
-              "final_size",
-              "evaluations",
-              "workers",
-              "faults",
-              "preemptions",
-              "choices"
-            ],
-            "properties": {
-              "reproduced": { "type": "boolean" },
-              "initial_size": { "type": "integer", "minimum": 0 },
-              "final_size": { "type": "integer", "minimum": 0 },
-              "evaluations": { "type": "integer", "minimum": 0 },
-              "workers": {
-                "type": "array",
-                "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-              },
-              "faults": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-              "preemptions": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["step", "next_worker"],
-                  "properties": {
-                    "step": { "type": "integer", "minimum": 0 },
-                    "next_worker": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
-                  }
-                }
-              },
-              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
-              "trace_out": { "type": "string" }
-            }
-          }
-        },
-        {
-          "if": { "properties": { "command": { "const": "explore" } } },
-          "then": {
-            "required": [
-              "status",
-              "runs_executed",
-              "choices",
-              "observed_site_count",
-              "deadlocks",
-              "coverage_features"
-            ],
-            "properties": {
-              "status": { "type": "string", "enum": ["all_passed", "failure_found"] },
-              "runs_executed": { "type": "integer", "minimum": 0 },
-              "pruned_branches": { "type": "integer", "minimum": 0 },
-              "diverged_branches": { "type": "integer", "minimum": 0 },
-              "run_index": { "type": "integer", "minimum": 0 },
-              "reason": { "type": "string" },
-              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
-              "trace_out": { "type": "string" },
-              "observed_site_count": { "type": "integer", "minimum": 0 },
-              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
-              "coverage_features": { "type": "integer", "minimum": 0 }
-            }
-          }
-        },
-        {
-          "if": { "properties": { "command": { "const": "fuzz" } } },
-          "then": {
-            "required": [
-              "status",
-              "runs_executed",
-              "runs_attempted",
-              "total_features",
-              "observed_site_count",
-              "faults_fired",
-              "deadlocks",
-              "choices"
-            ],
-            "properties": {
-              "status": { "type": "string", "enum": ["all_passed", "failure_found"] },
-              "runs_executed": { "type": "integer", "minimum": 0 },
-              "runs_attempted": { "type": "integer", "minimum": 0 },
-              "corpus_size": { "type": "integer", "minimum": 0 },
-              "total_features": { "type": "integer", "minimum": 0 },
-              "run_index": { "type": "integer", "minimum": 0 },
-              "reason": { "type": "string" },
-              "input": { "$ref": "#/$defs/evolutionInput" },
-              "trace_out": { "type": "string" },
-              "observed_site_count": { "type": "integer", "minimum": 0 },
-              "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-              "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
-              "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } }
-            }
-          }
+          "description": "Replay an explicit breakpoint schedule or committed `.trace` file.",
+          "type": "string",
+          "const": "scripted"
         }
       ]
     },
-    "errorEnvelope": {
+    "ExploreAllPassedData": {
+      "description": "Nested `\"data\"` payload for `pgsim explore` when outcome is `\"all_passed\"`.",
       "type": "object",
-      "additionalProperties": false,
-      "required": ["schema_version", "command", "outcome", "error"],
       "properties": {
-        "schema_version": { "const": 1 },
-        "command": { "type": "string", "minLength": 1 },
-        "outcome": { "const": "error" },
-        "error": { "$ref": "#/$defs/errorDetail" }
-      }
+        "choices": {
+          "description": "Choice decisions recorded (empty on `all_passed`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected (0 on `all_passed`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected (empty on `all_passed`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "diverged_branches": {
+          "description": "Number of branches skipped after `ScheduleDiverged`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed (0 on `all_passed`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "pruned_branches": {
+          "description": "Number of branches pruned by DPOR sleep sets.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_executed": {
+          "description": "Number of executions attempted across choice tapes and DPOR schedules.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runs_executed",
+        "pruned_branches",
+        "diverged_branches",
+        "choices",
+        "observed_site_count",
+        "deadlocks",
+        "coverage_features"
+      ]
     },
-    "serverEventEnvelope": {
+    "ExploreAllPassedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "explore"
+        },
+        "data": {
+          "$ref": "#/$defs/ExploreAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "ExploreFailureFoundData": {
+      "description": "Nested `\"data\"` payload for `pgsim explore` when outcome is `\"failure_found\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Choice decisions recorded during the failing execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during the failing execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during the failing execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during the failing execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Invariant failure message reported for the failing execution.",
+          "type": "string"
+        },
+        "run_index": {
+          "description": "Zero-based index of the failing execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_executed": {
+          "description": "Number of executions attempted up to and including this failure.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "shrunk": {
+          "description": "Optional auto-shrink summary attached when `--auto-shrink` ran.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShrunkSummaryJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "runs_executed",
+        "run_index",
+        "reason",
+        "choices",
+        "observed_site_count",
+        "deadlocks",
+        "coverage_features"
+      ]
+    },
+    "ExploreFailureFoundEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "explore"
+        },
+        "data": {
+          "$ref": "#/$defs/ExploreFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "FaultKind": {
+      "description": "Fault classes injectable at PostgreSQL wire boundaries.",
       "oneOf": [
         {
+          "description": "Forward `COMMIT` or autocommit DML, observe `CommandComplete`, then RST the client socket.",
+          "type": "string",
+          "const": "ambiguous_commit"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `40001` via [`RAISE_SERIALIZATION_FAILURE_SQL`].",
+          "type": "string",
+          "const": "serialization_failure"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `40P01` via [`RAISE_DEADLOCK_DETECTED_SQL`].",
+          "type": "string",
+          "const": "deadlock_detected"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `55P03` via [`RAISE_LOCK_NOT_AVAILABLE_SQL`].",
+          "type": "string",
+          "const": "lock_not_available"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `57014` via [`RAISE_STATEMENT_TIMEOUT_SQL`].",
+          "type": "string",
+          "const": "statement_timeout"
+        },
+        {
+          "description": "Inject server-side SQLSTATE `25006` via [`RAISE_READ_ONLY_TRANSACTION_SQL`].",
+          "type": "string",
+          "const": "read_only_transaction"
+        },
+        {
+          "description": "Drop client and backend connections cleanly with synchronous backend teardown.",
+          "type": "string",
+          "const": "disconnect"
+        }
+      ]
+    },
+    "FaultSite": {
+      "description": "An observed candidate fault-injection site recorded during a baseline run.",
+      "type": "object",
+      "properties": {
+        "isolation": {
+          "description": "Optional observed transaction or session isolation level active at this site.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IsolationLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "description": "Wire boundary kind observed at this site.",
+          "$ref": "#/$defs/SiteKind"
+        },
+        "site_index": {
+          "description": "Zero-based per-worker site index.",
+          "$ref": "#/$defs/SiteIndex"
+        },
+        "sql_fingerprint": {
+          "description": "Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this site.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlFingerprint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tx_control": {
+          "description": "Whether this site consists purely of transaction-control SQL directives.",
+          "$ref": "#/$defs/TxControlSite",
+          "default": "regular"
+        },
+        "worker": {
+          "description": "Worker that traversed this site.",
+          "$ref": "#/$defs/WorkerId"
+        }
+      },
+      "required": [
+        "worker",
+        "site_index",
+        "kind"
+      ]
+    },
+    "FuzzAllPassedData": {
+      "description": "Nested `\"data\"` payload for `pgsim fuzz` when outcome is `\"all_passed\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Choice decisions recorded (empty on `all_passed`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "corpus_size": {
+          "description": "Number of interesting inputs retained in the corpus.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "coverage_features": {
+          "description": "Total distinct coverage features discovered across all runs.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected (empty on `all_passed`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired (empty on `all_passed`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed (0 on `all_passed`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_attempted": {
+          "description": "Total harness executions started, including skipped `ChoiceDiverged` mutants.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_executed": {
+          "description": "Number of completed (non-diverged) iterations.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runs_executed",
+        "runs_attempted",
+        "corpus_size",
+        "coverage_features",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "choices"
+      ]
+    },
+    "FuzzAllPassedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "fuzz"
+        },
+        "data": {
+          "$ref": "#/$defs/FuzzAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "FuzzFailureFoundData": {
+      "description": "Nested `\"data\"` payload for `pgsim fuzz` when outcome is `\"failure_found\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Choice decisions recorded during the failing execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
+          }
+        },
+        "coverage_features": {
+          "description": "Total distinct coverage features discovered across all runs.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during the failing execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during the failing execution.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "description": "Genome that triggered the failure.",
+          "$ref": "#/$defs/EvolutionInput"
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during the failing execution.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Invariant failure message reported for the failing iteration.",
+          "type": "string"
+        },
+        "run_index": {
+          "description": "Zero-based index of the failing iteration.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_attempted": {
+          "description": "Total harness executions started, including skipped `ChoiceDiverged` mutants.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "runs_executed": {
+          "description": "Number of completed (non-diverged) iterations up to and including this failure.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "shrunk": {
+          "description": "Optional auto-shrink summary attached when `--auto-shrink` ran.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShrunkSummaryJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "runs_executed",
+        "runs_attempted",
+        "coverage_features",
+        "run_index",
+        "reason",
+        "input",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "choices"
+      ]
+    },
+    "FuzzFailureFoundEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "fuzz"
+        },
+        "data": {
+          "$ref": "#/$defs/FuzzFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "InspectEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "inspect"
+        },
+        "data": {
+          "$ref": "#/$defs/Trace"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "ok"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "IsolationLevel": {
+      "description": "PostgreSQL transaction isolation level controlling realistic fault gating.",
+      "oneOf": [
+        {
+          "description": "`READ UNCOMMITTED` (treated by PostgreSQL as `READ COMMITTED`).",
+          "type": "string",
+          "const": "read_uncommitted"
+        },
+        {
+          "description": "`READ COMMITTED` (PostgreSQL default).",
+          "type": "string",
+          "const": "read_committed"
+        },
+        {
+          "description": "`REPEATABLE READ`.",
+          "type": "string",
+          "const": "repeatable_read"
+        },
+        {
+          "description": "`SERIALIZABLE`.",
+          "type": "string",
+          "const": "serializable"
+        }
+      ]
+    },
+    "NextCommandsJson": {
+      "description": "Suggested follow-up commands emitted in failure JSON envelopes.",
+      "type": "object",
+      "properties": {
+        "inspect": {
+          "description": "Command to inspect the saved `.trace` v1 file.",
+          "type": "string"
+        },
+        "replay": {
+          "description": "Command to replay the saved `.trace` v1 file.",
+          "type": "string"
+        },
+        "shrink": {
+          "description": "Command to minimize the saved `.trace` v1 file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "inspect",
+        "replay",
+        "shrink"
+      ]
+    },
+    "PreemptionBound": {
+      "description": "Number of priority-change points (preemptions) sampled by PCT.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "PreemptionPoint": {
+      "description": "Recorded scheduling preemption point in a failing scenario.",
+      "type": "object",
+      "properties": {
+        "next_worker": {
+          "description": "Worker dispatched next as a result of the preemption.",
+          "$ref": "#/$defs/WorkerId"
+        },
+        "step": {
+          "description": "Decision step index where the preemption occurred.",
+          "$ref": "#/$defs/StepIndex"
+        }
+      },
+      "required": [
+        "step",
+        "next_worker"
+      ]
+    },
+    "RowCountBucket": {
+      "description": "Coarse row-count bucket distinguishing empty, singleton, and multi-row command results.",
+      "oneOf": [
+        {
+          "description": "Zero rows reported (`0`).",
+          "type": "string",
+          "const": "zero"
+        },
+        {
+          "description": "Exactly one row reported (`1`).",
+          "type": "string",
+          "const": "one"
+        },
+        {
+          "description": "Two or more rows reported (`>= 2`).",
+          "type": "string",
+          "const": "many"
+        }
+      ]
+    },
+    "ScheduledFault": {
+      "description": "A fault scheduled for at-most-once injection at a specific worker site.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Fault class to inject.",
+          "$ref": "#/$defs/FaultKind"
+        },
+        "site_index": {
+          "description": "Target per-worker site index.",
+          "$ref": "#/$defs/SiteIndex"
+        },
+        "worker": {
+          "description": "Target worker identifier.",
+          "$ref": "#/$defs/WorkerId"
+        }
+      },
+      "required": [
+        "worker",
+        "site_index",
+        "kind"
+      ]
+    },
+    "Seed": {
+      "description": "Explicit 64-bit seed controlling deterministic simulation choices.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ServerEventEnvelopeJson": {
+      "description": "NDJSON lifecycle event wrapper emitted by `pgsim proxy` and `pgsim replay`.",
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "description": "Envelope schema version (always [`CLI_SCHEMA_VERSION`]).",
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "oneOf": [
+        {
+          "description": "Listeners are bound and ready to accept worker and Control RPC connections.",
           "type": "object",
-          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "ready"
+            },
+            "pgsim_version": {
+              "description": "`pgsim` CLI/proxy version string.",
+              "type": "string"
+            },
+            "protocol_version": {
+              "description": "Control RPC protocol version supported by this proxy.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "proxy_listen": {
+              "description": "Bound local TCP address of the PostgreSQL proxy listener.",
+              "type": "string"
+            },
+            "rpc_listen": {
+              "description": "Bound local TCP address of the NDJSON Control RPC listener.",
+              "type": "string"
+            }
+          },
           "required": [
-            "schema_version",
             "event",
             "protocol_version",
             "pgsim_version",
             "proxy_listen",
             "rpc_listen"
-          ],
-          "properties": {
-            "schema_version": { "const": 1 },
-            "event": { "const": "ready" },
-            "protocol_version": { "type": "integer", "minimum": 0 },
-            "pgsim_version": { "type": "string" },
-            "proxy_listen": { "type": "string" },
-            "rpc_listen": { "type": "string" }
-          }
+          ]
         },
         {
+          "description": "Server shutdown completed with the recorded trace and run summary.",
           "type": "object",
-          "additionalProperties": false,
+          "properties": {
+            "choices": {
+              "description": "Deterministic `any()` choice decisions recorded during execution.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChoiceDecision"
+              }
+            },
+            "coverage_features": {
+              "description": "Number of distinct coverage features collected during execution.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "deadlocks": {
+              "description": "Wait-for deadlock cycles detected among managed workers.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WaitCycle"
+              }
+            },
+            "duration_ms": {
+              "description": "Total server runtime duration in milliseconds.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "event": {
+              "type": "string",
+              "const": "completed"
+            },
+            "faults_fired": {
+              "description": "Scheduled faults that fired during execution.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ScheduledFault"
+              }
+            },
+            "observed_sites": {
+              "description": "Candidate fault sites observed during execution.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FaultSite"
+              }
+            },
+            "trace": {
+              "description": "Validated redacted simulation trace.",
+              "$ref": "#/$defs/Trace"
+            }
+          },
           "required": [
-            "schema_version",
             "event",
             "trace",
             "observed_sites",
@@ -519,30 +1631,1185 @@
             "choices",
             "coverage_features",
             "duration_ms"
-          ],
+          ]
+        },
+        {
+          "description": "Server failed with a fatal error.",
+          "type": "object",
           "properties": {
-            "schema_version": { "const": 1 },
-            "event": { "const": "completed" },
-            "trace": { "$ref": "./trace.v1.schema.json" },
-            "observed_sites": { "type": "array", "items": { "$ref": "#/$defs/faultSite" } },
-            "faults_fired": { "type": "array", "items": { "$ref": "#/$defs/scheduledFault" } },
-            "deadlocks": { "type": "array", "items": { "$ref": "#/$defs/waitCycle" } },
-            "choices": { "type": "array", "items": { "$ref": "#/$defs/choiceDecision" } },
-            "coverage_features": { "type": "integer", "minimum": 0 },
-            "duration_ms": { "type": "integer", "minimum": 0 }
+            "error": {
+              "description": "Structured error detail.",
+              "$ref": "#/$defs/ErrorDetailJson"
+            },
+            "event": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "event",
+            "error"
+          ]
+        }
+      ],
+      "required": [
+        "schema_version"
+      ]
+    },
+    "ShrinkNotReproducedData": {
+      "description": "Nested `\"data\"` payload for `pgsim shrink` when outcome is `\"not_reproduced\"`.",
+      "type": "object",
+      "properties": {
+        "evaluations": {
+          "description": "Total number of harness evaluations executed during shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "initial_size": {
+          "description": "Size of the initial candidate before shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "initial_size",
+        "evaluations"
+      ]
+    },
+    "ShrinkNotReproducedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "shrink"
+        },
+        "data": {
+          "$ref": "#/$defs/ShrinkNotReproducedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "not_reproduced"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "ShrinkReproducedData": {
+      "description": "Nested `\"data\"` payload for `pgsim shrink` when outcome is `\"reproduced\"`.",
+      "type": "object",
+      "properties": {
+        "choices": {
+          "description": "Choice decisions retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDecision"
           }
+        },
+        "evaluations": {
+          "description": "Total number of harness evaluations executed during shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "faults": {
+          "description": "Scheduled faults retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "final_size": {
+          "description": "Size of the minimized candidate after shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "initial_size": {
+          "description": "Size of the initial candidate before shrinking.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preemptions": {
+          "description": "Preemption points retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PreemptionPoint"
+          }
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted minimal `.trace` v1 file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workers": {
+          "description": "Active worker IDs retained in the minimal reproducing scenario.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
+          }
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "initial_size",
+        "final_size",
+        "evaluations",
+        "workers",
+        "faults",
+        "preemptions",
+        "choices"
+      ]
+    },
+    "ShrinkReproducedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "shrink"
+        },
+        "data": {
+          "$ref": "#/$defs/ShrinkReproducedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "reproduced"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "ShrunkSummaryJson": {
+      "description": "Minimized failure summary attached when `--auto-shrink` runs on a failing command result.",
+      "oneOf": [
+        {
+          "description": "The failing trace reproduced and delta debugging completed.",
+          "type": "object",
+          "properties": {
+            "choices": {
+              "description": "Choice decisions retained in the minimal reproducing scenario.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChoiceDecision"
+              }
+            },
+            "evaluations": {
+              "description": "Total number of harness evaluations executed during shrinking.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "faults": {
+              "description": "Scheduled faults retained in the minimal reproducing scenario.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ScheduledFault"
+              }
+            },
+            "final_size": {
+              "description": "Size of the minimized candidate after shrinking.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "initial_size": {
+              "description": "Size of the initial candidate before shrinking.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "outcome": {
+              "type": "string",
+              "const": "reproduced"
+            },
+            "preemptions": {
+              "description": "Preemption points retained in the minimal reproducing scenario.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PreemptionPoint"
+              }
+            },
+            "workers": {
+              "description": "Active worker IDs retained in the minimal reproducing scenario.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorkerId"
+              }
+            }
+          },
+          "required": [
+            "outcome",
+            "initial_size",
+            "final_size",
+            "evaluations",
+            "workers",
+            "faults",
+            "preemptions",
+            "choices"
+          ]
+        },
+        {
+          "description": "The failing trace did not reproduce during auto-shrinking.",
+          "type": "object",
+          "properties": {
+            "evaluations": {
+              "description": "Total number of harness evaluations executed during shrinking.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "initial_size": {
+              "description": "Size of the initial candidate before shrinking.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "outcome": {
+              "type": "string",
+              "const": "not_reproduced"
+            }
+          },
+          "required": [
+            "outcome",
+            "initial_size",
+            "evaluations"
+          ]
+        }
+      ]
+    },
+    "SiteIndex": {
+      "description": "Zero-based per-worker index of an observed fault-injection site.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "SiteKind": {
+      "description": "Wire boundary classification of an observed fault-injection site.",
+      "oneOf": [
+        {
+          "description": "An executable frontend query (`Query` or `Execute`) eligible for SQLSTATE injection.",
+          "type": "string",
+          "const": "executable_query"
+        },
+        {
+          "description": "A backend `CommandComplete` tag ending a transaction (`COMMIT`, `PREPARE TRANSACTION`, etc.).",
+          "type": "string",
+          "const": "commit_boundary"
+        },
+        {
+          "description": "A backend write-capable DML/COPY `CommandComplete` tag returning directly to `Idle`.",
+          "type": "string",
+          "const": "autocommit_dml"
+        }
+      ]
+    },
+    "SqlFingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "SqlState": {
+      "type": "string",
+      "maxLength": 5,
+      "minLength": 5,
+      "pattern": "^[0-9A-Z]{5}$"
+    },
+    "StepIndex": {
+      "description": "Zero-based index of a scheduled decision step within a simulation run.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "StepMetadata": {
+      "description": "Redacted per-step protocol metadata optionally attached to [`crate::trace::TraceEvent::Step`].\n\nContains only coarse command buckets, transaction status, SQLSTATE codes, hashed SQL\nfingerprints, and blocking worker IDs — never raw SQL text or parameter values.",
+      "type": "object",
+      "properties": {
+        "blocked_by": {
+          "description": "Workers currently blocking this worker when the step completed.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
+          }
+        },
+        "commands": {
+          "description": "Coarse `CommandComplete` buckets observed during this step.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommandBucket"
+          }
+        },
+        "sql_fingerprint": {
+          "description": "Optional redacted 64-bit FNV-1a SQL fingerprint attributed to this step.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlFingerprint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sqlstate": {
+          "description": "Validated SQLSTATE error observed during this step, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tx_status": {
+          "description": "Backend transaction status reported on `ReadyForQuery` at step completion.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransactionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SweepAllPassedData": {
+      "description": "Nested `\"data\"` payload for `pgsim sweep` when outcome is `\"all_passed\"`.",
+      "type": "object",
+      "properties": {
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during the baseline run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during the baseline run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during the baseline run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "faults_tested": {
+          "description": "Number of single-fault runs executed after the baseline.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during the baseline run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "faults_tested",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "coverage_features"
+      ]
+    },
+    "SweepAllPassedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepAllPassedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "all_passed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "SweepBaselineFailedData": {
+      "description": "Nested `\"data\"` payload for `pgsim sweep` when outcome is `\"baseline_failed\"`.",
+      "type": "object",
+      "properties": {
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during the baseline run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during the baseline run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during the baseline run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "faults_tested": {
+          "description": "Number of single-fault runs executed after the baseline (always `0`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during the baseline run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Invariant failure message reported for the baseline run.",
+          "type": "string"
+        },
+        "shrunk": {
+          "description": "Optional auto-shrink summary attached when `--auto-shrink` ran.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShrunkSummaryJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "faults_tested",
+        "reason",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "coverage_features"
+      ]
+    },
+    "SweepBaselineFailedEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepBaselineFailedData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "baseline_failed"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "SweepFailureFoundData": {
+      "description": "Nested `\"data\"` payload for `pgsim sweep` when outcome is `\"failure_found\"`.",
+      "type": "object",
+      "properties": {
+        "coverage_features": {
+          "description": "Number of distinct coverage features collected during the failing run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "deadlocks": {
+          "description": "Wait-for deadlock cycles detected during the failing run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          }
+        },
+        "fault": {
+          "description": "Single fault that triggered failure.",
+          "$ref": "#/$defs/ScheduledFault"
+        },
+        "faults_fired": {
+          "description": "Scheduled faults that fired during the failing run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "faults_tested": {
+          "description": "Number of single-fault runs executed up to and including this failure.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "harness_exit_code": {
+          "description": "Exit code reported by the harness child process (when exited normally).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "harness_stderr_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stderr.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness_stdout_tail": {
+          "description": "Trailing UTF-8 output captured from the harness child's stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_commands": {
+          "description": "Optional suggested follow-up commands for `trace_out`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NextCommandsJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_site_count": {
+          "description": "Count of candidate fault sites observed during the failing run.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Invariant failure message reported for the failing run.",
+          "type": "string"
+        },
+        "shrunk": {
+          "description": "Optional auto-shrink summary attached when `--auto-shrink` ran.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShrunkSummaryJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trace_out": {
+          "description": "Optional path to the persisted failing (or auto-shrunk) `.trace` v1 file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "triggered_fault": {
+          "description": "Enriched details for the triggered fault site, when available.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TriggeredFaultJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "dependentRequired": {
+        "next_commands": [
+          "trace_out"
+        ]
+      },
+      "required": [
+        "faults_tested",
+        "reason",
+        "fault",
+        "observed_site_count",
+        "faults_fired",
+        "deadlocks",
+        "coverage_features"
+      ]
+    },
+    "SweepFailureFoundEnvelopeSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "const": "sweep"
+        },
+        "data": {
+          "$ref": "#/$defs/SweepFailureFoundData"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "const": "failure_found"
+        },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "outcome",
+        "duration_ms",
+        "data"
+      ]
+    },
+    "Trace": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TraceEvent"
+          }
+        },
+        "faults": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduledFault"
+          }
+        },
+        "format_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "mode": {
+          "$ref": "#/$defs/ExplorationMode"
+        },
+        "seed": {
+          "$ref": "#/$defs/Seed"
+        },
+        "workers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkerId"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "format_version",
+        "seed",
+        "mode",
+        "workers",
+        "faults",
+        "events"
+      ]
+    },
+    "TraceDiff": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event_count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "identical"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "event_count"
+          ]
         },
         {
           "type": "object",
-          "additionalProperties": false,
-          "required": ["schema_version", "event", "error"],
           "properties": {
-            "schema_version": { "const": 1 },
-            "event": { "const": "error" },
-            "error": { "$ref": "#/$defs/errorDetail" }
-          }
+            "faults_diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DistinctPair_Array_of_ScheduledFault"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "first_event_divergence": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EventDivergence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "left_event_count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "mode_diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DistinctPair_ExplorationMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "right_event_count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "seed_diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DistinctPair_Seed"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "type": "string",
+              "const": "different"
+            },
+            "workers_diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DistinctPair_Array_of_WorkerId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "left_event_count",
+            "right_event_count"
+          ]
         }
       ]
+    },
+    "TraceEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "meta": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StepMetadata"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "step"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "label": {
+              "$ref": "#/$defs/CheckpointLabel"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "checkpoint"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker",
+            "label"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/FaultKind"
+            },
+            "site_index": {
+              "$ref": "#/$defs/SiteIndex"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "fault_injected"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker",
+            "site_index",
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "wakeup_observed"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cycle": {
+              "$ref": "#/$defs/WaitCycle"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "deadlock_observed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "cycle"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "teardown_completed"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "worker"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "domain_len": {
+              "$ref": "#/$defs/ChoiceDomain"
+            },
+            "index": {
+              "$ref": "#/$defs/ChoiceIndex"
+            },
+            "step": {
+              "$ref": "#/$defs/StepIndex"
+            },
+            "type": {
+              "type": "string",
+              "const": "choice_made"
+            },
+            "value": {
+              "$ref": "#/$defs/ChoiceValue"
+            },
+            "worker": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "step",
+            "index",
+            "worker",
+            "domain_len",
+            "value"
+          ]
+        }
+      ]
+    },
+    "TransactionStatus": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "in_transaction",
+        "failed"
+      ]
+    },
+    "TriggeredFaultJson": {
+      "description": "Detailed metadata for the fault site that triggered a failing sweep run.",
+      "type": "object",
+      "properties": {
+        "isolation": {
+          "description": "Effective isolation level active at this site, if recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IsolationLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "description": "Fault class that was injected.",
+          "$ref": "#/$defs/FaultKind"
+        },
+        "site_index": {
+          "description": "Zero-based per-worker site index targeted by the fault.",
+          "$ref": "#/$defs/SiteIndex"
+        },
+        "site_kind": {
+          "description": "Wire boundary site kind observed at this site, if recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SiteKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sql_fingerprint": {
+          "description": "Redacted SQL fingerprint attributed to this site, if recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SqlFingerprint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worker": {
+          "description": "Worker identifier targeted by the fault.",
+          "$ref": "#/$defs/WorkerId"
+        }
+      },
+      "required": [
+        "worker",
+        "site_index",
+        "kind"
+      ]
+    },
+    "TxControlSite": {
+      "description": "Whether a candidate fault site consists purely of transaction-control SQL directives.",
+      "oneOf": [
+        {
+          "description": "Regular query or multi-statement batch containing non-transaction-control SQL.",
+          "type": "string",
+          "const": "regular"
+        },
+        {
+          "description": "Query consisting exclusively of transaction-control directives (for example, `BEGIN`,\n`COMMIT`, `ROLLBACK`, `SAVEPOINT`, or `SET TRANSACTION`).",
+          "type": "string",
+          "const": "tx_control"
+        }
+      ]
+    },
+    "WaitCycle": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/WorkerId"
+      },
+      "minItems": 1
+    },
+    "WorkerId": {
+      "description": "Stable identifier for a logical worker registered with the simulator.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "YieldBudget": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 1
     }
   }
 }

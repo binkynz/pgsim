@@ -87,6 +87,7 @@ impl Default for FaultPolicy {
 
 /// Wire boundary classification of an observed fault-injection site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SiteKind {
@@ -149,6 +150,7 @@ impl SiteKind {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TxControlSite {
@@ -162,11 +164,13 @@ pub enum TxControlSite {
 
 /// An observed candidate fault-injection site recorded during a baseline run.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct FaultSite {
     /// Worker that traversed this site.
     pub worker: ids::WorkerId,
     /// Zero-based per-worker site index.
+    #[serde(rename = "site_index")]
     pub index: ids::SiteIndex,
     /// Wire boundary kind observed at this site.
     pub kind: SiteKind,
@@ -222,6 +226,7 @@ impl FaultSite {
 
 /// A fault scheduled for at-most-once injection at a specific worker site.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduledFault {
     /// Target worker identifier.
     pub worker: ids::WorkerId,

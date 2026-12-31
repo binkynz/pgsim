@@ -23,10 +23,16 @@ doc = false
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars", "pgsim-proxy/schema", "pgsim-core/schema", "pgwire-core/schema"]
+
 [dependencies]
 clap.workspace = true
 pgsim.workspace = true
+pgsim-core.workspace = true
 pgsim-proxy.workspace = true
+pgwire-core.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

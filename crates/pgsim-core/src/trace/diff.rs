@@ -8,6 +8,7 @@ use crate::{error, fault, ids, policy, trace};
 
 /// Zero-based index of an event position inside a [`trace::Trace`] event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EventIndex(pub usize);
 
 impl EventIndex {
@@ -106,6 +107,17 @@ impl<T> From<DistinctPair<T>> for (T, T) {
     }
 }
 
+#[cfg(feature = "schema")]
+impl<T: schemars::JsonSchema> schemars::JsonSchema for DistinctPair<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!("DistinctPair_{}", T::schema_name()))
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <(T, T)>::json_schema(generator)
+    }
+}
+
 /// Validated modified-event record guaranteeing `left != right`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawModifiedEvent", into = "ModifiedEventWire")]
@@ -115,6 +127,8 @@ pub struct ModifiedEvent {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 struct ModifiedEventWire {
     index: EventIndex,
     left: trace::TraceEvent,
@@ -194,9 +208,20 @@ impl TryFrom<RawModifiedEvent> for ModifiedEvent {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ModifiedEvent {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ModifiedEvent")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ModifiedEventWire::json_schema(generator)
+    }
+}
+
 /// First event position where two traces diverge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(try_from = "EventDivergenceWire", into = "EventDivergenceWire")]
 #[non_exhaustive]
 pub enum EventDivergence {
     /// Both traces contain an event at `index`, but the events differ.
@@ -215,6 +240,69 @@ pub enum EventDivergence {
         /// First extra event in the right trace.
         event: trace::TraceEvent,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum EventDivergenceWire {
+    Modified {
+        index: EventIndex,
+        left: trace::TraceEvent,
+        right: trace::TraceEvent,
+    },
+    LeftExtra {
+        index: EventIndex,
+        event: trace::TraceEvent,
+    },
+    RightExtra {
+        index: EventIndex,
+        event: trace::TraceEvent,
+    },
+}
+
+impl From<EventDivergence> for EventDivergenceWire {
+    fn from(divergence: EventDivergence) -> Self {
+        match divergence {
+            EventDivergence::Modified(modified) => {
+                let (left, right) = modified.events.into_inner();
+                Self::Modified {
+                    index: modified.index,
+                    left,
+                    right,
+                }
+            }
+            EventDivergence::LeftExtra { index, event } => Self::LeftExtra { index, event },
+            EventDivergence::RightExtra { index, event } => Self::RightExtra { index, event },
+        }
+    }
+}
+
+impl TryFrom<EventDivergenceWire> for EventDivergence {
+    type Error = error::CoreError;
+
+    fn try_from(wire: EventDivergenceWire) -> Result<Self, Self::Error> {
+        match wire {
+            EventDivergenceWire::Modified { index, left, right } => {
+                Ok(Self::Modified(ModifiedEvent::new(index, left, right)?))
+            }
+            EventDivergenceWire::LeftExtra { index, event } => Ok(Self::LeftExtra { index, event }),
+            EventDivergenceWire::RightExtra { index, event } => {
+                Ok(Self::RightExtra { index, event })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for EventDivergence {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("EventDivergence")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        EventDivergenceWire::json_schema(generator)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,6 +546,8 @@ pub struct TraceDifferences {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 struct TraceDifferencesWire {
     seed_diff: Option<DistinctPair<ids::Seed>>,
     mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
@@ -582,9 +672,20 @@ impl TryFrom<RawTraceDifferences> for TraceDifferences {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TraceDifferences {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TraceDifferences")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        TraceDifferencesWire::json_schema(generator)
+    }
+}
+
 /// Structured comparison between two validated `.trace` v1 records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(try_from = "TraceDiffWire", into = "TraceDiffWire")]
 #[non_exhaustive]
 pub enum TraceDiff {
     /// Traces have matching metadata, workers, faults, and events.
@@ -594,6 +695,86 @@ pub enum TraceDiff {
     },
     /// Traces differ in metadata, workers, faults, or events.
     Different(Box<TraceDifferences>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum TraceDiffWire {
+    Identical {
+        event_count: usize,
+    },
+    Different {
+        seed_diff: Option<DistinctPair<ids::Seed>>,
+        mode_diff: Option<DistinctPair<policy::ExplorationMode>>,
+        workers_diff: Option<DistinctPair<Vec<ids::WorkerId>>>,
+        faults_diff: Option<DistinctPair<Vec<fault::ScheduledFault>>>,
+        left_event_count: usize,
+        right_event_count: usize,
+        first_event_divergence: Option<Box<EventDivergence>>,
+    },
+}
+
+impl From<TraceDiff> for TraceDiffWire {
+    fn from(diff: TraceDiff) -> Self {
+        match diff {
+            TraceDiff::Identical { event_count } => Self::Identical { event_count },
+            TraceDiff::Different(differences) => {
+                let (left_event_count, right_event_count, first_event_divergence) =
+                    differences.events.into_parts();
+
+                Self::Different {
+                    seed_diff: differences.seed_diff,
+                    mode_diff: differences.mode_diff,
+                    workers_diff: differences.workers_diff,
+                    faults_diff: differences.faults_diff,
+                    left_event_count,
+                    right_event_count,
+                    first_event_divergence: first_event_divergence.map(Box::new),
+                }
+            }
+        }
+    }
+}
+
+impl TryFrom<TraceDiffWire> for TraceDiff {
+    type Error = error::CoreError;
+
+    fn try_from(wire: TraceDiffWire) -> Result<Self, Self::Error> {
+        match wire {
+            TraceDiffWire::Identical { event_count } => Ok(Self::Identical { event_count }),
+            TraceDiffWire::Different {
+                seed_diff,
+                mode_diff,
+                workers_diff,
+                faults_diff,
+                left_event_count,
+                right_event_count,
+                first_event_divergence,
+            } => {
+                let events = EventStreamDiff::new(
+                    left_event_count,
+                    right_event_count,
+                    first_event_divergence.map(|div| *div),
+                )?;
+                let differences =
+                    TraceDifferences::new(seed_diff, mode_diff, workers_diff, faults_diff, events)?;
+
+                Ok(Self::Different(Box::new(differences)))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TraceDiff {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TraceDiff")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        TraceDiffWire::json_schema(generator)
+    }
 }
 
 impl TraceDiff {

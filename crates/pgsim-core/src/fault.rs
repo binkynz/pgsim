@@ -13,6 +13,7 @@ use crate::error;
 
 mod injector;
 mod policy;
+mod set;
 mod sweep;
 
 pub use injector::{
@@ -23,7 +24,10 @@ pub use policy::{
     FaultPermission, FaultPolicy, FaultSite, ScheduledFault, SerializationGate, SiteKind,
     TxControlSite,
 };
-pub use sweep::{SamplingStrategy, SweepFilter, SweepGenerator, TxControlFilter};
+pub use set::{FaultSet, FaultSetIter};
+pub use sweep::{
+    SamplingStrategy, SiteFilter, SweepFilter, SweepGenerator, SweepLimit, TxControlFilter,
+};
 
 /// PL/pgSQL statement raising SQLSTATE `40001` (`serialization_failure`) on the real backend.
 pub const RAISE_SERIALIZATION_FAILURE_SQL: &str =
@@ -48,6 +52,7 @@ pub const RAISE_READ_ONLY_TRANSACTION_SQL: &str =
 
 /// Fault classes injectable at PostgreSQL wire boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FaultKind {
@@ -128,6 +133,19 @@ impl FaultKind {
     #[must_use]
     pub const fn is_sqlstate_fault(self) -> bool {
         self.as_sqlstate_fault().is_some()
+    }
+
+    /// Returns the unique single-bit mask identifying this fault class inside [`FaultSet`].
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::AmbiguousCommit => 1 << 0,
+            Self::SerializationFailure => 1 << 1,
+            Self::DeadlockDetected => 1 << 2,
+            Self::LockNotAvailable => 1 << 3,
+            Self::StatementTimeout => 1 << 4,
+            Self::ReadOnlyTransaction => 1 << 5,
+            Self::Disconnect => 1 << 6,
+        }
     }
 }
 
@@ -211,6 +229,7 @@ impl SqlStateFault {
 
 /// PostgreSQL transaction isolation level controlling realistic fault gating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum IsolationLevel {

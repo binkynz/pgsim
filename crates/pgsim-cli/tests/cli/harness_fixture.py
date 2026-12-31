@@ -12,7 +12,8 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from pgsim import ControlRpcClient, Harness, HostPort, Worker
+from pgsim import ControlRpcClient, Harness, Worker
+from pgsim.protocol import HostPort
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:

@@ -1,24 +1,41 @@
-[workspace]
-
 [package]
 name = "pgsim-examples"
-version = "0.1.0-dev"
-edition = "2024"
-rust-version = "1.94"
-license = "MIT OR Apache-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone Rust examples for pgsim"
 
-[lints.rust]
-missing_docs = "warn"
-unsafe_code = "forbid"
-
-[lints.clippy]
-mod_module_files = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
+[lints]
+workspace = true
 
 [dependencies]
-pgsim = { path = "../../crates/pgsim" }
-pgsim-testdb = { path = "../../crates/pgsim-testdb" }
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
-tokio-postgres = "0.7"
+pgsim.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+pgsim-testdb.workspace = true
+
+[[example]]
+name = "ambiguous_commit"
+path = "ambiguous_commit.rs"
+
+[[example]]
+name = "catch_shrink_replay"
+path = "catch_shrink_replay.rs"
+
+[[example]]
+name = "choice_and_fuzz"
+path = "choice_and_fuzz.rs"
+
+[[example]]
+name = "lost_update"
+path = "lost_update.rs"
+
+[[example]]
+name = "write_skew"
+path = "write_skew.rs"

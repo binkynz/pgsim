@@ -173,8 +173,8 @@ func TestLiveConformance(t *testing.T) {
 						Upstream:      scopedURL,
 						Binary:        pgsimBin,
 						ResetSQL:      resetSQL,
-						MaxChoiceRuns: pgsim.Ptr(1),
-						MaxDporRuns:   pgsim.Ptr(16),
+						MaxChoiceRuns: 1,
+						MaxDporRuns:   16,
 					})
 					if err != nil {
 						t.Fatalf("pgsim.Explore failed: %v", err)
@@ -239,4 +239,117 @@ func TestLiveConformance(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestLiveCatchShrinkReplay(t *testing.T) {
+	pgsimBin := os.Getenv("PGSIM_BIN")
+	dbURL := os.Getenv("PGSIM_TEST_DATABASE_URL")
+	if pgsimBin == "" || dbURL == "" {
+		t.Skip("PGSIM_BIN and PGSIM_TEST_DATABASE_URL are required for live tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	harnessBin := filepath.Join(tmpDir, "harness")
+	build := exec.Command("go", "build", "-o", harnessBin, "./cmd/harness")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build harness binary: %v\n%s", err, out)
+	}
+
+	schema := randomSchema("pgsim_go_csr")
+	resetSQL, err := examples.ResetSQLForScenario("01-lost-update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedURL, err := withSearchPath(dbURL, schema)
+	if err != nil {
+		t.Fatalf("withSearchPath failed: %v", err)
+	}
+
+	admin, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("admin connect failed: %v", err)
+	}
+	defer func() {
+		_, _ = admin.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		_ = admin.Close(context.Background())
+	}()
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("create schema failed: %v", err)
+	}
+
+	harnessCmd := []string{harnessBin, "-scenario", "01-lost-update", "-mode", "buggy"}
+	rawTrace := filepath.Join(tmpDir, "failing.trace")
+	minTrace := filepath.Join(tmpDir, "minimal.trace")
+
+	caught, err := pgsim.Explore(ctx, harnessCmd, pgsim.ExploreOptions{
+		Upstream:      scopedURL,
+		Binary:        pgsimBin,
+		ResetSQL:      resetSQL,
+		MaxChoiceRuns: 1,
+		MaxDporRuns:   16,
+		TraceOut:      rawTrace,
+	})
+	if err != nil {
+		t.Fatalf("pgsim.Explore failed: %v", err)
+	}
+	if caught.OK || caught.Outcome != "failure_found" {
+		t.Fatalf("expected failure_found, got ok=%v outcome=%q", caught.OK, caught.Outcome)
+	}
+
+	shrunk, err := pgsim.Shrink(ctx, rawTrace, harnessCmd, pgsim.ShrinkOptions{
+		Upstream: scopedURL,
+		Binary:   pgsimBin,
+		ResetSQL: resetSQL,
+		TraceOut: minTrace,
+	})
+	if err != nil {
+		t.Fatalf("pgsim.Shrink failed: %v", err)
+	}
+	if !shrunk.OK || !shrunk.Reproduced() {
+		t.Fatalf("expected reproduced shrink result, got ok=%v outcome=%q", shrunk.OK, shrunk.Outcome)
+	}
+
+	replay, err := pgsim.ReplaySidecar(ctx, scopedURL, minTrace,
+		pgsim.WithBinary(pgsimBin),
+		pgsim.WithResetSQL(resetSQL),
+	)
+	if err != nil {
+		t.Fatalf("pgsim.ReplaySidecar failed: %v", err)
+	}
+	defer func() {
+		_ = replay.Close()
+	}()
+
+	cmd := exec.CommandContext(ctx, harnessCmd[0], harnessCmd[1:]...)
+	env := append(os.Environ(),
+		"PGSIM_PROXY_ADDR="+replay.ProxyEndpoint().String(),
+		"PGSIM_PROXY_URL="+replay.ConnectionURL(mustParseEndpointForTest(t, scopedURL), "pgsim:replay").String(),
+		"PGSIM_RPC_ADDR="+replay.RPCEndpoint().String(),
+		"PGSIM_UPSTREAM_URL="+scopedURL,
+		"PGSIM_RUN_INDEX=0",
+		"PGSIM_PHASE=shrink",
+	)
+	if len(shrunk.Workers) > 0 {
+		parts := make([]string, len(shrunk.Workers))
+		for i, w := range shrunk.Workers {
+			parts[i] = w.String()
+		}
+		env = append(env, "PGSIM_WORKERS="+strings.Join(parts, ","))
+	}
+	cmd.Env = env
+	if err := cmd.Run(); err == nil {
+		t.Fatal("expected replayed minimal trace to reproduce lost update")
+	}
+}
+
+func mustParseEndpointForTest(t *testing.T, raw string) pgsim.Endpoint {
+	t.Helper()
+	ep, err := pgsim.ParseEndpoint(raw)
+	if err != nil {
+		t.Fatalf("ParseEndpoint(%q): %v", raw, err)
+	}
+	return ep
 }
