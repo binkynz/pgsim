@@ -105,8 +105,8 @@ jobs:
       - run: cargo test --manifest-path verification/stateright/Cargo.toml
 
   # Runs a fast subset of non-BTree bounded Kani harnesses on push to main (within timeout-minutes: 20).
-  # Harnesses exercising symbolic BTreeMap/BTreeSet navigation (AccessFootprint, Sticky) and heavier
-  # proofs run in nightly.yml.
+  # Harnesses exercising symbolic BTreeMap/BTreeSet navigation (AccessFootprint, Sticky), BytesMut/VecDeque
+  # session tracking, and heavier proofs run in nightly.yml.
   kani:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -125,7 +125,6 @@ jobs:
             --harness pgwire::cancel::verify_cancel_key_v3_2_upper_boundary
             --harness pgwire::frame::verify_raw_frame_decode_bounds
             --harness pgwire::frame::verify_startup_packet_direct_tls_and_bounds
-            --harness pgwire::session::verify_unsolicited_rfq_rejected
             --harness pgwire::sqlstate::verify_sqlstate_invariants
 
   test-pg:

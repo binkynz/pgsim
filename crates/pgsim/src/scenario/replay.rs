@@ -9,9 +9,10 @@ use std::{
 
 use pgsim_core::{
     choice, error as core_error, ids,
-    policy::{pct, scripted},
+    policy::{self, pct, scripted},
     trace,
 };
+use pgsim_proxy::config as proxy_config;
 
 use crate::{check, error, sim};
 
@@ -79,7 +80,14 @@ impl<'a> ScenarioReplay<'a> {
         let fault_plan = self.recorded.to_fault_plan(self.scenario.fault_policy);
         let workers = self.recorded.workers().to_vec();
         let seed = self.recorded.seed();
-        let lock_obs = self.scenario.config.proxy.lock_observation;
+        let lock_obs = if matches!(
+            self.recorded.mode(),
+            policy::ExplorationMode::BoundedExhaustive | policy::ExplorationMode::Scripted
+        ) {
+            proxy_config::LockObservationMode::WaitAndRelationLocks
+        } else {
+            self.scenario.config.proxy.lock_observation
+        };
 
         let base = self
             .scenario

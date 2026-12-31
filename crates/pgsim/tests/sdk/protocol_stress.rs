@@ -625,13 +625,36 @@ async fn scenario_explore_captures_deadlock_shrinks_saves_and_replays() {
             disk_trace.events()
         );
 
-        let replayed = tokio::time::timeout(STRESS_TIMEOUT, sc.replay(&disk_trace))
-            .await
-            .expect("scenario replay deadlock test timed out")
-            .unwrap();
+        // PostgreSQL's internal `deadlock_timeout = 30ms` breaks a real deadlock cycle
+        // asynchronously after `DeadlockObserved`, so under CI jitter PG may abort either peer
+        // first for the post-deadlock `ROLLBACK` step.
+        let replayed = tokio::time::timeout(
+            STRESS_TIMEOUT,
+            sc.replay(&disk_trace)
+                .divergence(scenario::ReplayDivergence::Fallback),
+        )
+        .await
+        .expect("scenario replay deadlock test timed out")
+        .unwrap();
+        let steps_before_deadlock = |recorded: &trace::Trace| -> Vec<ids::WorkerId> {
+            recorded
+                .events()
+                .iter()
+                .take_while(|e| !matches!(e, trace::TraceEvent::DeadlockObserved { .. }))
+                .filter_map(|e| match *e {
+                    trace::TraceEvent::Step { worker, .. } => Some(worker),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            steps_before_deadlock(&replayed.broker.trace),
+            steps_before_deadlock(&disk_trace),
+            "replay must match recorded step sequence before DeadlockObserved"
+        );
         assert!(
             !replayed.broker.deadlocks.is_empty(),
-            "1-shot replay must reproduce the deadlock"
+            "replay must reproduce the deadlock"
         );
         assert!(
             replayed
