@@ -19,6 +19,7 @@ env:
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -30,6 +31,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +44,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.22"
+          cache: false
       - run: bash ci/literals.sh
       - run: bash ci/dag.sh
       - run: bash ci/version-sync.sh
@@ -92,6 +95,7 @@ jobs:
 
   test-core:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -100,20 +104,35 @@ jobs:
       - run: cargo test --manifest-path verification/kani/Cargo.toml
       - run: cargo test --manifest-path verification/stateright/Cargo.toml
 
+  # Runs a fast subset of bounded Kani harnesses on push to main to stay within timeout-minutes: 20.
+  # The full 20-harness Kani suite runs in nightly.yml.
   kani:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-      - run: cargo kani --manifest-path verification/kani/Cargo.toml
+      - uses: model-checking/kani-github-action@v1
+        with:
+          args: >-
+            --manifest-path verification/kani/Cargo.toml
+            --harness pgsim::choice::verify_choice_domain_and_value_bounds
+            --harness pgsim::choice::verify_choice_tape_respects_domain_bounds
+            --harness pgsim::dpor::verify_pg_lock_conflict_symmetry_and_pure_read_commutativity
+            --harness pgsim::dpor::verify_access_footprint_symmetry_monotonicity_and_opaque
+            --harness pgsim::dpor::verify_advisory_lock_conflict_symmetry_and_canonical_footprint
+            --harness pgsim::fault_set::verify_fault_set_bitmask_algebra_and_iter
+            --harness pgsim::shrink_policy::verify_sticky_policy_pick_priority_and_membership
+            --harness pgwire::cancel::verify_cancel_key_invariants
+            --harness pgwire::cancel::verify_cancel_key_v3_2_upper_boundary
+            --harness pgwire::frame::verify_raw_frame_decode_bounds
+            --harness pgwire::frame::verify_startup_packet_direct_tls_and_bounds
+            --harness pgwire::session::verify_unsolicited_rfq_rejected
+            --harness pgwire::sqlstate::verify_sqlstate_invariants
 
   test-pg:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +188,7 @@ jobs:
 
   test-sdks:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -199,6 +219,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.22"
+          cache-dependency-path: examples/go/go.sum
       - name: Configure deterministic Postgres settings
         run: |
           psql "postgres://postgres@127.0.0.1:5432/pgsim_test" -v ON_ERROR_STOP=1 \
@@ -269,6 +290,7 @@ jobs:
 
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.94
@@ -277,12 +299,14 @@ jobs:
 
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   nix:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: DeterminateSystems/nix-installer-action@main

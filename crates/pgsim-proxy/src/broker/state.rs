@@ -673,15 +673,22 @@ where
     ) -> Result<ids::ConnectionId, error::ProxyError> {
         self.ensure_worker_registered(worker)?;
 
-        if matches!(
-            self.engines.coordinator.worker_state(worker),
-            Some(coordinator::WorkerState::Done)
-        ) {
-            tracing::warn!(
-                worker = %worker,
-                ?pid,
-                "worker reconnected after entering terminal Done state"
-            );
+        match self.engines.coordinator.worker_state(worker) {
+            Some(coordinator::WorkerState::Done) => {
+                tracing::warn!(
+                    worker = %worker,
+                    ?pid,
+                    "worker reconnected after entering terminal Done state"
+                );
+            }
+            Some(coordinator::WorkerState::Terminating) => {
+                tracing::debug!(
+                    worker = %worker,
+                    ?pid,
+                    "worker reconnected while backend teardown is in progress"
+                );
+            }
+            _ => {}
         }
 
         Ok(self.connections.attach(worker, pid))
@@ -739,13 +746,33 @@ where
 
     fn do_mark_parked(&mut self, worker: ids::WorkerId) -> Result<(), error::ProxyError> {
         self.ensure_worker_registered(worker)?;
-        self.connections.set_explicitly_parked(worker, true);
-        self.connections.clear_active_for_worker(worker);
 
-        if matches!(
-            self.engines.coordinator.worker_state(worker),
-            Some(coordinator::WorkerState::Runnable | coordinator::WorkerState::InFlight)
-        ) {
+        if self.connections.is_done_pending(worker) {
+            return Ok(());
+        }
+
+        let worker_state = self.engines.coordinator.worker_state(worker);
+
+        if matches!(worker_state, Some(coordinator::WorkerState::Done)) {
+            return Ok(());
+        }
+
+        if matches!(worker_state, Some(coordinator::WorkerState::Terminating)) {
+            if !self.connections.has_waiters(worker) {
+                self.connections.set_explicitly_parked(worker, true);
+            }
+            return Ok(());
+        }
+
+        if self.connections.has_waiters(worker) {
+            return Ok(());
+        }
+
+        self.connections.set_explicitly_parked(worker, true);
+
+        if matches!(worker_state, Some(coordinator::WorkerState::Runnable))
+            && !self.connections.worker_has_active(worker)
+        {
             self.engines.coordinator.mark_parked(worker)?;
         }
 
@@ -775,8 +802,35 @@ where
     ) -> Result<(), error::ProxyError> {
         let (was_active, has_remaining) = self.connections.detach(conn, worker);
 
-        if !has_remaining && self.connections.take_done_pending(worker) {
-            return self.finish_worker_done(worker);
+        if !has_remaining {
+            if self.connections.take_done_pending(worker) {
+                return self.finish_worker_done(worker);
+            }
+
+            if matches!(
+                self.engines.coordinator.worker_state(worker),
+                Some(coordinator::WorkerState::Terminating)
+            ) {
+                self.engines.coordinator.mark_teardown_parked(worker)?;
+                return Ok(());
+            }
+        } else if matches!(
+            self.engines.coordinator.worker_state(worker),
+            Some(coordinator::WorkerState::Terminating)
+        ) && !self.connections.has_terminating_connections(worker)
+        {
+            tracing::warn!(
+                worker = %worker,
+                conn = %conn,
+                "terminating connection detached while live siblings remained; exiting Terminating"
+            );
+            self.engines.coordinator.mark_teardown_parked(worker)?;
+
+            if self.connections.has_waiters(worker) {
+                self.engines.coordinator.mark_runnable(worker)?;
+            }
+
+            return Ok(());
         }
 
         if was_active || !has_remaining {
@@ -818,7 +872,14 @@ where
         self.connections.clear_active_for_worker(worker);
 
         match self.engines.coordinator.worker_state(worker) {
-            Some(coordinator::WorkerState::Done | coordinator::WorkerState::Terminating) => {
+            Some(coordinator::WorkerState::Done) => return Ok(()),
+            Some(coordinator::WorkerState::Terminating) => {
+                if self.connections.has_terminating_connections(worker) {
+                    self.connections.mark_done_pending(worker);
+                    return Ok(());
+                }
+
+                self.engines.coordinator.mark_terminated(worker)?;
                 return Ok(());
             }
             Some(coordinator::WorkerState::Parked | coordinator::WorkerState::Blocked) => {

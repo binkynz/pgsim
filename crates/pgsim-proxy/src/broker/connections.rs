@@ -63,6 +63,16 @@ impl ConnTurn {
         )
     }
 
+    const fn is_capturing_step(self, expected: ids::StepIndex) -> bool {
+        matches!(
+            self,
+            Self::HoldingStep {
+                step,
+                phase: ActivePhase::CapturingLocks,
+            } if step.get() == expected.get()
+        )
+    }
+
     const fn is_active_or_capturing(self) -> bool {
         matches!(
             self,
@@ -141,6 +151,13 @@ impl ConnState {
     const fn is_blocked(&self) -> bool {
         match self {
             Self::Live { turn, .. } => turn.is_blocked(),
+            Self::Terminating => false,
+        }
+    }
+
+    const fn is_capturing_step(&self, step: ids::StepIndex) -> bool {
+        match self {
+            Self::Live { turn, .. } => turn.is_capturing_step(step),
             Self::Terminating => false,
         }
     }
@@ -261,10 +278,6 @@ impl ConnectionRegistry {
         conn_id
     }
 
-    pub(super) fn has_conn(&self, conn: ids::ConnectionId) -> bool {
-        self.conns.contains_key(&conn)
-    }
-
     pub(super) fn registered_workers(&self) -> Vec<ids::WorkerId> {
         self.workers.keys().copied().collect()
     }
@@ -335,6 +348,19 @@ impl ConnectionRegistry {
             .any(|conn| self.conns.get(conn).is_some_and(|c| c.state.is_live()))
     }
 
+    /// Returns `true` if `worker` has at least one attached connection currently terminating.
+    pub(super) fn has_terminating_connections(&self, worker: ids::WorkerId) -> bool {
+        let Some(slot) = self.workers.get(&worker) else {
+            return false;
+        };
+
+        slot.connections.iter().any(|conn| {
+            self.conns
+                .get(conn)
+                .is_some_and(|c| c.state.is_terminating())
+        })
+    }
+
     /// Returns all `(ConnectionId, BackendPid)` pairs belonging to `worker` that currently have a
     /// live (non-terminating) backend PID.
     pub(super) fn live_pids_for_worker(
@@ -354,14 +380,21 @@ impl ConnectionRegistry {
             .collect()
     }
 
-    pub(super) fn is_conn_terminating(&self, conn: ids::ConnectionId) -> bool {
-        self.conns
-            .get(&conn)
-            .is_some_and(|c| c.state.is_terminating())
-    }
-
     pub(super) fn is_conn_active(&self, conn: ids::ConnectionId) -> bool {
         self.conns.get(&conn).is_some_and(|c| c.state.is_active())
+    }
+
+    /// Returns `true` when `conn` belongs to `worker` and is currently capturing locks for
+    /// `step`.
+    pub(super) fn is_capturing_step(
+        &self,
+        conn: ids::ConnectionId,
+        worker: ids::WorkerId,
+        step: ids::StepIndex,
+    ) -> bool {
+        self.conns
+            .get(&conn)
+            .is_some_and(|c| c.worker == worker && c.state.is_capturing_step(step))
     }
 
     pub(super) fn dispatch_step(&self, conn: ids::ConnectionId) -> Option<ids::StepIndex> {

@@ -12,6 +12,16 @@ use crate::{
     config, error,
 };
 
+/// Remaining connections on a worker after one terminating backend finishes tearing down.
+enum TerminationRemaining {
+    /// No connections remain on the worker.
+    None,
+    /// Only live (non-terminating) connections remain.
+    LiveOnly,
+    /// At least one other connection is still terminating.
+    HasTerminating,
+}
+
 impl<P, O, F> state::BrokerState<P, O, F>
 where
     P: policy::Policy + Send + 'static,
@@ -28,7 +38,9 @@ where
         self.connections
             .matches_blocking_poll(conn, worker, pid, dispatch_step)
             && match self.engines.coordinator.worker_state(worker) {
-                Some(coordinator::WorkerState::InFlight) => self.connections.is_conn_active(conn),
+                Some(coordinator::WorkerState::InFlight | coordinator::WorkerState::Runnable) => {
+                    self.connections.is_conn_active(conn)
+                }
                 Some(coordinator::WorkerState::Blocked) => true,
                 _ => false,
             }
@@ -105,7 +117,7 @@ where
             return Ok(());
         };
 
-        if !self.connections.has_conn(conn) || self.connections.is_conn_terminating(conn) {
+        if !self.connections.is_capturing_step(conn, worker, step) {
             return Ok(());
         }
 
@@ -257,22 +269,29 @@ where
         }
 
         let no_remaining = self.connections.finish_terminate(conn, worker);
+        let worker_state = self.engines.coordinator.worker_state(worker);
+        let remaining = if no_remaining {
+            TerminationRemaining::None
+        } else if self.connections.has_terminating_connections(worker) {
+            TerminationRemaining::HasTerminating
+        } else {
+            TerminationRemaining::LiveOnly
+        };
 
-        if no_remaining {
-            if matches!(
-                self.engines.coordinator.worker_state(worker),
-                Some(coordinator::WorkerState::Terminating)
-            ) {
-                if self.connections.take_done_pending(worker) {
-                    let _ = self.engines.coordinator.mark_terminated(worker);
-                } else {
-                    let _ = self.engines.coordinator.mark_teardown_parked(worker);
-                }
-            } else {
-                let step = self.engines.coordinator.current_step();
-                self.engines
-                    .coordinator
-                    .emit_event(&trace::TraceEvent::TeardownCompleted { step, worker });
+        if worker_state == Some(coordinator::WorkerState::Terminating) {
+            if let Err(err) = self.complete_terminating_worker(worker, remaining) {
+                self.record_fatal_error(err.into());
+                let _ = reply.send(Err(self.clone_current_fatal()));
+                return;
+            }
+        } else {
+            let step = self.engines.coordinator.current_step();
+            self.engines
+                .coordinator
+                .emit_event(&trace::TraceEvent::TeardownCompleted { step, worker });
+
+            if no_remaining {
+                self.engines.coordinator.release_holder_locks(worker);
                 if self.connections.take_done_pending(worker)
                     && let Err(err) = self.finish_worker_done(worker)
                 {
@@ -280,12 +299,9 @@ where
                     let _ = reply.send(Err(self.clone_current_fatal()));
                     return;
                 }
+            } else {
+                self.engines.coordinator.enqueue_blocked_waiters(worker);
             }
-        } else {
-            let step = self.engines.coordinator.current_step();
-            self.engines
-                .coordinator
-                .emit_event(&trace::TraceEvent::TeardownCompleted { step, worker });
         }
 
         let _ = reply.send(Ok(()));
@@ -293,6 +309,39 @@ where
         if self.health.is_healthy() {
             self.pump_decisions(out);
         }
+    }
+
+    fn complete_terminating_worker(
+        &mut self,
+        worker: ids::WorkerId,
+        remaining: TerminationRemaining,
+    ) -> Result<(), pgsim_core::error::CoreError> {
+        match remaining {
+            TerminationRemaining::None => {
+                if self.connections.take_done_pending(worker) {
+                    self.engines.coordinator.mark_terminated(worker)?;
+                } else {
+                    self.engines.coordinator.mark_teardown_parked(worker)?;
+                }
+            }
+            TerminationRemaining::HasTerminating => {
+                let step = self.engines.coordinator.current_step();
+                self.engines
+                    .coordinator
+                    .emit_event(&trace::TraceEvent::TeardownCompleted { step, worker });
+            }
+            TerminationRemaining::LiveOnly => {
+                // Preserve `done_pending` so any reconnected live sibling/waiter can run and
+                // finalize `worker` to `Done` once its remaining connections close.
+                self.engines.coordinator.mark_teardown_parked(worker)?;
+
+                if self.connections.has_waiters(worker) {
+                    self.engines.coordinator.mark_runnable(worker)?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(super) fn finish_observe_blocked(
@@ -303,7 +352,11 @@ where
     ) -> Result<broker::ObserveBlockedOutcome, error::ProxyError> {
         if !matches!(
             self.engines.coordinator.worker_state(worker),
-            Some(coordinator::WorkerState::InFlight | coordinator::WorkerState::Blocked)
+            Some(
+                coordinator::WorkerState::InFlight
+                    | coordinator::WorkerState::Blocked
+                    | coordinator::WorkerState::Runnable
+            )
         ) {
             return Ok(broker::ObserveBlockedOutcome::Unblocked);
         }
@@ -312,6 +365,19 @@ where
         let raw_managed = self.partition_blockers(worker, pid, raw_blockers);
 
         let Ok(managed_blockers) = coordinator::NonEmptyWorkers::new(raw_managed) else {
+            if matches!(
+                self.engines.coordinator.worker_state(worker),
+                Some(coordinator::WorkerState::Blocked)
+            ) {
+                self.engines.coordinator.record_wakeup_ready(worker)?;
+                self.connections.mark_unblocked_for_worker(worker);
+                if !self.connections.has_waiters(worker)
+                    && !self.connections.worker_has_active(worker)
+                {
+                    let _ = self.engines.coordinator.mark_parked(worker);
+                }
+            }
+
             return Ok(broker::ObserveBlockedOutcome::Unblocked);
         };
 

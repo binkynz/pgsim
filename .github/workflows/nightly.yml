@@ -50,7 +50,7 @@ jobs:
       - name: Check for Kani harnesses
         id: check
         run: |
-          if grep -rn 'kani::proof' verification/kani/ >/dev/null 2>&1; then
+          if grep -rn 'kani::proof' verification/kani/src/ >/dev/null 2>&1; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"

@@ -1744,3 +1744,448 @@ async fn terminate_failure_drains_sibling_terminate_tasks() {
     let out = broker_task.await.unwrap();
     assert!(out.outcome.is_err());
 }
+
+#[tokio::test]
+async fn reconnect_during_termination_unblocks_and_dispatches_waiter() {
+    struct GatedTerminateControl {
+        gate_pid: cancel::BackendPid,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl pg_control::ControlBackend for GatedTerminateControl {
+        fn doctor(
+            &self,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::DoctorReport, error::ProxyError>>
+        {
+            Box::pin(async {
+                Ok(pg_control::DoctorReport {
+                    checks: Vec::new(),
+                    detected_isolation: fault::IsolationLevel::ReadCommitted,
+                })
+            })
+        }
+
+        fn blocking_pids(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<Vec<cancel::BackendPid>, error::ProxyError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn step_locks(
+            &self,
+            _pid: cancel::BackendPid,
+        ) -> pg_control::BoxFuture<'_, Result<pg_control::LockSnapshot, error::ProxyError>>
+        {
+            Box::pin(async { Ok(pg_control::LockSnapshot::default()) })
+        }
+
+        fn terminate_and_wait(
+            &self,
+            pid: cancel::BackendPid,
+            _timeout: Duration,
+            _poll_interval: Duration,
+        ) -> pg_control::BoxFuture<'_, Result<(), error::ProxyError>> {
+            let gate_pid = self.gate_pid;
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if pid == gate_pid {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+
+        fn reset_sql<'a>(
+            &'a self,
+            _sql: &'a str,
+        ) -> pg_control::BoxFuture<'a, Result<(), error::ProxyError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(301);
+    let pid2 = cancel::BackendPid(302);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let control = Arc::new(GatedTerminateControl {
+        gate_pid: pid1,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let (broker, handle) = SimBroker::new(cfg, coord, fault::NoFaults, control);
+    let task = tokio::spawn(broker.run());
+
+    let c1 = handle.attach_connection(w1, Some(pid1)).await.unwrap();
+    let h_term = handle.clone();
+    let term_task = tokio::spawn(async move { h_term.teardown_and_terminate(c1, w1, pid1).await });
+
+    // Hold TerminateBackend(conn1) mid-flight so w1 is in WorkerState::Terminating.
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, entered.notified())
+        .await
+        .expect("terminate_and_wait should start");
+    assert_eq!(
+        handle.status().await.unwrap().workers.get(&w1),
+        Some(&coordinator::WorkerState::Terminating)
+    );
+
+    // Reconnect on conn2 and request a step while conn1 is still terminating.
+    let c2 = handle.attach_connection(w1, Some(pid2)).await.unwrap();
+    let h_step = handle.clone();
+    let step_task = tokio::spawn(async move { h_step.request_step(c2, w1, Some(pid2)).await });
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
+        loop {
+            if handle.status().await.unwrap().queued_waiters.get(&w1) == Some(&1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("conn2 RequestStep should enqueue while conn1 is terminating");
+    assert!(
+        !step_task.is_finished(),
+        "conn2 must wait until conn1 teardown completes"
+    );
+
+    // Release conn1 teardown -> w1 must exit Terminating and dispatch conn2 promptly.
+    release.notify_one();
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, term_task)
+        .await
+        .expect("teardown should complete")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, step_task)
+        .await
+        .expect("conn2 step must be dispatched immediately after teardown")
+        .unwrap()
+        .unwrap();
+
+    handle
+        .complete_step(c2, w1, idle_completion(Some(pid2)))
+        .await
+        .unwrap();
+    handle.detach_connection(c2, w1).await.unwrap();
+    handle.mark_done(w1).await.unwrap();
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().outcome.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_during_termination_preserves_done_pending_and_finalizes_on_detach() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(1201);
+    let pid2 = cancel::BackendPid(1202);
+
+    // Case 1: reconnect during termination, mark_done while conn1 terminates, finish conn1,
+    // then detach conn2 -> worker must run cleanly to Done instead of wedging in Terminating.
+    let c1 = state.test_attach(w1, Some(pid1));
+    let (term_tx, term_rx) = oneshot::channel();
+    let effects = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::TeardownAndTerminate {
+            conn: c1,
+            worker: w1,
+            pid: pid1,
+            reply: term_tx,
+        },
+    ));
+    let term_reply = effects
+        .into_iter()
+        .find_map(|e| match e {
+            effects::BrokerEffect::TerminateBackend { reply, .. } => Some(reply),
+            _ => None,
+        })
+        .expect("expected TerminateBackend effect");
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Terminating)
+    );
+
+    let c2 = state.test_attach(w1, Some(pid2));
+    state.test_mark_done(w1).unwrap();
+    let _ = state.handle_control_event(effects::ControlEvent::TerminateFinished {
+        conn: c1,
+        worker: w1,
+        result: Ok(()),
+        reply: term_reply,
+    });
+    term_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+
+    let (detach_tx, detach_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::DetachConnection {
+            conn: c2,
+            worker: w1,
+            reply: detach_tx,
+        },
+    ));
+    detach_rx.await.unwrap().unwrap();
+    assert_eq!(state.worker_state(w1), Some(coordinator::WorkerState::Done));
+}
+
+#[tokio::test]
+async fn mark_parked_guards_active_capturing_and_stale_lock_capture_rejected() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let mut proxy_cfg = test_support::default_proxy_config();
+    proxy_cfg.lock_observation = config::LockObservationMode::WaitAndRelationLocks;
+    let cfg = BrokerConfig::new(proxy_cfg, ids::Seed(1), policy::ExplorationMode::Pct);
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let pid1 = cancel::BackendPid(1301);
+    let c1 = state.test_attach(w1, Some(pid1));
+
+    let (req_tx, req_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c1,
+        worker: w1,
+        pid: Some(pid1),
+        reply: req_tx,
+    }));
+    req_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Explicitly parking while InFlight must not wipe the active step token or transition to Parked.
+    let (park_tx, park_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Parked {
+        worker: w1,
+        reply: park_tx,
+    }));
+    park_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Complete step enters CapturingLocks. A stale StepLocksCaptured for wrong step is ignored.
+    let (comp_tx, comp_rx) = oneshot::channel();
+    let effects = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::CompleteStep {
+        conn: c1,
+        worker: w1,
+        completion: idle_completion(Some(pid1)),
+        reply: comp_tx,
+    }));
+    let capture_step = effects
+        .into_iter()
+        .find_map(|e| match e {
+            effects::BrokerEffect::CaptureStepLocks { step, reply, .. } => Some((step, reply)),
+            _ => None,
+        })
+        .expect("expected CaptureStepLocks effect");
+    // Explicitly parking while CapturingLocks must leave the worker InFlight and keep the
+    // capture token valid.
+    let (park_cap_tx, park_cap_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Lifecycle(handle::LifecycleCmd::Parked {
+        worker: w1,
+        reply: park_cap_tx,
+    }));
+    park_cap_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+    let wrong_step = ids::StepIndex(capture_step.0.get() + 99);
+    let (stale_tx, stale_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::StepLocksCaptured {
+        conn: c1,
+        worker: w1,
+        step: wrong_step,
+        completion: idle_completion(Some(pid1)),
+        snapshot: policy::dpor::dependence::AccessFootprint::empty(),
+        reply: stale_tx,
+    });
+    stale_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::InFlight)
+    );
+
+    // Valid StepLocksCaptured completes the step cleanly.
+    let _ = state.handle_control_event(effects::ControlEvent::StepLocksCaptured {
+        conn: c1,
+        worker: w1,
+        step: capture_step.0,
+        completion: idle_completion(Some(pid1)),
+        snapshot: policy::dpor::dependence::AccessFootprint::empty(),
+        reply: capture_step.1,
+    });
+    comp_rx.await.unwrap().unwrap();
+    assert_eq!(
+        state.worker_state(w1),
+        Some(coordinator::WorkerState::Parked)
+    );
+}
+
+#[tokio::test]
+async fn observe_blocked_empty_clears_blocked_and_sibling_terminate_enqueues_drain() {
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(ShutdownSignal::Running);
+    let cfg = BrokerConfig::new(
+        test_support::default_proxy_config(),
+        ids::Seed(1),
+        policy::ExplorationMode::Pct,
+    );
+    let coord = coordinator::Coordinator::with_observer(
+        policy::round_robin::RoundRobin::new(),
+        observer::Noop,
+    );
+    let mut state = state::BrokerState::new(cfg, coord, fault::NoFaults, shutdown_tx);
+    let w1 = ids::WorkerId(1);
+    let w2 = ids::WorkerId(2);
+    let pid1 = cancel::BackendPid(1401);
+    let pid1_idle = cancel::BackendPid(1402);
+    let pid2 = cancel::BackendPid(1403);
+
+    let c1 = state.test_attach(w1, Some(pid1));
+    let _c1_idle = state.test_attach(w1, Some(pid1_idle));
+    let c2 = state.test_attach(w2, Some(pid2));
+
+    // Grant step to w2 and block it on w1.
+    let (req_tx, req_rx) = oneshot::channel();
+    let _ = state.handle_cmd(handle::BrokerCmd::Step(handle::StepCmd::RequestStep {
+        conn: c2,
+        worker: w2,
+        pid: Some(pid2),
+        reply: req_tx,
+    }));
+    req_rx.await.unwrap().unwrap();
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: ids::StepIndex(0),
+        result: Ok(vec![pid1]),
+        reply: obs_tx,
+    });
+    assert_eq!(
+        obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Blocked)
+    );
+
+    // Terminate c1 while c1_idle remains live -> w2 must be enqueued for drain polling.
+    let (term_tx, term_rx) = oneshot::channel();
+    let start_effects = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::TeardownAndTerminate {
+            conn: c1,
+            worker: w1,
+            pid: pid1,
+            reply: term_tx,
+        },
+    ));
+    let term_reply = start_effects
+        .into_iter()
+        .find_map(|e| match e {
+            effects::BrokerEffect::TerminateBackend { reply, .. } => Some(reply),
+            _ => None,
+        })
+        .expect("expected TerminateBackend effect");
+    let effects = state.handle_control_event(effects::ControlEvent::TerminateFinished {
+        conn: c1,
+        worker: w1,
+        result: Ok(()),
+        reply: term_reply,
+    });
+    term_rx.await.unwrap().unwrap();
+    assert!(
+        effects.iter().any(
+            |e| matches!(e, effects::BrokerEffect::DrainWaiter { worker, .. } if *worker == w2)
+        ),
+        "terminating holder connection with live sibling must enqueue blocked waiter for drain poll"
+    );
+
+    // Empty BlockingPidsPolled while Blocked must clear Blocked -> Runnable (conn stays Active).
+    let (unblock_tx, unblock_rx) = oneshot::channel();
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: ids::StepIndex(0),
+        result: Ok(Vec::new()),
+        reply: unblock_tx,
+    });
+    assert_eq!(
+        unblock_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Unblocked
+    );
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Runnable)
+    );
+
+    // While conn2 remains Active and w2 is Runnable, a subsequent lock wait on the same step
+    // must still be accepted by ObserveBlocked + BlockingPidsPolled and re-enter Blocked.
+    let (re_obs_tx, re_obs_rx) = oneshot::channel();
+    let re_obs_effects = state.handle_cmd(handle::BrokerCmd::Control(
+        handle::ControlCmd::ObserveBlocked {
+            conn: c2,
+            worker: w2,
+            pid: pid2,
+            reply: re_obs_tx,
+        },
+    ));
+    let (re_step, re_reply) = re_obs_effects
+        .into_iter()
+        .find_map(|e| match e {
+            effects::BrokerEffect::PollBlockingPids {
+                dispatch_step,
+                reply,
+                ..
+            } => Some((dispatch_step, reply)),
+            _ => None,
+        })
+        .expect("expected PollBlockingPids effect while Runnable with active connection");
+    let _ = state.handle_control_event(effects::ControlEvent::BlockingPidsPolled {
+        conn: c2,
+        worker: w2,
+        pid: pid2,
+        dispatch_step: re_step,
+        result: Ok(vec![pid1_idle]),
+        reply: re_reply,
+    });
+    assert_eq!(
+        re_obs_rx.await.unwrap().unwrap(),
+        ObserveBlockedOutcome::Blocked
+    );
+    assert_eq!(
+        state.worker_state(w2),
+        Some(coordinator::WorkerState::Blocked)
+    );
+}

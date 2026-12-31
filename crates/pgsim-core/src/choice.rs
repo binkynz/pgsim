@@ -627,6 +627,7 @@ enum FallbackState {
         fallback: SeededChoices,
     },
     FallenBack(SeededChoices),
+    Transitioning,
 }
 
 /// Choice oracle that replays recorded decisions strictly until the first
@@ -659,20 +660,26 @@ impl ChoiceOracle for FallbackChoices {
     ) -> Result<ChoiceValue, error::CoreError> {
         match &mut self.state {
             FallbackState::FallenBack(fallback) => fallback.choose(worker, domain),
-            FallbackState::Replaying { scripted, fallback } => {
-                match scripted.choose(worker, domain) {
-                    Ok(value) => Ok(value),
-                    Err(error::CoreError::ChoiceDiverged { .. }) => {
-                        let mut seed_oracle =
-                            std::mem::replace(fallback, SeededChoices::new(ids::Seed(0)));
-                        let choice = seed_oracle.choose(worker, domain);
-                        self.state = FallbackState::FallenBack(seed_oracle);
+            FallbackState::Replaying { scripted, .. } => match scripted.choose(worker, domain) {
+                Ok(value) => Ok(value),
+                Err(error::CoreError::ChoiceDiverged { .. }) => {
+                    let FallbackState::Replaying { mut fallback, .. } =
+                        std::mem::replace(&mut self.state, FallbackState::Transitioning)
+                    else {
+                        return Err(error::CoreError::ChoiceDiverged {
+                            index: ChoiceIndex::ZERO,
+                        });
+                    };
+                    let choice = fallback.choose(worker, domain);
+                    self.state = FallbackState::FallenBack(fallback);
 
-                        choice
-                    }
-                    Err(err) => Err(err),
+                    choice
                 }
-            }
+                Err(err) => Err(err),
+            },
+            FallbackState::Transitioning => Err(error::CoreError::ChoiceDiverged {
+                index: ChoiceIndex::ZERO,
+            }),
         }
     }
 }

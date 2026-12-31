@@ -16,7 +16,7 @@ use stateright::{Model, Property};
 const WORKER_COUNT: usize = 2;
 
 /// Maximum number of simultaneously attached connections per worker.
-const MAX_CONNS_PER_WORKER: usize = 2;
+const MAX_CONNS_PER_WORKER: usize = 3;
 
 /// Compact PID pool forcing PID reuse across re-attaching connections.
 const PID_POOL: u8 = 2;
@@ -113,10 +113,20 @@ enum DonePending {
     Pending,
 }
 
-/// Coarse lifecycle state of a worker slot.
+/// Whether a worker is marked explicitly parked by its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExplicitlyParked {
+    No,
+    Yes,
+}
+
+/// Lifecycle state of a worker slot mirroring `coordinator::WorkerState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WorkerLifecycle {
-    Open,
+    Parked,
+    Runnable,
+    InFlight,
+    Blocked,
     Terminating,
     Done,
 }
@@ -125,6 +135,7 @@ enum WorkerLifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorkerSlot {
     done_pending: DonePending,
+    explicitly_parked: ExplicitlyParked,
     lifecycle: WorkerLifecycle,
 }
 
@@ -132,7 +143,8 @@ impl WorkerSlot {
     const fn new() -> Self {
         Self {
             done_pending: DonePending::None,
-            lifecycle: WorkerLifecycle::Open,
+            explicitly_parked: ExplicitlyParked::No,
+            lifecycle: WorkerLifecycle::Parked,
         }
     }
 
@@ -140,6 +152,24 @@ impl WorkerSlot {
     #[must_use]
     pub const fn is_done_pending(&self) -> bool {
         matches!(self.done_pending, DonePending::Pending)
+    }
+
+    /// Returns whether the worker is explicitly parked.
+    #[must_use]
+    pub const fn is_explicitly_parked(&self) -> bool {
+        matches!(self.explicitly_parked, ExplicitlyParked::Yes)
+    }
+
+    /// Returns whether the worker is currently `Parked`.
+    #[must_use]
+    pub const fn is_parked(&self) -> bool {
+        matches!(self.lifecycle, WorkerLifecycle::Parked)
+    }
+
+    /// Returns whether the worker is currently `Runnable`.
+    #[must_use]
+    pub const fn is_runnable(&self) -> bool {
+        matches!(self.lifecycle, WorkerLifecycle::Runnable)
     }
 
     /// Returns whether the worker reached terminal `Done` state.
@@ -203,8 +233,13 @@ pub enum BrokerAction {
     Detach(ConnId),
     /// Begin asynchronous backend teardown for `conn_id`.
     StartTerminate(ConnId),
-    /// Finish asynchronous backend teardown for `conn_id`.
+    /// Finish asynchronous backend teardown for `conn_id` successfully.
     FinishTerminate(ConnId),
+    /// Fail asynchronous backend teardown for `conn_id`, entering fatal `Draining` mode.
+    FailTerminate(ConnId),
+    /// Explicitly mark `worker` parked (preserving intent across `Terminating`, ignored when
+    /// waiters are queued).
+    MarkParked(WorkerIdx),
     /// Mark `worker` done (deferred via `done_pending` while connections remain, including
     /// `Terminating` connections).
     MarkDone(WorkerIdx),
@@ -256,6 +291,7 @@ pub struct AbstractBrokerState {
     granted_during_drain: bool,
     accepted_work_while_draining: bool,
     sibling_terminated_while_draining: bool,
+    terminate_failed: bool,
     last_poll_effect: Option<PollEffect>,
 }
 
@@ -275,6 +311,7 @@ struct BrokerStateKey<'a> {
     granted_during_drain: bool,
     accepted_work_while_draining: bool,
     sibling_terminated_while_draining: bool,
+    terminate_failed: bool,
     last_poll_effect: Option<PollEffect>,
 }
 
@@ -295,6 +332,7 @@ impl AbstractBrokerState {
             granted_during_drain: self.granted_during_drain,
             accepted_work_while_draining: self.accepted_work_while_draining,
             sibling_terminated_while_draining: self.sibling_terminated_while_draining,
+            terminate_failed: self.terminate_failed,
             last_poll_effect: self.last_poll_effect,
         }
     }
@@ -335,6 +373,12 @@ impl AbstractBrokerState {
             .any(|c| c.worker == worker && c.phase != ConnPhase::Terminating)
     }
 
+    fn worker_has_terminating_connections(&self, worker: WorkerIdx) -> bool {
+        self.conns
+            .values()
+            .any(|c| c.worker == worker && c.phase == ConnPhase::Terminating)
+    }
+
     fn worker_active_step_count(&self, worker: WorkerIdx) -> usize {
         self.conns
             .values()
@@ -344,6 +388,12 @@ impl AbstractBrokerState {
 
     fn worker_has_active_step(&self, worker: WorkerIdx) -> bool {
         self.worker_active_step_count(worker) > 0
+    }
+
+    fn worker_has_waiters(&self, worker: WorkerIdx) -> bool {
+        self.conns
+            .values()
+            .any(|c| c.worker == worker && c.phase == ConnPhase::Waiting)
     }
 
     fn active_step_pairs(&self) -> BTreeSet<(ConnId, StepToken)> {
@@ -402,6 +452,7 @@ impl AbstractBrokerState {
             self.next_step = self.next_step.next();
             if let Some(slot) = self.conns.get_mut(&conn_id) {
                 slot.phase = ConnPhase::Active(step);
+                self.workers[worker.as_index()].lifecycle = WorkerLifecycle::InFlight;
             }
         }
     }
@@ -446,7 +497,13 @@ impl AbstractBrokerState {
             return false;
         }
 
+        let worker = slot.worker;
         slot.phase = ConnPhase::Waiting;
+        let w = &mut self.workers[worker.as_index()];
+        w.explicitly_parked = ExplicitlyParked::No;
+        if w.is_parked() {
+            w.lifecycle = WorkerLifecycle::Runnable;
+        }
         self.grant_ready_waiters();
         true
     }
@@ -462,7 +519,16 @@ impl AbstractBrokerState {
             return false;
         }
 
+        let worker = slot.worker;
         slot.phase = ConnPhase::Idle;
+        if !self.worker_has_active_step(worker) {
+            let has_waiters = self.worker_has_waiters(worker);
+            self.workers[worker.as_index()].lifecycle = if has_waiters {
+                WorkerLifecycle::Runnable
+            } else {
+                WorkerLifecycle::Parked
+            };
+        }
         self.grant_ready_waiters();
         true
     }
@@ -493,7 +559,16 @@ impl AbstractBrokerState {
             return false;
         }
 
+        let worker = slot.worker;
         slot.phase = ConnPhase::Idle;
+        if !self.worker_has_active_step(worker) {
+            let has_waiters = self.worker_has_waiters(worker);
+            self.workers[worker.as_index()].lifecycle = if has_waiters {
+                WorkerLifecycle::Runnable
+            } else {
+                WorkerLifecycle::Parked
+            };
+        }
         self.grant_ready_waiters();
         true
     }
@@ -509,13 +584,15 @@ impl AbstractBrokerState {
             return false;
         };
 
+        let worker = slot.worker;
         let poll = PendingPoll {
             conn_id,
-            worker: slot.worker,
+            worker,
             pid,
             dispatch_step: step,
         };
         slot.phase = ConnPhase::Blocked(step);
+        self.workers[worker.as_index()].lifecycle = WorkerLifecycle::Blocked;
         let _ = self.pending_polls.insert(poll);
         true
     }
@@ -524,13 +601,26 @@ impl AbstractBrokerState {
         let Some(removed) = self.remove_conn(conn_id) else {
             return false;
         };
-        let w = removed.worker.as_index();
+        debug_assert_ne!(removed.phase, ConnPhase::Terminating);
+        let worker = removed.worker;
+        let was_active = removed.phase.holds_step();
 
-        if !self.worker_has_connections(removed.worker)
-            && (self.workers[w].is_done_pending() || self.workers[w].is_terminating())
-        {
-            self.workers[w].done_pending = DonePending::None;
-            self.workers[w].lifecycle = WorkerLifecycle::Done;
+        if !self.worker_has_connections(worker) {
+            let w = &mut self.workers[worker.as_index()];
+            if w.is_done_pending() {
+                w.done_pending = DonePending::None;
+                w.explicitly_parked = ExplicitlyParked::No;
+                w.lifecycle = WorkerLifecycle::Done;
+            } else if w.is_runnable() || was_active {
+                w.lifecycle = WorkerLifecycle::Parked;
+            }
+        } else if was_active && !self.worker_has_active_step(worker) {
+            let has_waiters = self.worker_has_waiters(worker);
+            self.workers[worker.as_index()].lifecycle = if has_waiters {
+                WorkerLifecycle::Runnable
+            } else {
+                WorkerLifecycle::Parked
+            };
         }
 
         self.grant_ready_waiters();
@@ -545,6 +635,7 @@ impl AbstractBrokerState {
             return false;
         }
         let worker = slot.worker;
+        let was_active = slot.phase.holds_step();
         if let Some(pid) = slot.pid.take()
             && self.pid_index.get(&pid) == Some(&conn_id)
         {
@@ -554,9 +645,18 @@ impl AbstractBrokerState {
 
         if !self.worker_has_live_connections(worker) {
             let w = &mut self.workers[worker.as_index()];
-            w.done_pending = DonePending::None;
             if !w.is_done() {
                 w.lifecycle = WorkerLifecycle::Terminating;
+            }
+        } else if was_active && !self.worker_has_active_step(worker) {
+            let has_waiters = self.worker_has_waiters(worker);
+            let w = &mut self.workers[worker.as_index()];
+            if !w.is_done() && !w.is_terminating() {
+                w.lifecycle = if has_waiters {
+                    WorkerLifecycle::Runnable
+                } else {
+                    WorkerLifecycle::Parked
+                };
             }
         }
         true
@@ -574,13 +674,69 @@ impl AbstractBrokerState {
 
         if !self.worker_has_connections(worker) {
             let w = &mut self.workers[worker.as_index()];
-            if w.is_terminating() || w.is_done_pending() {
+            if w.is_done_pending() {
                 w.done_pending = DonePending::None;
+                w.explicitly_parked = ExplicitlyParked::No;
                 w.lifecycle = WorkerLifecycle::Done;
+            } else if w.is_terminating() {
+                w.lifecycle = WorkerLifecycle::Parked;
+            }
+        } else if !self.worker_has_terminating_connections(worker) {
+            let has_waiters = self.worker_has_waiters(worker);
+            let w = &mut self.workers[worker.as_index()];
+            if w.is_terminating() {
+                w.lifecycle = WorkerLifecycle::Parked;
+                if has_waiters {
+                    w.lifecycle = WorkerLifecycle::Runnable;
+                }
             }
         }
 
         self.grant_ready_waiters();
+        true
+    }
+
+    fn apply_fail_terminate(&mut self, conn_id: ConnId) -> bool {
+        let Some(slot) = self.conns.get(&conn_id) else {
+            return false;
+        };
+        if slot.phase != ConnPhase::Terminating {
+            return false;
+        }
+        self.health = Health::Draining;
+        self.terminate_failed = true;
+        if !self.stop_emitted {
+            self.stop_pending = true;
+        }
+        true
+    }
+
+    fn apply_mark_parked(&mut self, worker: WorkerIdx) -> bool {
+        if self.health != Health::Healthy {
+            return false;
+        }
+        let has_waiters = self.worker_has_waiters(worker);
+        let has_active = self.worker_has_active_step(worker);
+        let w = &mut self.workers[worker.as_index()];
+        if w.is_done() || w.is_done_pending() {
+            return false;
+        }
+
+        if w.is_terminating() {
+            if !has_waiters {
+                w.explicitly_parked = ExplicitlyParked::Yes;
+            }
+            return true;
+        }
+
+        if has_waiters {
+            return true;
+        }
+
+        w.explicitly_parked = ExplicitlyParked::Yes;
+        if w.is_runnable() && !has_active {
+            w.lifecycle = WorkerLifecycle::Parked;
+        }
         true
     }
 
@@ -594,6 +750,7 @@ impl AbstractBrokerState {
             return false;
         }
 
+        w.explicitly_parked = ExplicitlyParked::No;
         if has_conns {
             w.done_pending = DonePending::Pending;
         } else {
@@ -616,6 +773,7 @@ impl AbstractBrokerState {
             && let Some(slot) = self.conns.get_mut(&poll.conn_id)
         {
             slot.phase = ConnPhase::Blocked(poll.dispatch_step);
+            self.workers[poll.worker.as_index()].lifecycle = WorkerLifecycle::Blocked;
         }
         true
     }
@@ -649,12 +807,23 @@ impl AbstractBrokerState {
         }
 
         if !reblocked {
+            let mut unblocked = false;
             for slot in self.conns.values_mut() {
                 if slot.worker == worker
                     && let ConnPhase::Blocked(step) = slot.phase
                 {
                     slot.phase = ConnPhase::Active(step);
+                    unblocked = true;
                 }
+            }
+            if unblocked && self.workers[worker.as_index()].lifecycle == WorkerLifecycle::Blocked {
+                let has_active_or_waiters =
+                    self.worker_has_active_step(worker) || self.worker_has_waiters(worker);
+                self.workers[worker.as_index()].lifecycle = if has_active_or_waiters {
+                    WorkerLifecycle::Runnable
+                } else {
+                    WorkerLifecycle::Parked
+                };
             }
         }
 
@@ -751,6 +920,7 @@ impl Model for BrokerModel {
             granted_during_drain: false,
             accepted_work_while_draining: false,
             sibling_terminated_while_draining: false,
+            terminate_failed: false,
             last_poll_effect: None,
         }]
     }
@@ -781,6 +951,7 @@ impl Model for BrokerModel {
             }
             if state.health == Health::Healthy && !w.is_done() && !w.is_done_pending() {
                 actions.push(BrokerAction::MarkDone(worker));
+                actions.push(BrokerAction::MarkParked(worker));
             }
         }
 
@@ -827,6 +998,9 @@ impl Model for BrokerModel {
                 }
                 ConnPhase::Terminating => {
                     actions.push(BrokerAction::FinishTerminate(conn_id));
+                    if state.health == Health::Healthy {
+                        actions.push(BrokerAction::FailTerminate(conn_id));
+                    }
                 }
             }
         }
@@ -883,6 +1057,8 @@ impl Model for BrokerModel {
                 }
                 applied
             }
+            BrokerAction::FailTerminate(conn_id) => next.apply_fail_terminate(conn_id),
+            BrokerAction::MarkParked(worker) => next.apply_mark_parked(worker),
             BrokerAction::MarkDone(worker) => next.apply_mark_done(worker),
             BrokerAction::StalePollResponse(poll) => {
                 let applied = next.apply_stale_poll(poll);
@@ -971,6 +1147,39 @@ impl Model for BrokerModel {
                 },
             ),
             Property::<Self>::always(
+                "no wedged Terminating worker without terminating connections",
+                |_, state| {
+                    (0..WORKER_COUNT as u8).all(|w| {
+                        let worker = WorkerIdx(w);
+                        !state.workers[worker.as_index()].is_terminating()
+                            || state.worker_has_terminating_connections(worker)
+                    })
+                },
+            ),
+            Property::<Self>::always(
+                "waiting connection never stranded on Parked worker",
+                |_, state| {
+                    (0..WORKER_COUNT as u8).all(|w| {
+                        let worker = WorkerIdx(w);
+                        let slot = state.workers[worker.as_index()];
+                        slot.is_done()
+                            || slot.is_terminating()
+                            || !state.worker_has_waiters(worker)
+                            || !slot.is_parked()
+                    })
+                },
+            ),
+            Property::<Self>::always(
+                "explicitly_parked never set while worker has waiters",
+                |_, state| {
+                    (0..WORKER_COUNT as u8).all(|w| {
+                        let worker = WorkerIdx(w);
+                        !state.workers[worker.as_index()].is_explicitly_parked()
+                            || !state.worker_has_waiters(worker)
+                    })
+                },
+            ),
+            Property::<Self>::always(
                 "poll responses obey structural post-conditions",
                 |_, state| {
                     let Some(effect) = state.last_poll_effect else {
@@ -1025,6 +1234,13 @@ impl Model for BrokerModel {
                 state.has_active_teardowns()
                     && state.conns.values().any(|c| c.phase == ConnPhase::Waiting)
             }),
+            Property::<Self>::sometimes("reconnect during termination observed", |_, state| {
+                state.workers.iter().any(WorkerSlot::is_terminating)
+                    && state.conns.values().any(|c| {
+                        c.phase == ConnPhase::Waiting
+                            && state.workers[c.worker.as_index()].is_terminating()
+                    })
+            }),
             Property::<Self>::sometimes("stale poll observed while invalid", |_, state| {
                 state
                     .pending_polls
@@ -1044,6 +1260,14 @@ impl Model for BrokerModel {
             }),
             Property::<Self>::sometimes("stop pending while draining", |_, state| {
                 state.health == Health::Draining && state.stop_pending && !state.stop_emitted
+            }),
+            Property::<Self>::sometimes("FailTerminate enters Draining", |_, state| {
+                state.health == Health::Draining
+                    && state.terminate_failed
+                    && state.has_active_teardowns()
+            }),
+            Property::<Self>::sometimes("explicitly parked reachable", |_, state| {
+                state.workers.iter().any(WorkerSlot::is_explicitly_parked)
             }),
             Property::<Self>::sometimes(
                 "sibling terminating finishes after EnterDraining Stop",
@@ -1114,5 +1338,145 @@ mod tests {
                 .next_state(&s, BrokerAction::StartDrainWaiter(WorkerIdx(0)))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn reconnect_during_termination_does_not_wedge() {
+        let model = BrokerModel::new(10);
+        let mut s = model.init_states().pop().unwrap();
+        let w0 = WorkerIdx(0);
+
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: w0,
+                    pid: Pid(0),
+                },
+            )
+            .unwrap();
+        let c1 = *s.conns.keys().next().unwrap();
+
+        s = model
+            .next_state(&s, BrokerAction::StartTerminate(c1))
+            .unwrap();
+        assert!(s.workers[w0.as_index()].is_terminating());
+
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: w0,
+                    pid: Pid(1),
+                },
+            )
+            .unwrap();
+        let c2 = *s.conns.keys().find(|&&id| id != c1).unwrap();
+        s = model.next_state(&s, BrokerAction::RequestStep(c2)).unwrap();
+        assert_eq!(s.conns.get(&c2).map(|c| c.phase), Some(ConnPhase::Waiting));
+
+        // Finishing c1 while c2 is attached and waiting must exit Terminating and grant c2.
+        s = model
+            .next_state(&s, BrokerAction::FinishTerminate(c1))
+            .unwrap();
+        assert!(!s.workers[w0.as_index()].is_terminating());
+        assert!(matches!(
+            s.conns.get(&c2).map(|c| c.phase),
+            Some(ConnPhase::Active(_))
+        ));
+
+        // Mark done while c2 is live, then detach c2 -> worker transitions cleanly to Done.
+        s = model.next_state(&s, BrokerAction::MarkDone(w0)).unwrap();
+        assert!(s.workers[w0.as_index()].is_done_pending());
+        s = model.next_state(&s, BrokerAction::Detach(c2)).unwrap();
+        assert!(s.workers[w0.as_index()].is_done());
+        assert!(!s.workers[w0.as_index()].is_done_pending());
+    }
+
+    #[test]
+    fn concurrent_double_termination_with_reconnect_and_errors() {
+        let model = BrokerModel::new(12);
+        let mut s = model.init_states().pop().unwrap();
+        let w0 = WorkerIdx(0);
+
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: w0,
+                    pid: Pid(0),
+                },
+            )
+            .unwrap();
+        let c1 = ConnId(1);
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: w0,
+                    pid: Pid(1),
+                },
+            )
+            .unwrap();
+        let c2 = ConnId(2);
+
+        s = model
+            .next_state(&s, BrokerAction::StartTerminate(c1))
+            .unwrap();
+        assert!(!s.workers[w0.as_index()].is_terminating());
+        s = model
+            .next_state(&s, BrokerAction::StartTerminate(c2))
+            .unwrap();
+        assert!(s.workers[w0.as_index()].is_terminating());
+
+        // Third connection reconnects and waits while both c1 and c2 are terminating.
+        s = model
+            .next_state(
+                &s,
+                BrokerAction::Attach {
+                    worker: w0,
+                    pid: Pid(0),
+                },
+            )
+            .unwrap();
+        let c3 = ConnId(3);
+        s = model.next_state(&s, BrokerAction::RequestStep(c3)).unwrap();
+        assert_eq!(s.conns.get(&c3).map(|c| c.phase), Some(ConnPhase::Waiting));
+
+        // Finishing c1 while c2 is still terminating keeps w0 Terminating.
+        s = model
+            .next_state(&s, BrokerAction::FinishTerminate(c1))
+            .unwrap();
+        assert!(s.workers[w0.as_index()].is_terminating());
+        assert_eq!(s.conns.get(&c3).map(|c| c.phase), Some(ConnPhase::Waiting));
+
+        // Branch A: FailTerminate(c2) enters Draining with stop_pending and rejects new work.
+        let failed = model
+            .next_state(&s, BrokerAction::FailTerminate(c2))
+            .unwrap();
+        assert_eq!(failed.health, Health::Draining);
+        assert!(failed.stop_pending);
+        assert!(
+            model
+                .next_state(
+                    &failed,
+                    BrokerAction::Attach {
+                        worker: w0,
+                        pid: Pid(1),
+                    },
+                )
+                .is_none()
+        );
+
+        // Branch B: FinishTerminate(c2) exits Terminating -> Parked -> Runnable -> InFlight.
+        let ok = model
+            .next_state(&s, BrokerAction::FinishTerminate(c2))
+            .unwrap();
+        assert!(!ok.workers[w0.as_index()].is_terminating());
+        assert!(!ok.workers[w0.as_index()].is_parked());
+        assert!(matches!(
+            ok.conns.get(&c3).map(|c| c.phase),
+            Some(ConnPhase::Active(_))
+        ));
     }
 }

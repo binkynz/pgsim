@@ -676,13 +676,6 @@ impl ManagedConnection {
     ) -> Result<(), error::ProxyError> {
         drop(self.sockets.backend);
 
-        let rst_res = if matches!(disposition, ShutdownDisposition::AbortWithRst) {
-            faults::emit_ambiguous_commit_rst(self.sockets.client)
-        } else {
-            faults::emit_disconnect(self.sockets.client);
-            Ok(())
-        };
-
         let teardown_res = match self.pipeline.backend_pid() {
             Some(pid) => {
                 self.control
@@ -697,6 +690,14 @@ impl ManagedConnection {
                     .await
             }
         };
+
+        let rst_res = if matches!(disposition, ShutdownDisposition::AbortWithRst) {
+            faults::emit_ambiguous_commit_rst(self.sockets.client)
+        } else {
+            faults::emit_disconnect(self.sockets.client);
+            Ok(())
+        };
+
         if let Err(err) = teardown_res {
             let shutting_down = self.control.is_stopping();
             if !(shutting_down && matches!(err, error::ProxyError::BrokerClosed)) {

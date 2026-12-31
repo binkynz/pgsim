@@ -304,7 +304,12 @@ where
             .collect();
 
         for worker in done_waiters {
-            if let Some((_conn, reply)) = self.connections.pop_waiter(worker) {
+            if let Some((conn, reply)) = self.connections.pop_waiter(worker) {
+                tracing::debug!(
+                    worker = %worker,
+                    conn = %conn,
+                    "granting unscheduled pass-through step on terminal Done worker"
+                );
                 let _ = reply.send(Ok(()));
             }
         }

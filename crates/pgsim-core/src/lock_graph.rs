@@ -181,6 +181,15 @@ impl LockGraph {
             .unwrap_or_default()
     }
 
+    /// Returns the workers currently blocked on `holder` in sorted order.
+    #[must_use]
+    pub fn waiters_of(&self, holder: ids::WorkerId) -> Vec<ids::WorkerId> {
+        self.waits
+            .iter()
+            .filter_map(|(&waiter, blockers)| blockers.contains(&holder).then_some(waiter))
+            .collect()
+    }
+
     /// Returns `true` if `waiter` has at least one recorded blocker.
     #[must_use]
     pub fn is_blocked(&self, waiter: ids::WorkerId) -> bool {

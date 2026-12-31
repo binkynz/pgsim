@@ -29,10 +29,11 @@ fn begin_session(
 
 fn build_backend_view<'a>(
     choice: u8,
+    status_raw: u8,
     err_view: &backend::BackendView<'a>,
     notice_view: &backend::BackendView<'a>,
 ) -> (backend::BackendView<'a>, Option<backend::TransactionStatus>) {
-    let next_status = match choice % 3 {
+    let next_status = match status_raw % 3 {
         0 => backend::TransactionStatus::Idle,
         1 => backend::TransactionStatus::InTransaction,
         _ => backend::TransactionStatus::Failed,
@@ -118,6 +119,34 @@ fn check_unsolicited_rfq_rejected(
 
 #[cfg(kani)]
 #[kani::proof]
+#[kani::unwind(6)]
+fn verify_unsolicited_rfq_rejected() {
+    let proto = if kani::any() {
+        version::ProtocolVersion::V3_0
+    } else {
+        version::ProtocolVersion::V3_2
+    };
+    let initial_tx_raw: u8 = kani::any();
+    let rfq_raw: u8 = kani::any();
+    kani::assume(initial_tx_raw < 3);
+    kani::assume(rfq_raw < 3);
+
+    let initial_tx = match initial_tx_raw {
+        0 => backend::TransactionStatus::Idle,
+        1 => backend::TransactionStatus::InTransaction,
+        _ => backend::TransactionStatus::Failed,
+    };
+    let rfq_status = match rfq_raw {
+        0 => backend::TransactionStatus::Idle,
+        1 => backend::TransactionStatus::InTransaction,
+        _ => backend::TransactionStatus::Failed,
+    };
+
+    check_unsolicited_rfq_rejected(proto, initial_tx, rfq_status);
+}
+
+#[cfg(kani)]
+#[kani::proof]
 #[kani::unwind(8)]
 fn verify_typestate_tx_status_and_pipeline_depth() {
     let max_depth: usize = kani::any();
@@ -128,18 +157,13 @@ fn verify_typestate_tx_status_and_pipeline_depth() {
     } else {
         version::ProtocolVersion::V3_2
     };
-    let initial_tx = match kani::any::<u8>() % 3 {
+    let initial_tx_raw: u8 = kani::any();
+    kani::assume(initial_tx_raw < 3);
+    let initial_tx = match initial_tx_raw {
         0 => backend::TransactionStatus::Idle,
         1 => backend::TransactionStatus::InTransaction,
         _ => backend::TransactionStatus::Failed,
     };
-    let rfq_status = match kani::any::<u8>() % 3 {
-        0 => backend::TransactionStatus::Idle,
-        1 => backend::TransactionStatus::InTransaction,
-        _ => backend::TransactionStatus::Failed,
-    };
-
-    check_unsolicited_rfq_rejected(proto, initial_tx, rfq_status);
 
     let Some((mut sess, lim)) = begin_session(max_depth, proto, initial_tx) else {
         return;
@@ -168,7 +192,11 @@ fn verify_typestate_tx_status_and_pipeline_depth() {
         let choice: u8 = kani::any();
 
         if is_backend {
-            let (be_msg, expected_rfq_tx) = build_backend_view(choice, &err_view, &notice_view);
+            kani::assume(choice < 9);
+            let status_raw: u8 = kani::any();
+            kani::assume(status_raw < 3);
+            let (be_msg, expected_rfq_tx) =
+                build_backend_view(choice, status_raw, &err_view, &notice_view);
             let pending_before = sess.pending_ready_for_queries();
             let mut next = sess.clone();
 
@@ -190,6 +218,7 @@ fn verify_typestate_tx_status_and_pipeline_depth() {
                 _ => {}
             }
         } else {
+            kani::assume(choice < 11);
             let fe_msg = build_frontend_view(choice, empty);
             let mut next = sess.clone();
 
@@ -248,7 +277,9 @@ mod tests {
         let empty = wire::WireStr::new("").unwrap();
 
         for c in 0u8..11u8 {
-            let _ = build_backend_view(c, &err_view, &notice_view);
+            for s in 0u8..3u8 {
+                let _ = build_backend_view(c, s, &err_view, &notice_view);
+            }
             let _ = build_frontend_view(c, empty);
         }
     }

@@ -487,7 +487,9 @@ where
         self.release_holder_locks(worker);
     }
 
-    fn release_holder_locks(&mut self, worker: ids::WorkerId) {
+    /// Releases lock-graph wait edges held by `worker` and enqueues newly unblocked `Blocked`
+    /// waiters onto the cascade-drain poll queue.
+    pub fn release_holder_locks(&mut self, worker: ids::WorkerId) {
         let unblocked = self.waits.release_holder(worker);
 
         for waiter in unblocked {
@@ -495,6 +497,23 @@ where
                 self.waits.enqueue_waiter(waiter);
             }
         }
+
+        self.assert_invariants();
+    }
+
+    /// Enqueues any `Blocked` waiters currently waiting on `holder` onto the cascade-drain poll
+    /// queue without removing lock-graph edges (used when a sibling backend terminates while live
+    /// siblings remain on `holder`).
+    pub fn enqueue_blocked_waiters(&mut self, holder: ids::WorkerId) {
+        let waiters = self.waits.locks().waiters_of(holder);
+
+        for waiter in waiters {
+            if matches!(self.workers.get(&waiter), Some(WorkerState::Blocked)) {
+                self.waits.enqueue_waiter(waiter);
+            }
+        }
+
+        self.assert_invariants();
     }
 }
 

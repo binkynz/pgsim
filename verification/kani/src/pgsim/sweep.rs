@@ -170,6 +170,12 @@ fn verify_sweep_generator_filter_and_downsample() {
     let use_prefix: bool = kani::any();
     let tx_skip: bool = kani::any();
 
+    for i in 0..4 {
+        kani::assume(kind_bits[i] < 3);
+        kani::assume(iso_overrides[i] < 4);
+    }
+    kani::assume(default_iso_idx < 3);
+
     check_sweep_invariants(SweepCase {
         site_count,
         kind_bits,

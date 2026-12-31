@@ -65,7 +65,7 @@ fn check_sticky_pick(
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(6)]
 fn verify_sticky_policy_pick_priority_and_membership() {
     let runnable_mask: u8 = kani::any();
     let step_raw: u64 = kani::any();
@@ -74,6 +74,15 @@ fn verify_sticky_policy_pick_priority_and_membership() {
     let ov_opt: Option<u8> = kani::any();
     kani::assume((1..=0b111).contains(&runnable_mask));
     kani::assume(step_raw <= 2);
+    if let Some(i) = first_opt {
+        kani::assume(i < 3);
+    }
+    if let Some(i) = last_opt {
+        kani::assume(i < 3);
+    }
+    if let Some(i) = ov_opt {
+        kani::assume(i < 3);
+    }
 
     check_sticky_pick(runnable_mask, step_raw, first_opt, last_opt, ov_opt);
 }

@@ -81,33 +81,36 @@ fn verify_choice_tape_respects_domain_bounds() {
     }
 }
 
-#[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(8)]
-fn verify_choice_tree_respects_max_depth_and_max_runs() {
-    let max_depth: usize = kani::any();
-    let max_runs: usize = kani::any();
-    kani::assume(max_depth <= 2);
-    kani::assume((1..=4).contains(&max_runs));
-    let max_runs_nz = std::num::NonZeroUsize::new(max_runs).unwrap();
+fn check_choice_tree_bounds(max_depth: usize, max_runs: usize) {
+    let Some(max_runs_nz) = std::num::NonZeroUsize::new(max_runs) else {
+        return;
+    };
 
     let worker = ids::WorkerId(0);
-    let first_domain = choice::ChoiceDomain::new(2).unwrap();
-    let d1 = choice::ChoiceDomain::new(1).unwrap();
-    let d2 = choice::ChoiceDomain::new(2).unwrap();
+    let Ok(first_domain) = choice::ChoiceDomain::new(2) else {
+        return;
+    };
+    let Ok(d1) = choice::ChoiceDomain::new(1) else {
+        return;
+    };
+    let Ok(d2) = choice::ChoiceDomain::new(2) else {
+        return;
+    };
     let mut tree = choice::ChoiceTree::new(choice::ChoiceBounds::new(max_depth, max_runs_nz));
     let mut executed = 0usize;
     let mut seen: [(usize, usize); 4] = [(usize::MAX, usize::MAX); 4];
 
     while let Some(mut tape) = tree.next_tape() {
-        let first = choice::ChoiceOracle::choose(&mut tape, worker, first_domain)
-            .unwrap()
-            .get();
+        let Ok(first_val) = choice::ChoiceOracle::choose(&mut tape, worker, first_domain) else {
+            return;
+        };
+        let first = first_val.get();
         // Data-dependent second domain: 0 -> [0], 1 -> [0, 1].
         let second_domain = if first == 0 { d1 } else { d2 };
-        let second = choice::ChoiceOracle::choose(&mut tape, worker, second_domain)
-            .unwrap()
-            .get();
+        let Ok(second_val) = choice::ChoiceOracle::choose(&mut tape, worker, second_domain) else {
+            return;
+        };
+        let second = second_val.get();
 
         assert!(first < first_domain.len());
         assert!(second < second_domain.len());
@@ -140,6 +143,72 @@ fn verify_choice_tree_respects_max_depth_and_max_runs() {
     }
 }
 
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn verify_choice_tree_respects_max_depth_and_max_runs() {
+    let max_depth: usize = kani::any();
+    let max_runs: usize = kani::any();
+    let second_len: usize = kani::any();
+    kani::assume(max_depth <= 2);
+    kani::assume((1..=2).contains(&max_runs));
+    kani::assume((1..=2).contains(&second_len));
+
+    let max_runs_nz = std::num::NonZeroUsize::new(max_runs).expect("max_runs assumed >= 1");
+    let worker = ids::WorkerId(0);
+    let first_domain = choice::ChoiceDomain::new(2).expect("domain 2 is valid");
+    let second_domain = choice::ChoiceDomain::new(second_len).expect("second_len assumed >= 1");
+    let mut tree = choice::ChoiceTree::new(choice::ChoiceBounds::new(max_depth, max_runs_nz));
+
+    let mut tape1 = tree.next_tape().expect("initial tape must exist");
+    let first1 = choice::ChoiceOracle::choose(&mut tape1, worker, first_domain)
+        .expect("first draw must succeed");
+    let second1 = choice::ChoiceOracle::choose(&mut tape1, worker, second_domain)
+        .expect("second draw must succeed");
+    assert_eq!(first1.get(), 0);
+    assert_eq!(second1.get(), 0);
+    assert!(first1.get() < first_domain.len());
+    assert!(second1.get() < second_domain.len());
+
+    tree.record_run(&tape1);
+    assert_eq!(tree.runs_started(), 1);
+
+    let expected_pending = match max_depth {
+        0 => 0,
+        1 => 1,
+        _ => usize::from(second_len == 2) + 1,
+    };
+    assert_eq!(tree.pending_count(), expected_pending);
+
+    if max_runs == 1 || max_depth == 0 {
+        assert!(tree.next_tape().is_none());
+        assert_eq!(tree.runs_started(), 1);
+        return;
+    }
+
+    let mut tape2 = tree
+        .next_tape()
+        .expect("second tape must exist when max_runs == 2 && max_depth >= 1");
+    let first2 = choice::ChoiceOracle::choose(&mut tape2, worker, first_domain)
+        .expect("second tape first draw must succeed");
+    let second2 = choice::ChoiceOracle::choose(&mut tape2, worker, second_domain)
+        .expect("second tape second draw must succeed");
+    assert!(first2.get() < first_domain.len());
+    assert!(second2.get() < second_domain.len());
+    assert_ne!((first2.get(), second2.get()), (0, 0));
+
+    // ChoiceTree explores LIFO: when depth allows branching on draw 1, [0, 1] pops before [1].
+    if max_depth == 2 && second_len == 2 {
+        assert_eq!((first2.get(), second2.get()), (0, 1));
+    } else {
+        assert_eq!((first2.get(), second2.get()), (1, 0));
+    }
+
+    tree.record_run(&tape2);
+    assert_eq!(tree.runs_started(), 2);
+    assert!(tree.next_tape().is_none());
+}
+
 fn check_fallback_choices(seed_raw: u64, diverge_kind: u8) {
     use choice::ChoiceOracle as _;
 
@@ -169,7 +238,7 @@ fn check_fallback_choices(seed_raw: u64, diverge_kind: u8) {
     assert_eq!(fallback.choose(w1, d2), Ok(choice::ChoiceValue(1)));
 
     // Draw 1 diverges on worker mismatch, domain mismatch, or script exhaustion after replay.
-    match diverge_kind % 3 {
+    match diverge_kind {
         0 => {
             // Worker mismatch at draw 1.
             assert_eq!(fallback.choose(w2, d3), expected_seeded.choose(w2, d3));
@@ -190,19 +259,32 @@ fn check_fallback_choices(seed_raw: u64, diverge_kind: u8) {
     assert_eq!(fallback.choose(w1, d3), expected_seeded.choose(w1, d3));
 }
 
+/// Verifies `FallbackChoices` replay-to-seeded state transitions for a fixed seed (`42`) and
+/// non-power-of-two domain (`d3`, exercising the rejection-sampling threshold path in
+/// `ids::sample_u64`). Concrete seed `42` keeps Kani SAT solving tractable; the unit smoke test
+/// exercises multiple seeds including `0`, `7`, `42`, and `u64::MAX`.
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(12)]
 fn verify_fallback_choices_replays_then_falls_back_permanently() {
-    let seed_raw: u64 = kani::any();
     let diverge_kind: u8 = kani::any();
+    kani::assume(diverge_kind < 3);
 
-    check_fallback_choices(seed_raw, diverge_kind);
+    check_fallback_choices(42, diverge_kind);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_tree_exhaustive_small_smoke() {
+        for max_depth in 0usize..=2 {
+            for max_runs in 1usize..=4 {
+                check_choice_tree_bounds(max_depth, max_runs);
+            }
+        }
+    }
 
     #[test]
     fn fallback_choices_smoke() {

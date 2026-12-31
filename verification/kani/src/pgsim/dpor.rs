@@ -282,7 +282,7 @@ fn check_unschedulable_backtrack_triggers_ancestor_fallback(bound_raw: u32) {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn verify_dpor_unschedulable_backtrack_does_not_suppress_fallback() {
     let bound_raw: u32 = kani::any();
     kani::assume(bound_raw <= 2);
